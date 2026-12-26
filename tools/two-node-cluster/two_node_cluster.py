@@ -293,6 +293,8 @@ class Plan:
     # Opt-in built-in LoadBalancer controller (`--lb-mode`, `--lb-pool`), default off.
     lb_mode: str | None = None
     lb_pool: str | None = None
+    # Opt-in API versions of node A's server (`--runtime-config`), default none.
+    runtime_config: str | None = None
     image: str = DEFAULT_IMAGE
     e2e_test: str | None = None
     resolv_conf: str | None = None
@@ -305,6 +307,9 @@ class Plan:
     # Workers answer to `systemctl <verb> kubelet` as an installed node does (KUBELET_ALIAS, restarted
     # when killed, `/healthz` on 10248), for the upstream specs that stop a node's kubelet over SSH.
     kubelet_service: bool = False
+    # Both kubelets serve node log queries, and node A gets a kubelet.service whose journal holds the
+    # node agent's lines of the server log, which the upstream NodeLogQuery specs read back over SSH.
+    node_log_query: bool = False
 
     # ---- roles -----------------------------------------------------------
     def roles(self) -> tuple[str, ...]:
@@ -525,6 +530,8 @@ def plan_violations(p: Plan) -> list[str]:
         v.append(f"invalid --iface {p.iface!r}")
     if p.kubelet_service and p.cni_profile != "conformance":
         v.append("--kubelet-service needs --cni-profile conformance (never next to K3s)")
+    if p.node_log_query and not p.kubelet_service:
+        v.append("--node-log-query needs --kubelet-service")
     if not (isinstance(p.mvcc_stats_secs, int) and 0 <= p.mvcc_stats_secs <= 3600):
         v.append(f"--mvcc-stats-secs {p.mvcc_stats_secs!r} must be an integer 0..3600")
     # ---- ports ----
@@ -783,6 +790,10 @@ def server_argv(p: Plan) -> list[str]:
     ]
     if p.resolv_conf:
         argv += ["--resolv-conf", p.resolv_conf]
+    if p.node_log_query:
+        argv.append("--enable-system-log-query")
+    if p.runtime_config:
+        argv += ["--runtime-config", p.runtime_config]
     if p.lb_mode:
         argv += ["--lb-mode", p.lb_mode]
         if p.lb_pool:
@@ -863,6 +874,8 @@ def agent_argv(p: Plan, role: str = "agent") -> list[str]:
         argv += ["--lb-interface", p.iface]
     if p.kubelet_service:
         argv += ["--healthz-port", str(KUBELET_HEALTHZ_PORT)]
+    if p.node_log_query:
+        argv.append("--enable-system-log-query")
     return argv
 
 
@@ -1469,6 +1482,41 @@ def _start_unit(
     expect(rc == 0, f"systemd-run {unit} failed: {(out + err).strip()[-400:]}")
 
 
+def _kubelet_journal_head(run_id: str) -> str:
+    """First lines of node A's kubelet.service, which also mark it as this run's."""
+    return f"[Unit]\nDescription=kubelet log of rk two-node {run_id}\n"
+
+
+def kubelet_journal_unit(run_id: str, log_path: str) -> str:
+    """Node A's kubelet.service: the server process is the kubelet there and logs to a file, so this
+    copies the node agent's lines of that file (not the control plane's) to the journal."""
+    expect(re.fullmatch(r"[A-Za-z0-9_./-]+", log_path) is not None, f"refusing log path {log_path!r}")
+    return (
+        _kubelet_journal_head(run_id) + "\n[Service]\nType=simple\nSyslogIdentifier=kubelet\n"
+        f"ExecStart=/bin/sh -c 'echo \"kubelet log from {log_path}\"; tail -n +1 -F {log_path}"
+        " | grep --line-buffered -E \"kubelet|component=(agent|cni|csi|node-network) \"'\n"
+    )
+
+
+def _start_kubelet_journal(plan: Plan) -> None:
+    path = os.path.join(UNIT_FILE_DIR, KUBELET_ALIAS)
+    expect(not os.path.lexists(path), f"{path} already exists")
+    write_private(path, kubelet_journal_unit(plan.run_id, plan.paths("server")["log"]), 0o644)
+    for argv in (["systemctl", "daemon-reload"], ["systemctl", "start", KUBELET_ALIAS]):
+        rc, out, err = sh(argv, timeout=60)
+        expect(rc == 0, f"{' '.join(argv)} failed: {(out + err).strip()[-400:]}")
+
+
+def _stop_kubelet_journal(run_id: str) -> str:
+    path = os.path.join(UNIT_FILE_DIR, KUBELET_ALIAS)
+    if os.path.islink(path) or not _read(path).startswith(_kubelet_journal_head(run_id)):
+        return ""  # absent, or not this run's
+    sh(["systemctl", "stop", KUBELET_ALIAS], timeout=120)
+    os.unlink(path)
+    sh(["systemctl", "daemon-reload"], timeout=60)
+    return ", kubelet journal removed"
+
+
 def _tail(path: str, n: int = 3000) -> str:
     try:
         with open(path, "rb") as f:
@@ -1549,6 +1597,8 @@ def node_up_server(plan: Plan, token: str) -> dict:
                 break
         expect(time.monotonic() < deadline, f"server not ready in 180s: {_tail(paths['log'])}")
         time.sleep(1)
+    if plan.node_log_query:
+        _start_kubelet_journal(plan)
     ca = Path(paths["ca"]).read_bytes()
     return {"ca_b64": base64.b64encode(ca).decode("ascii"), "admin_kubeconfig": paths["admin_kubeconfig"]}
 
@@ -1776,6 +1826,8 @@ def node_teardown(plan: Plan, role: str) -> dict:
         try:
             if step.startswith("stop:"):
                 results[step] = _stop_unit(plan.unit(role, step.split(":", 1)[1]))
+                if step == "stop:server":
+                    results[step] += _stop_kubelet_journal(plan.run_id)
             elif step == "kill-cgroup":
                 results[step] = _kill_cgroup(plan.cgroup(role), plan.run_id)
             elif step == "cni-nat":
@@ -2592,9 +2644,19 @@ def build_parser() -> argparse.ArgumentParser:
             help="pass --lb-pool to node A's server when --lb-mode=l2",
         )
         sp.add_argument(
+            "--runtime-config",
+            default=None,
+            help="pass --runtime-config to node A's server (e.g. resource.k8s.io/v1beta2=true)",
+        )
+        sp.add_argument(
             "--kubelet-service",
             action="store_true",
             help=f"workers: name the agent unit {KUBELET_ALIAS} too, restart it when killed, serve /healthz on {KUBELET_HEALTHZ_PORT}",
+        )
+        sp.add_argument(
+            "--node-log-query",
+            action="store_true",
+            help=f"both kubelets: --enable-system-log-query; node A: a {KUBELET_ALIAS} with the kubelet's log in the journal",
         )
         sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
@@ -2674,6 +2736,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         allow_insecure_apiservice_tls=getattr(a, "allow_insecure_apiservice_tls", False),
         lb_mode=getattr(a, "lb_mode", None),
         lb_pool=getattr(a, "lb_pool", None),
+        runtime_config=getattr(a, "runtime_config", None),
         image=a.image,
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,
@@ -2681,6 +2744,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         mvcc_stats_secs=getattr(a, "mvcc_stats_secs", 0),
         extra_agents=extra_agents_from_args(a),
         kubelet_service=getattr(a, "kubelet_service", False),
+        node_log_query=getattr(a, "node_log_query", False),
     )
 
 

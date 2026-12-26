@@ -130,6 +130,11 @@ pub mod volume_expansion;
 pub mod volume_metrics;
 pub mod volumes;
 pub(crate) mod volumes_empty_dir;
+#[cfg(target_os = "linux")]
+pub(crate) mod volumes_flex;
+#[cfg(not(target_os = "linux"))]
+#[path = "volumes_flex_portable.rs"]
+pub(crate) mod volumes_flex;
 pub(crate) mod volumes_iscsi;
 #[cfg(target_os = "linux")]
 pub(crate) mod volumes_iscsi_mount;
@@ -146,6 +151,8 @@ pub(crate) mod volumes_nfs;
 #[cfg(not(target_os = "linux"))]
 #[path = "volumes_nfs_portable.rs"]
 pub(crate) mod volumes_nfs;
+#[cfg(target_os = "linux")]
+pub(crate) mod volumes_nfs_teardown;
 pub(crate) mod volumes_rro;
 pub mod windows_sec;
 

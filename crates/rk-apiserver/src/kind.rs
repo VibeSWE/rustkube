@@ -35,6 +35,11 @@ use crate::registry::{self, ResourceDef};
 
 /// Concrete Rust types of every registered kind (the `with_kind!` targets).
 pub mod types {
+    /// `resource.k8s.io/v1beta2` views of the `v1` kinds.
+    pub use super::resource::v1beta2::{
+        DeviceClassV1Beta2, DeviceTaintRuleV1Beta2, ResourceClaimTemplateV1Beta2,
+        ResourceClaimV1Beta2, ResourceSliceV1Beta2,
+    };
     pub use rk_api_admissionregistration::{
         MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
         ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,

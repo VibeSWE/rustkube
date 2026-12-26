@@ -1185,7 +1185,9 @@ where
     /// DRA-configured `Scheduler::run` against the server.
     #[must_use]
     pub fn with_dynamic_resources(mut self) -> Self {
-        self.dynamic_resources = true;
+        if self.dynamic_resources == registry::DraServing::Off {
+            self.dynamic_resources = registry::DraServing::V1;
+        }
         let v = VersionInfo {
             version: registry::RESOURCECLAIMS.version.to_owned(),
             resources: vec![
@@ -1199,6 +1201,32 @@ where
         let group = registry::RESOURCECLAIMS.group;
         self.catalog.install(group, group_priority(group), &v);
         self
+    }
+
+    /// When `enabled`, serves `resource.k8s.io/v1`
+    /// ([`Self::with_dynamic_resources`]) and the same five resources at `v1beta2`, as upstream does under
+    /// `--runtime-config=resource.k8s.io/v1beta2=true`. Both versions read and
+    /// write the one `v1` stored object; `v1` stays the preferred version.
+    #[must_use]
+    pub fn with_resource_v1beta2(self, enabled: bool) -> Self {
+        if !enabled {
+            return self;
+        }
+        let mut this = self.with_dynamic_resources();
+        this.dynamic_resources = registry::DraServing::V1AndV1Beta2;
+        let v = VersionInfo {
+            version: registry::RESOURCECLAIMS_V1BETA2.version.to_owned(),
+            resources: vec![
+                builtin_resource(&registry::DEVICECLASSES_V1BETA2),
+                builtin_resource(&registry::DEVICETAINTRULES_V1BETA2),
+                builtin_resource(&registry::RESOURCECLAIMS_V1BETA2),
+                builtin_resource(&registry::RESOURCECLAIMTEMPLATES_V1BETA2),
+                builtin_resource(&registry::RESOURCESLICES_V1BETA2),
+            ],
+        };
+        let group = registry::RESOURCECLAIMS_V1BETA2.group;
+        this.catalog.install(group, group_priority(group), &v);
+        this
     }
 
     /// Whether the aggregation layer is enabled.

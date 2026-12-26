@@ -74,7 +74,8 @@ TIERS = ("default", "slow", "features", "zones", "disruptive", "iscsi", "all")
 _SSH_TAG = "Provider:gce,aws,local,azure"
 _DISRUPTIVE_FEATURES = frozenset({"Feature:DownwardAPIHugePages", "Feature:EphemeralStorage"})
 ZONES_SIGS = frozenset({"sig-network", "sig-scheduling", "sig-apps"})
-_ZONES_STORAGE = re.compile(r"topolog|different node")
+# Local PV StatefulSet anti-affinity requires at least three schedulable nodes.
+_ZONES_STORAGE = re.compile(r"topolog|different node|volumes spread across nodes")
 # Linux caps one argv string at 128 KiB (MAX_ARG_STRLEN); the focus travels as one argument.
 MAX_FOCUS_BYTES = 120_000
 _ISCSI = "Driver: iscsi"

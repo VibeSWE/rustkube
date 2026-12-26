@@ -6,10 +6,12 @@
 # (run-2n-e2e.sh), so a spec that passes here and fails on RustKube is a RustKube gap, not the venue.
 #
 # Usage: run-upstream-kind.sh --focus-file <shard.focus> --out <dir> [--procs N] [--timeout-min M]
-#          [--nodes N] [--ssh] [--setup-cmd <cmd>] [--e2e-arg <arg>]...
+#          [--nodes N] [--ssh] [--features] [--setup-cmd <cmd>] [--e2e-arg <arg>]...
 # --nodes: the control plane + N-1 workers (default 2), all of them schedulable.
 # --ssh: run an SSH server (and sudo) on every node and give e2e.test a key with --provider=local, for the specs that
-# stop a node's kubelet.
+# stop a node's kubelet and the ones that compare a node's journal.
+# --features: what the features tier needs and a plain kind cluster lacks: resource.k8s.io/v1beta2 and the kubelet's
+# log queries (as in upstream's own test/e2e/dra/kind.yaml), and cloud-provider-kind for LoadBalancer Services.
 # --setup-cmd runs once the cluster is Ready (bash -c, KUBECONFIG + kubectl on PATH), e.g. a driver
 # install; --e2e-arg appends one e2e.test flag (repeatable), e.g. --storage.testdriver=<file>.
 # Needs docker and sudo-less access to it (GitHub-hosted ubuntu runners). Pinned, sha256-verified
@@ -21,8 +23,10 @@ K8S=v1.38.0
 KIND_VER=v0.33.0
 KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
 KT_SHA256=89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29
+CPK_VER=0.12.0
+CPK_SHA256=5716aca8f01a85172c12f3b6329c70f151bec02c91b6f600c9f230845ee138e6
 KUBECTL_SHA256=1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
-FOCUS_FILE=""; OUT=""; PROCS=4; TM=225; NODES=2; SSH=0; SETUP_CMD=""; E2E_EXTRA=()
+FOCUS_FILE=""; OUT=""; PROCS=4; TM=225; NODES=2; SSH=0; FEATURES=0; SETUP_CMD=""; E2E_EXTRA=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --focus-file) FOCUS_FILE=$2; shift 2 ;;
@@ -31,9 +35,10 @@ while [ $# -gt 0 ]; do
     --timeout-min) TM=$2; shift 2 ;;
     --nodes) NODES=$2; shift 2 ;;
     --ssh) SSH=1; shift ;;
+    --features) FEATURES=1; shift ;;
     --setup-cmd) SETUP_CMD=$2; shift 2 ;;
     --e2e-arg) E2E_EXTRA+=("$2"); shift 2 ;;
-    -h|--help) sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
 done
@@ -60,6 +65,11 @@ fetch "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VER/kind-
 fetch "https://dl.k8s.io/release/$K8S/bin/linux/amd64/kubectl" "$KUBECTL_SHA256" "$W/bin/kubectl"
 fetch "https://dl.k8s.io/$K8S/kubernetes-test-linux-amd64.tar.gz" "$KT_SHA256" "$W/dl/kubernetes-test-linux-amd64.tar.gz"
 chmod 0755 "$W/bin/kind" "$W/bin/kubectl"
+if [ "$FEATURES" = 1 ]; then
+  fetch "https://github.com/kubernetes-sigs/cloud-provider-kind/releases/download/v$CPK_VER/cloud-provider-kind_${CPK_VER}_linux_amd64.tar.gz" \
+    "$CPK_SHA256" "$W/dl/cloud-provider-kind.tgz"
+  tar -xzf "$W/dl/cloud-provider-kind.tgz" -C "$W/bin" cloud-provider-kind
+fi
 [ -x "$W/kt/kubernetes/test/bin/e2e.test" ] || tar -xzf "$W/dl/kubernetes-test-linux-amd64.tar.gz" -C "$W/kt" \
   kubernetes/test/bin/e2e.test kubernetes/test/bin/ginkgo
 T=$W/kt/kubernetes/test/bin
@@ -80,6 +90,18 @@ nodes:
 - role: control-plane
 EOF
 for _ in $(seq 2 "$NODES"); do echo "- role: worker" >> "$W/kind.yaml"; done
+if [ "$FEATURES" = 1 ]; then
+  cat >> "$W/kind.yaml" <<'EOF'
+runtimeConfig:
+  resource.k8s.io/v1beta2: "true"
+kubeadmConfigPatches:
+- |
+  kind: KubeletConfiguration
+  apiVersion: kubelet.config.k8s.io/v1beta1
+  enableSystemLogHandler: true
+  enableSystemLogQuery: true
+EOF
+fi
 # A node container has only the device nodes the host had when it started, and the nodes share the host's loop
 # devices, so `losetup -f` in a node needs them made now (setup-nspawn.sh RK_NSPAWN_LOOP on the RustKube side).
 sudo modprobe loop 2>/dev/null || true
@@ -91,6 +113,24 @@ kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kube
 k() { kubectl --kubeconfig "$KC" "$@"; }
 k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
 k wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
+CPK_PID=""
+if [ "$FEATURES" = 1 ]; then
+  say "cloud-provider-kind $CPK_VER"
+  # The control plane runs test pods here, so it must be a load balancer target too, as the RustKube server node is.
+  k label nodes --all node.kubernetes.io/exclude-from-external-load-balancers- >/dev/null
+  # Pull its proxy image now: a failed pull is a setup failure, not a 15-minute timeout in every LoadBalancer spec.
+  for img in $(cloud-provider-kind list-images); do
+    for i in 1 2 3 4 5; do docker pull -q "$img" >/dev/null && break; [ "$i" -lt 5 ] || { echo "cannot pull $img"; exit 4; }; sleep $((i * 10)); done
+  done
+  cloud-provider-kind --gateway-channel disabled --enable-default-ingress=false > "$OUT/cloud-provider-kind.log" 2>&1 &
+  CPK_PID=$!
+  trap 'kill "$CPK_PID" 2>/dev/null || true' EXIT
+  # Prove it before the specs: an address, then gone again with its Service.
+  k create service loadbalancer rk-lb-check --tcp=80 >/dev/null
+  k wait service/rk-lb-check --for=jsonpath='{.status.loadBalancer.ingress[0].ip}' --timeout=180s >/dev/null \
+    || { tail -40 "$OUT/cloud-provider-kind.log"; echo "cloud-provider-kind gave no address"; exit 4; }
+  k delete service rk-lb-check --timeout=120s >/dev/null || { echo "cloud-provider-kind did not release the Service"; exit 4; }
+fi
 if [ "$SSH" = 1 ]; then
   say "SSH server on every node"
   rm -f "$W/node-key" "$W/node-key.pub"; ssh-keygen -q -t ed25519 -N '' -f "$W/node-key"
@@ -121,6 +161,7 @@ rc=0
 echo "EXIT=$rc" >> "$OUT/ginkgo.log"
 say "ginkgo exit $rc: $(grep -oE 'Ran [0-9]+ of [0-9]+ Specs in [0-9.]+ seconds' "$OUT/ginkgo.log" | tail -1)"
 k get events -A --sort-by=.lastTimestamp 2>/dev/null | tail -n 300 > "$OUT/events-tail.txt" || true
+if [ -n "$CPK_PID" ]; then kill "$CPK_PID" 2>/dev/null || true; wait "$CPK_PID" 2>/dev/null || true; fi
 kind delete cluster --name "$NAME" >/dev/null 2>&1 || true
 [ -s "$OUT/junit_01.xml" ] || { echo "no junit_01.xml (ginkgo exit $rc)"; exit 4; }
 exit 0

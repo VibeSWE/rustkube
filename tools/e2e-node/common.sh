@@ -36,6 +36,24 @@ read_focus() {
   [ -n "$FOCUS" ] || { echo "empty focus in $1"; exit 2; }
 }
 
+# ensure_nfs_client: the serial MirrorPod unmount-failure spec mounts an in-tree NFS volume
+# (`mount -t nfs`), which needs /sbin/mount.nfs (nfs-common) and Linux NFS modules on both the
+# RustKube and upstream runners. No-op unless $FOCUS selects that spec.
+ensure_nfs_client() {
+  case "${FOCUS:-}" in
+    *volume*failing*to*unmount*) ;;
+    *) return 0 ;;
+  esac
+  local mount_nfs=${RK_E2E_MOUNT_NFS:-/sbin/mount.nfs}
+  if [ ! -x "$mount_nfs" ]; then
+    say "installing nfs-common for serial NFS MirrorPod spec"
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 update -qq
+    DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y -qq nfs-common
+  fi
+  modprobe -a nfs nfsv3 nfsv4 nfsd 2>/dev/null || true
+  [ -x "$mount_nfs" ] || { echo "$mount_nfs missing after nfs-common install"; exit 4; }
+}
+
 # run_suite <out dir> <procs> <side-specific e2e_node.test flags...>: ginkgo over e2e_node.test with
 # the shared flags; JUnit lands in <out>/junit_01.xml, the log in <out>/ginkgo.log. Returns ginkgo's
 # exit code (spec failures are in the JUnit). Run as root (the suite reads host logs, cgroups, /proc).

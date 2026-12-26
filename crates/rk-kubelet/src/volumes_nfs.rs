@@ -9,8 +9,8 @@
 //! Matches upstream `pkg/volume/nfs/nfs.go`:
 //! - Each pod volume gets its own mount point (no global stage/refcount).
 //! - NFS does not support `volumeMode: Block` or `fsGroup` ownership chowing.
-//! - Teardown detaches the mount via `MNT_DETACH` on the pinned fd before
-//!   removing the pod directory, so remote export contents are never touched.
+//! - Pod deletion unmounts through [`crate::volumes_nfs_teardown`] before the
+//!   pod directory is removed, so remote export contents are never touched.
 
 use std::ffi::OsString;
 use std::fs::File;

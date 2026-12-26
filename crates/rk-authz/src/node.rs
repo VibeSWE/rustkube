@@ -283,6 +283,12 @@ fn visit_pod_sources(pod: &Pod, mut f: impl FnMut(PodRefKind<'_>) -> bool) -> bo
                 return false;
             }
         }
+        let flex = src.flex_volume.as_ref();
+        if let Some(r) = flex.and_then(|fv| fv.secret_ref.as_ref()) {
+            if !f(PodRefKind::Secret(&r.name)) {
+                return false;
+            }
+        }
         if let Some(pvc) = &src.persistent_volume_claim {
             if !f(PodRefKind::Pvc(&pvc.claim_name)) {
                 return false;
@@ -909,6 +915,20 @@ impl NodeGraph {
                     r.namespace.clone()
                 };
                 secrets.push((namespace, r.name.clone()));
+            }
+        }
+        let flex = pv.spec.persistent_volume_source.flex_volume.as_ref();
+        if let Some(r) = flex.and_then(|fv| fv.secret_ref.as_ref()) {
+            if !r.name.is_empty() {
+                let namespace = if r.namespace.is_empty() {
+                    claim.0.clone()
+                } else {
+                    r.namespace.clone()
+                };
+                let e = (namespace, r.name.clone());
+                if !secrets.contains(&e) {
+                    secrets.push(e);
+                }
             }
         }
         let info = PvInfo {

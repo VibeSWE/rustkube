@@ -106,6 +106,10 @@ class PlanTest(unittest.TestCase):
                      "PodTopologySpread", "on different node"):
             self.assertTrue(any(part in n for n in z), part)
         self.assertFalse(any("[sig-node]" in n for n in z))
+        spread = {n for n in self.names if "volumes spread across nodes" in n}
+        self.assertEqual(len(spread), 2)
+        self.assertTrue(spread <= z)
+        self.assertTrue(all(plan.in_tier(n, "slow") for n in spread))
 
     def test_disruptive_tier(self):
         d = {n for n in self.names if plan.in_tier(n, "disruptive")}
@@ -205,7 +209,8 @@ def junit(path, cases):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     body = []
     for name, st in cases:
-        inner = {"pass": "", "fail": "<failure message='x'/>", "skip": "<skipped/>"}[st]
+        inner = {"pass": "", "fail": "<failure message='x'/>",
+                 "skip": "<skipped message='skipped - Requires&#10;3&#9;zones'/>"}[st]
         body.append(f'<testcase name="[It] {name}" status="{ {"pass": "passed", "fail": "failed", "skip": "skipped"}[st] }">{inner}</testcase>')
     with open(path, "w") as f:
         f.write('<testsuites><testsuite name="e2e">'
@@ -247,6 +252,8 @@ class CompareTest(unittest.TestCase):
                 c = json.load(f)
             self.assertEqual(c["buckets"], {"both-pass": 1, "gap": 1, "gap-skip": 1, "gap-missing": 1, "other": 1})
             self.assertEqual(c["regressions"], 1)
+            with open(os.path.join(out, "skip-reasons.tsv")) as f:
+                self.assertEqual(f.read().splitlines()[1:], ["gap-skip\trustkube\tRequires 3 zones\t[sig-b] three"])
             with open(os.path.join(out, "summary.txt")) as f:
                 s = f.read()
             self.assertIn("[sig-a] two", s)
@@ -313,10 +320,17 @@ class CompareTest(unittest.TestCase):
         plan_ = {"shards": [{"id": "s00", "names": [a]}, {"id": "s01", "names": [b, c]}]}
         with tempfile.TemporaryDirectory() as d:
             junit(os.path.join(d, "s01", "full", "junit_01.xml"), [(a, "skip"), (b, "skip"), (c, "pass")])
-            up = compare.load_side(d, compare.shard_owners(plan_))
+            up, reasons = compare.load_side(d, compare.shard_owners(plan_))
+            self.assertEqual(reasons, {b: "Requires 3 zones"})
             self.assertEqual(up, {b: "skip", c: "pass"})
             rows, _, _ = compare.compare([a, b, c], {a: "fail", b: "skip", c: "pass"}, up)
             self.assertEqual([r[3] for r in rows], ["up-missing", "both-skip", "both-pass"])
+
+    def test_skip_reason_removed_when_a_spec_runs(self):
+        name = "[sig-a] retry"
+        with tempfile.TemporaryDirectory() as d:
+            junit(os.path.join(d, "s00", "junit_01.xml"), [(name, "skip"), (name, "pass"), (name, "skip")])
+            self.assertEqual(compare.load_side(d, {name: "s00"}), ({name: "pass"}, {}))
 
     def test_failure_without_an_upstream_result_is_listed(self):
         _, c, s = self.run_one(["[sig-a] x", "[sig-a] y"], [("[sig-a] x", "fail"), ("[sig-a] y", "pass")], [("[sig-a] y", "pass")])
@@ -424,6 +438,42 @@ class PinsTest(unittest.TestCase):
         self.assertEqual(wf.count("== 'disruptive' && '1' || inputs.procs"), 2)
         for part in ("'rkA rkB rkC' || 'rkA rkB'", "'3' || '2'", "${SSH:+--ssh}", "RK_2N_E2E_SSH: ", 'RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH"'):
             self.assertIn(part, wf)
+
+    def test_features_tier_can_pass_upstream(self):
+        # Without these, nine of its specs failed on both sides, so the diff said nothing about RustKube.
+        with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
+            kind = f.read()
+        for part in ('resource.k8s.io/v1beta2: "true"', "enableSystemLogHandler: true", "enableSystemLogQuery: true",
+                     "exclude-from-external-load-balancers- ", "cloud-provider-kind --gateway-channel disabled"):
+            self.assertIn(part, kind)
+        # Only this tier: the others run on a plain cluster, and a dead provider ends the shard.
+        self.assertEqual(kind.count('if [ "$FEATURES" = 1 ]; then'), 3)
+        self.assertLess(kind.index("--timeout=180s >/dev/null \\\n    || { tail -40 \"$OUT/cloud-provider-kind.log"), kind.index('"$T/ginkgo" --procs'))
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertIn("FEATURES: ${{ needs.resolve.outputs.tier == 'features' && '1' || '' }}", wf)
+        self.assertIn("${FEATURES:+--features}", wf)
+        self.assertIn("RK_2N_RUNTIME_CONFIG: ${{ needs.resolve.outputs.tier == 'features' && 'resource.k8s.io/v1beta2=true' || '' }}", wf)
+        self.assertIn("RK_2N_NODE_LOG_QUERY: ${{ needs.resolve.outputs.tier == 'features' && '1' || '' }}", wf)
+
+    def test_features_tier_runs_from_outside_the_cluster(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertIn("RK_2N_E2E_CLIENT: ${{ needs.resolve.outputs.tier == 'features' && 'rkC' || '' }}", wf)
+        self.assertIn('case $n in rkA|rkB|"$RK_2N_E2E_CLIENT") ;; *)', wf)  # so it is not also an agent
+        both = "contains(fromJSON('[\"disruptive\",\"features\"]'), needs.resolve.outputs.tier) && "
+        self.assertEqual(wf.count(both + "'1' || "), 3)  # node SSH: nspawn, nightly-2n.sh, kind
+        self.assertIn(both + "'rkA rkB rkC' || 'rkA rkB'", wf)
+
+    def test_e2e_client_is_no_node_and_never_qualifies(self):
+        import subprocess
+        sh = ["bash", os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh"), "--server-node", "a", "--agent-node", "b"]
+        for env, why in (({"RK_2N_E2E_CLIENT": "c", "RK_RC_MANIFEST": "/nonexistent"}, "RK_2N_E2E_CLIENT is refused"),
+                         ({"RK_2N_E2E_CLIENT": "a"}, "must not be a node"), ({"RK_2N_E2E_CLIENT": "c;d"}, "bad node name"),
+                         ({"RK_2N_E2E_CLIENT": "c", "RK_NIGHTLY_REFUSE_NODES": "c"}, "refusing c")):
+            r = subprocess.run(sh, env=dict(os.environ, **env), capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stdout)
 
     def test_dedicate_control_plane_taints_only_that_node(self):
         import subprocess

@@ -53,6 +53,8 @@ pub mod bootstrap;
 pub mod compile;
 pub mod escalation;
 pub mod node;
+#[cfg(test)]
+mod node_flexvolume_tests;
 pub mod sar;
 pub mod selectors;
 

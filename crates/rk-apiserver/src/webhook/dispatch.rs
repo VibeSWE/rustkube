@@ -327,7 +327,7 @@ impl<S: KvStore> ApiPipeline<S> {
             identity: w.identity.clone(),
             dry_run: w.dry_run,
             kind_gv: None,
-            served_versions: Vec::new(),
+            served_versions: self.dynamic_resources.equivalent_versions(gvr.0, gvr.2),
             original: None,
             options: w.options.to_admission(),
         }
@@ -355,11 +355,14 @@ impl<S: KvStore> ApiPipeline<S> {
         let Some(cv) = versions else {
             // A payload that is not the stored object (a custom resource's
             // `autoscaling/v1 Scale`) is the same at every served version:
-            // only the request is presented at `version`.
+            // only the request is presented at `version`. The versions of a
+            // built-in with several (`resource.k8s.io`) differ in the
+            // `apiVersion` alone.
+            let label = Relabel::new(&req.group, &req.version, version);
             return Ok(Some(View {
                 req: req.at_version(version),
-                object: object.cloned(),
-                old: old.cloned(),
+                object: object.map(|o| label.applied(o.clone())),
+                old: old.map(|o| label.applied(o.clone())),
             }));
         };
         let object = match object {
@@ -567,10 +570,18 @@ impl<S: KvStore> ApiPipeline<S> {
                 .filter(|_| retype.is_some() && view.is_some())
                 .and_then(|cv| cv.crd.served_version(&vreq.version))
                 .map(|v| CrRetype { ver: v });
+            // The built-in's codec speaks the request version; the policy's
+            // next mutation still expects the viewed one.
+            let relabelled = retype
+                .filter(|_| view.is_some())
+                .map(|inner| RelabelRetype {
+                    inner,
+                    label: Relabel::new(&req.group, &req.version, &vreq.version),
+                });
             let per_mutation: Option<&dyn Retype> = match (&view_cr, view.is_some()) {
                 (Some(cr), _) => Some(cr as &dyn Retype),
                 (None, false) => retype,
-                (None, true) if versions.is_none() => retype,
+                (None, true) if versions.is_none() => relabelled.as_ref().map(|r| r as &dyn Retype),
                 (None, true) => None,
             };
             let retype_one = |before: &Value, after: &mut Value| -> Result<bool, String> {
@@ -616,7 +627,8 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let next = match (view.is_some(), versions) {
             (true, Some(cv)) => cv.to(&next, &req.version).await?,
-            _ => next,
+            (true, None) => Relabel::new(&req.group, &vreq.version, &req.version).applied(next),
+            (false, _) => next,
         };
         Ok(Outcome::Retyped(next))
     }
@@ -717,7 +729,8 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let next = match (view.is_some(), versions) {
             (true, Some(cv)) => cv.to(&next, &req.version).await?,
-            _ => next,
+            (true, None) => Relabel::new(&req.group, &vreq.version, &req.version).applied(next),
+            (false, _) => next,
         };
         Ok(if object == Some(&next) {
             Outcome::Unchanged
@@ -1295,6 +1308,54 @@ fn mutated_invalid(e: &str) -> ApiError {
     ApiError::internal(format!(
         "mutating admission produced an invalid object: {e}"
     ))
+}
+
+/// Moves an object between versions of a built-in group that differ only in
+/// the `apiVersion` (`resource.k8s.io` `v1` / `v1beta2`).
+struct Relabel {
+    from: String,
+    to: String,
+}
+
+impl Relabel {
+    fn new(group: &str, from: &str, to: &str) -> Self {
+        Self {
+            from: format!("{group}/{from}"),
+            to: format!("{group}/{to}"),
+        }
+    }
+
+    /// `v` with its `apiVersion` moved; a payload of another group-version
+    /// (`autoscaling/v1 Scale`) is left alone.
+    fn applied(&self, mut v: Value) -> Value {
+        if let Some(Value::String(av)) = v.get_mut("apiVersion") {
+            if *av == self.from {
+                av.clone_from(&self.to);
+            }
+        }
+        v
+    }
+}
+
+/// `inner` for an object viewed at another version: its results carry the
+/// request's `apiVersion` and are moved back to the viewed one, so the move
+/// itself never counts as a mutation.
+struct RelabelRetype<'a> {
+    inner: &'a dyn Retype,
+    label: Relabel,
+}
+
+impl Retype for RelabelRetype<'_> {
+    fn canonical_and_defaulted(&self, v: &Value) -> Result<(Value, Value), String> {
+        let (canonical, defaulted) = self.inner.canonical_and_defaulted(v)?;
+        Ok((self.label.applied(canonical), self.label.applied(defaulted)))
+    }
+
+    fn defaulted(&self, v: &mut Value) -> Result<(), String> {
+        self.inner.defaulted(v)?;
+        *v = self.label.applied(core::mem::take(v));
+        Ok(())
+    }
 }
 
 struct ErasedRetype {

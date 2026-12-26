@@ -45,6 +45,7 @@ use crate::cri_proxy;
 use crate::error::BackendError;
 use crate::exec;
 use crate::logs::{self, DEFAULT_FOLLOW_POLL, DEFAULT_MAX_TAIL_BYTES, LogOptions};
+use crate::node_logs::{self, NodeLogQuery};
 use crate::portforward::{self, BackendDialer, NetnsDialer};
 use crate::route::{self, Query, Route};
 use crate::stats::{self, ResourceStatsSource, StaticStatsSource};
@@ -445,6 +446,7 @@ struct SharedState {
     summary: Option<Arc<dyn SummarySource>>,
     volume_metrics: Option<Arc<dyn VolumeMetricsSource>>,
     configz: Option<Bytes>,
+    node_log_query: Option<NodeLogQuery>,
     summary_permits: Arc<Semaphore>,
     limits: ServerLimits,
     websockets_enabled: bool,
@@ -467,6 +469,7 @@ pub struct KubeletServer {
     summary: Option<Arc<dyn SummarySource>>,
     volume_metrics: Option<Arc<dyn VolumeMetricsSource>>,
     configz: Option<Bytes>,
+    node_log_query: Option<NodeLogQuery>,
     limits: ServerLimits,
     websockets_enabled: bool,
     upgrade_observer: Option<UpgradeObserver>,
@@ -506,6 +509,7 @@ impl KubeletServer {
             summary: None,
             volume_metrics: None,
             configz: None,
+            node_log_query: None,
             limits: ServerLimits::default(),
             websockets_enabled: true,
             upgrade_observer: None,
@@ -562,6 +566,15 @@ impl KubeletServer {
     #[must_use]
     pub fn with_configz(mut self, document: impl Into<Bytes>) -> Self {
         self.configz = Some(document.into());
+        self
+    }
+
+    /// Serve node log queries on `/logs/` (`get nodes/log`): the host's journal and
+    /// `/var/log`, see [`crate::node_logs`]. Off by default, as upstream's
+    /// `enableSystemLogQuery`; without it `/logs/` answers with a fixed placeholder.
+    #[must_use]
+    pub fn with_node_log_query(mut self, query: NodeLogQuery) -> Self {
+        self.node_log_query = Some(query);
         self
     }
 
@@ -650,6 +663,7 @@ impl KubeletServer {
             summary: self.summary,
             volume_metrics: self.volume_metrics,
             configz: self.configz,
+            node_log_query: self.node_log_query,
             summary_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_SUMMARY)),
             limits: self.limits,
             websockets_enabled: self.websockets_enabled,
@@ -979,7 +993,7 @@ async fn dispatch_route(
             }
             Err(err) => body::from_backend_error(&err),
         },
-        Route::Logs => body::text(StatusCode::OK, "logs\n"),
+        Route::Logs => handle_node_logs(req.uri().path(), query, &state).await,
         Route::StatsSummary => {
             let negotiation = compress::negotiate(req.headers());
             if negotiation == compress::Negotiation::NotAcceptable {
@@ -1042,6 +1056,35 @@ async fn dispatch_route(
         Route::PortForward(pod) => {
             handle_port_forward(req, pod, query, state, permit, conn_permit).await
         }
+    }
+}
+
+/// `/logs/…`: a node log query when enabled, else (and for a bare `/logs/`) the placeholder.
+async fn handle_node_logs(
+    path: &str,
+    query: &Query,
+    state: &Arc<SharedState>,
+) -> Response<ResBody> {
+    let placeholder = || body::text(StatusCode::OK, "logs\n");
+    let Some(cfg) = &state.node_log_query else {
+        return placeholder();
+    };
+    let Some(permit) = cfg.try_permit() else {
+        return body::text(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too many concurrent node log queries\n",
+        );
+    };
+    let file = path.strip_prefix("/logs/").unwrap_or_default();
+    match node_logs::prepare(cfg, file, query).await {
+        Ok(None) => placeholder(),
+        Ok(Some(prepared)) => {
+            let (rx, driver) =
+                node_logs::run(cfg.clone(), prepared, permit, state.shutdown.clone());
+            state.tasks.spawn(driver);
+            body::stream_with_encoding(StatusCode::OK, "text/plain; charset=utf-8", rx, None, false)
+        }
+        Err(refusal) => body::text(refusal.status, format!("{}\n", refusal.message)),
     }
 }
 

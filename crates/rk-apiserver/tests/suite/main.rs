@@ -162,6 +162,7 @@ mod dra_r5;
 mod dra_smp;
 mod dra_taint_rules;
 mod dra_v138;
+mod dra_v1beta2;
 mod evictions_w5b;
 mod flowcontrol;
 mod header_count;

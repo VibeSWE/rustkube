@@ -736,6 +736,8 @@ async fn rc16_legacy_missing_registration_never_admits_using_stale_capacity() {
 
 struct UdsGpuPlugin {
     allocs: Arc<AtomicUsize>,
+    /// Health listed for every device; a change sends a new list.
+    health: tokio::sync::watch::Receiver<&'static str>,
 }
 
 impl rk_csi_node::server::GrpcHandler for UdsGpuPlugin {
@@ -801,23 +803,33 @@ impl rk_csi_node::server::GrpcHandler for UdsGpuPlugin {
         Output = Result<rk_csi_node::server::MessageStream, rk_csi_node::Status>,
     > + Send {
         use rk_csi_node::proto::Message as _;
-        use rk_device_plugin::api::{Device, HEALTHY, ListAndWatchResponse};
+        use rk_device_plugin::api::{Device, ListAndWatchResponse};
 
+        let mut health = self.health.clone();
         async move {
             let (tx, rx) = tokio::sync::mpsc::channel(2);
-            let resp = ListAndWatchResponse {
+            let list = |health: &str| ListAndWatchResponse {
                 devices: ["g0", "g1"]
                     .into_iter()
                     .map(|id| Device {
                         id: id.into(),
-                        health: HEALTHY.into(),
+                        health: health.into(),
                         topology: None,
                     })
                     .collect(),
             };
-            let _sent = tx.send(Ok(resp.encode_to_vec())).await;
+            let first = list(*health.borrow_and_update()).encode_to_vec();
+            let _sent = tx.send(Ok(first)).await;
             tokio::spawn(async move {
-                tx.closed().await;
+                loop {
+                    tokio::select! {
+                        () = tx.closed() => return,
+                        Ok(()) = health.changed() => {
+                            let next = list(*health.borrow_and_update()).encode_to_vec();
+                            let _sent = tx.send(Ok(next)).await;
+                        }
+                    }
+                }
             });
             Ok(rx)
         }
@@ -828,6 +840,7 @@ fn spawn_uds_gpu_plugin(
     dp_dir: std::path::PathBuf,
     allocs: Arc<AtomicUsize>,
     registrations: Arc<AtomicUsize>,
+    health: tokio::sync::watch::Receiver<&'static str>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     use rk_csi_node::grpc::UdsChannel;
@@ -842,6 +855,7 @@ fn spawn_uds_gpu_plugin(
                 &plugin_sock,
                 Arc::new(UdsGpuPlugin {
                     allocs: Arc::clone(&allocs),
+                    health: health.clone(),
                 }),
             )
             .expect("serve plugin");
@@ -902,11 +916,13 @@ async fn restart_recovers_intel_style_plugin_and_preserves_allocation() {
 
     let allocs = Arc::new(AtomicUsize::new(0));
     let registrations = Arc::new(AtomicUsize::new(0));
+    let (_health, health_rx) = tokio::sync::watch::channel(rk_device_plugin::api::HEALTHY);
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let plugin_task = spawn_uds_gpu_plugin(
         dp_dir,
         Arc::clone(&allocs),
         Arc::clone(&registrations),
+        health_rx,
         stop_rx,
     );
 
@@ -959,6 +975,73 @@ async fn restart_recovers_intel_style_plugin_and_preserves_allocation() {
         first_dev, second_dev,
         "preserved device allocation was double-allocated after restart"
     );
+
+    stop_tx.send_replace(true);
+    plugin_task.await.expect("plugin task");
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream e2e_node "Device Plugin Failures Pod Status": over the real
+/// registration socket, a running pod and one stuck in `ImagePullBackOff`
+/// report their devices `Healthy`, then `Unhealthy` once the plugin says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_device_health_reaches_the_container_status() {
+    use rk_device_plugin::api::{HEALTHY, UNHEALTHY};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let mut cfg = registration_config(dir.path());
+    cfg.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
+    cfg.node_status_update_frequency = Duration::from_millis(50);
+    let h = Harness::start_with(cfg).await;
+    let (health, health_rx) = tokio::sync::watch::channel(HEALTHY);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let plugin_task = spawn_uds_gpu_plugin(
+        dir.path().to_path_buf(),
+        Arc::default(),
+        Arc::default(),
+        health_rx,
+        stop_rx,
+    );
+    let limit = Duration::from_secs(10);
+    wait_until("2 GPUs advertised", limit, || node_gpus(&h) == gpus(2)).await;
+
+    let mut stuck = gpu_app();
+    stuck.image = "registry.local/missing:1.0".to_owned();
+    h.images.fail_pulls(&stuck.image, u32::MAX);
+    h.create_pod(&pod("first", vec![gpu_app()]));
+    wait_until("first running", limit, || {
+        h.pod("first").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    h.create_pod(&pod("stuck", vec![stuck]));
+    wait_until("image pull back-off", limit, || {
+        h.pod("stuck")
+            .is_some_and(|p| waiting_reason(&p, "app").as_deref() == Some("ImagePullBackOff"))
+    })
+    .await;
+
+    let reports = |name: &str, id: &str, health: &str| {
+        let pod = h.pod(name).expect("pod");
+        let app = status_of(&pod, "app").expect("status");
+        app.allocated_resources_status
+            == [v1::ResourceStatus {
+                name: GPU.to_owned(),
+                resources: vec![v1::ResourceHealth {
+                    resource_id: id.to_owned(),
+                    health: health.to_owned(),
+                    message: None,
+                }],
+            }]
+    };
+    assert!(reports("first", "g0", HEALTHY));
+    assert!(reports("stuck", "g1", HEALTHY));
+    for state in [UNHEALTHY, HEALTHY] {
+        health.send_replace(state);
+        wait_until(state, limit, || {
+            reports("first", "g0", state) && reports("stuck", "g1", state)
+        })
+        .await;
+    }
 
     stop_tx.send_replace(true);
     plugin_task.await.expect("plugin task");

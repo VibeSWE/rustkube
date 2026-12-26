@@ -877,3 +877,124 @@ async fn mirror_pod_restart_preserves_container_status_with_probes() {
 
     h.kubelet.shutdown().await;
 }
+
+/// Upstream `[sig-node] MirrorPod when recreating a static pod it should launch
+/// successfully even if it temporarily failed termination due to volume failing
+/// to unmount [NodeConformance] [Serial] [Slow]`:
+/// * Static pod's runtime/volume UID equals `kubernetes.io/config.hash` (so
+///   host volume directories live at `<pods_dir>/<hash>/volumes/`).
+/// * While volume teardown fails after manifest deletion, the pod volume stays
+///   retained under `hash` and retries until unmount succeeds.
+/// * Once unmount succeeds and the volume + mirror pod are cleaned up,
+///   recreating the identical manifest (same `config.hash`) launches cleanly
+///   and reaches `Running` without colliding with `Shared::finished`.
+#[tokio::test(start_paused = true)]
+async fn static_pod_uses_config_hash_uid_and_recreates_after_transient_unmount_failure() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = config();
+    cfg.static_pod_path = Some(dir.path().to_path_buf());
+    let h = Harness::start_with(cfg).await;
+
+    let static_name = "static-pod-nfs-test";
+    let mirror_name = format!("{static_name}-{NODE}");
+    let yaml = format!(
+        "apiVersion: v1\n\
+         kind: Pod\n\
+         metadata:\n  name: {static_name}\n  namespace: {NS}\n\
+         spec:\n  restartPolicy: Never\n  containers:\n  - name: pod-nfs-vol\n    image: registry.local/busybox:1\n\
+             volumeMounts:\n    - name: nfs-vol\n      mountPath: /mnt\n\
+           volumes:\n  - name: nfs-vol\n    nfs:\n      server: 10.244.0.2\n      path: /\n      readOnly: false\n"
+    );
+    write_trunc_manifest(dir.path(), NS, static_name, &yaml);
+
+    wait_until(
+        "initial nfs mirror pod running",
+        Duration::from_secs(10),
+        || {
+            h.pod(&mirror_name)
+                .is_some_and(|p| p.status.phase == "Running")
+        },
+    )
+    .await;
+
+    let m1 = h.pod(&mirror_name).expect("initial mirror pod");
+    assert_valid_mirror_pod(&h, &m1);
+    let hash = m1
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(CONFIG_HASH_ANNOTATION_KEY))
+        .expect("config.hash")
+        .clone();
+    assert_eq!(
+        h.kubelet.pod_lookup().runtime_uid(&m1.metadata.uid),
+        hash,
+        "static pod runtime UID must match kubernetes.io/config.hash"
+    );
+    assert!(
+        h.vols.plans(&hash).is_some(),
+        "pod volumes must be keyed under config.hash ({hash})"
+    );
+
+    // Block volume teardown (simulating unreachable NFS server), then delete manifest.
+    h.vols.fail_teardowns_of(&hash, true);
+    std::fs::remove_file(manifest_file(dir.path(), NS, static_name)).expect("delete manifest");
+
+    // For 30s of virtual time while unmount fails, the volume stays active and
+    // FailedUnmount events are emitted without losing the static pod's cleanup state.
+    for _ in 0..6 {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(
+            h.vols.plans(&hash).is_some(),
+            "pod volume must remain while teardown fails"
+        );
+    }
+    assert!(
+        h.has_event("FailedUnmount", "volume teardown failed"),
+        "expected FailedUnmount event while volume teardown fails"
+    );
+
+    // Unblock volume teardown (simulating NFS server restart): volume and mirror pod clean up.
+    h.vols.fail_teardowns_of(&hash, false);
+    wait_until(
+        "volume torn down and mirror pod deleted",
+        Duration::from_secs(60),
+        || h.vols.plans(&hash).is_none() && h.pod(&mirror_name).is_none(),
+    )
+    .await;
+    assert!(
+        h.vols.teardowns().contains(&hash),
+        "teardown must have completed for config.hash {hash}"
+    );
+
+    // Recreate the exact same manifest (identical config.hash) and verify it runs.
+    write_trunc_manifest(dir.path(), NS, static_name, &yaml);
+    wait_until(
+        "recreated nfs mirror pod running",
+        Duration::from_secs(15),
+        || {
+            h.pod(&mirror_name)
+                .is_some_and(|p| p.metadata.uid != m1.metadata.uid && p.status.phase == "Running")
+        },
+    )
+    .await;
+    let m2 = h.pod(&mirror_name).expect("recreated mirror pod");
+    assert_valid_mirror_pod(&h, &m2);
+    assert_eq!(
+        h.kubelet.pod_lookup().runtime_uid(&m2.metadata.uid),
+        hash,
+        "recreated static pod must reuse config.hash as runtime UID"
+    );
+    assert!(
+        h.vols.plans(&hash).is_some(),
+        "recreated static pod volumes must be mounted under config.hash"
+    );
+
+    // Clean up.
+    std::fs::remove_file(manifest_file(dir.path(), NS, static_name)).expect("final delete");
+    wait_until("final mirror pod deleted", Duration::from_secs(15), || {
+        h.pod(&mirror_name).is_none() && h.vols.plans(&hash).is_none()
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}

@@ -47,6 +47,13 @@ fn parses_drain_on_sleep_and_control_flags() {
         Ok(false)
     );
     assert!(USAGE.contains("--clear-device-plugin-sockets"));
+    for (flags, on) in [
+        (&[][..], false),
+        (&["--enable-system-log-query"][..], true),
+        (&["--enable-system-log-query=false"][..], false),
+    ] {
+        assert_eq!(parse_run(flags).map(|c| c.enable_system_log_query), Ok(on));
+    }
 
     let drain = ["--data-dir", "--grace", "--critical", "--if-running"];
     let a = parse_control_args(

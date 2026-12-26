@@ -1676,6 +1676,8 @@ pub fn validate_device_taint_rule_status_update(
 mod slice;
 pub use slice::*;
 
+pub mod v1beta2;
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,

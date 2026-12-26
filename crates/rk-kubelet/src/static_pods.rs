@@ -10,7 +10,6 @@ use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
@@ -37,10 +36,6 @@ const SCAN_INTERVAL: Duration = Duration::from_millis(250);
 /// Short retry delay when a file was partially read mid-`O_TRUNC` write or an
 /// API mirror operation failed transiently.
 const FAST_RETRY_INTERVAL: Duration = Duration::from_millis(50);
-
-/// Monotonic process-wide sequence so every static pod incarnation gets a
-/// distinct runtime UID (never colliding with `Shared::finished` tombstones).
-static STATIC_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Mirror pod API observation forwarded from the pod informer to the static
 /// pod controller.
@@ -632,11 +627,9 @@ impl<E: KubeletEnv> Controller<E> {
             }
         }
     }
-    fn alloc_static_uid(config_hash: &str) -> String {
-        let seq = STATIC_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
-        format!("{config_hash}-g{seq}")
-    }
-
+    /// Adopts an existing static pod sandbox across a kubelet restart.
+    /// Matches both upstream's `pod.UID == config_hash` and legacy
+    /// `{config_hash}-g<seq>` UIDs from earlier versions.
     fn adopt_existing_static_uid(
         sandboxes: &[crate::runtime::SandboxInfo],
         key: &(String, String),
@@ -651,11 +644,6 @@ impl<E: KubeletEnv> Controller<E> {
                     && (s.pod_uid == config_hash || s.pod_uid.starts_with(&prefix))
             })
             .max_by_key(|s| (s.ready, s.created_ns))?;
-        if let Some(gen_str) = chosen.pod_uid.strip_prefix(&prefix) {
-            if let Ok(gen_num) = gen_str.parse::<u64>() {
-                STATIC_GEN_SEQ.fetch_max(gen_num.saturating_add(1), Ordering::Relaxed);
-            }
-        }
         Some(chosen.pod_uid.clone())
     }
 
@@ -692,6 +680,14 @@ impl<E: KubeletEnv> Controller<E> {
         if *self.sh.shutdown.borrow() {
             return;
         }
+        // Clear any tombstone from a prior incarnation of this static pod UID
+        // (`config_hash`) so recreating an identical manifest reuses the
+        // upstream-compatible UID cleanly (same lock order as `manager.rs`).
+        self.sh
+            .finished
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|u| u != &uid);
         senders.insert(uid.clone(), tx);
         let wake = self
             .sh
@@ -820,8 +816,10 @@ impl<E: KubeletEnv> Controller<E> {
         adopted_static_uid: Option<String>,
         observed_mirror: Option<&PodObj>,
     ) {
-        let static_uid =
-            adopted_static_uid.unwrap_or_else(|| Self::alloc_static_uid(&spec.config_hash));
+        // Match upstream `pkg/kubelet/config/common.go`: a static pod's
+        // internal kubelet UID equals its `kubernetes.io/config.hash` so pod
+        // volume directories live at `<pods_dir>/<config_hash>/volumes/`.
+        let static_uid = adopted_static_uid.unwrap_or_else(|| spec.config_hash.clone());
         self.sh.mirrors.register_static_name(&key.0, &key.1);
         self.sh.mirrors.register_static_uid(&static_uid);
 

@@ -15,7 +15,8 @@ Buckets:
                  (BY_DESIGN); any other failure of the same spec stays a gap
   both-pass / both-fail (venue) / both-skip / rk-only-pass / rk-fail-up-skip / up-missing / other
 Writes <out>/summary.txt (Markdown-formatted text for $GITHUB_STEP_SUMMARY), <out>/results.tsv,
-<out>/counts.json and <out>/rk-pass.txt (a candidate --baseline for later ratchets).
+<out>/skip-reasons.tsv (one row per skipped side), <out>/counts.json and <out>/rk-pass.txt
+(a candidate --baseline for later ratchets).
 A spec that ran (pass or fail) under a name the plan does not have is reported as unmatched: its result
 is in no bucket, so it can hide a gap. The report is written, then the exit code is 1.
 With --baseline <file> (spec names RustKube passed before), every baseline spec that no longer passes
@@ -101,9 +102,9 @@ def not_selected(state, shard, owner):
 
 
 def load_side(root, owners):
-    """{spec: state} for planned specs. A spec seen several times keeps its worst result."""
+    """Return planned states and skip reasons. A repeated spec keeps its worst result."""
     rank = {"fail": 3, "pass": 2, "skip": 1}
-    out = {}
+    out, reasons = {}, {}
     for path in junit_files(root) if root and os.path.isdir(root) else []:
         try:
             tree = ET.parse(path)
@@ -120,7 +121,14 @@ def load_side(root, owners):
                 continue
             if n not in out or rank[s] > rank[out[n]]:
                 out[n] = s
-    return out
+            if out[n] != "skip":
+                reasons.pop(n, None)
+            elif (el := tc.find("skipped")) is not None:
+                # Ginkgo puts the reason in message. Keep multiline diagnostics on one TSV row.
+                msg = " ".join((el.get("message") or el.text or "").split())
+                if msg and msg != "skipped":
+                    reasons[n] = msg.removeprefix("skipped - ")
+    return out, reasons
 
 
 def by_design(root, owners):
@@ -259,9 +267,9 @@ def main(argv=None):
         plan = json.load(f)
     planned = [n for s in plan["shards"] for n in s["names"]]
     owners = shard_owners(plan)
-    rk = load_side(a.rk, owners)
+    rk, rk_skips = load_side(a.rk, owners)
     have_up = bool(a.up and os.path.isdir(a.up) and junit_files(a.up))
-    up = load_side(a.up, owners) if have_up else {}
+    up, up_skips = load_side(a.up, owners) if have_up else ({}, {})
     stray = sorted(set(unmatched(a.rk, owners)) | set(unmatched(a.up, owners)))
     baseline = None
     if a.baseline and os.path.exists(a.baseline):
@@ -270,6 +278,12 @@ def main(argv=None):
     deliberate = by_design(a.rk, owners)
     rows, counts, regressions = compare(planned, rk, up, baseline, deliberate)
     os.makedirs(a.out, exist_ok=True)
+    with open(os.path.join(a.out, "skip-reasons.tsv"), "w", encoding="utf-8") as f:
+        f.write("bucket\tside\treason\tspec\n")
+        for n, u, r, b in sorted(rows):
+            for side, state, reasons in (("rustkube", r, rk_skips), ("upstream", u, up_skips)):
+                if state == "skip":
+                    f.write(f"{b}\t{side}\t{reasons.get(n, 'unspecified')}\t{n}\n")
     meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note,
             "title": a.title, "up_label": a.up_label}
     with open(os.path.join(a.out, "summary.txt"), "w", encoding="utf-8") as f:

@@ -863,6 +863,47 @@ class TwoNodeFailClosedTest(unittest.TestCase):
         self.assertEqual((out / "PENDING_CLEANUP").read_text().strip(), "abcd1234")
         self.assertIn("STILL PENDING", r.stdout)
 
+    def test_e2e_client_gets_the_suite_and_nothing_else(self):
+        # RK_2N_E2E_CLIENT: ginkgo and its results move to a host that is not a node; the cluster stays on the nodes.
+        b = self.d / "home/.local/bin"
+        (b / "systemctl").write_text("#!/bin/bash\n[ \"$1\" != cat ]\n")  # no guarded unit here
+        (b / "ssh").write_text(f"""#!/bin/bash
+while [ "$1" = -o ]; do shift 2; done
+# Both ends of the tar pipe log concurrently. Append each call and newline together.
+args="$*"
+printf 'ssh %s\\n' "${{args//$'\\n'/ }}" >> {self.log}
+case "$*" in *"cat /var/lib"*) echo kubeconfig;; *SETUP_OK*) echo SETUP_OK;; *client.kubeconfig\\'*|*"tar -x -C"*) cat >/dev/null;; esac
+""")
+        (b / "scp").write_text(f"""#!/bin/bash
+echo "scp ${{@: -2}}" >> {self.log}
+case "${{@: -1}}" in *:*) ;; *) d=$(mktemp -d); echo '<testsuites/>' > $d/junit_01.xml; echo EXIT=0 > $d/ginkgo.log; tar czf "${{@: -1}}" -C $d .; rm -r $d;; esac
+""")
+        (b / "scp").chmod(0o755)
+        bins = self.d / "bins"
+        bins.mkdir()
+        for n in ("rustkube-server-single", "rustkube", "rustkube-anchor", "rustkube-rt", "rustkube-launch"):
+            (bins / n).write_text(n)
+        subprocess.run("sha256sum * > S && mv S SHA256SUMS", shell=True, cwd=bins, check=True)
+        for client, where in (("", "venue-a"), ("venue-c", "venue-c")):
+            with self.subTest(client=client):
+                self.log.unlink(missing_ok=True)
+                r = self.run2n("--bin-dir", str(bins), "--sha", "HEAD", "--focus", "x", "--no-rerun", extra_env={
+                    "RK_NIGHTLY_GUARD": "0", "RK_2N_E2E_SSH": "1", "RK_2N_E2E_CLIENT": client})
+                self.assertIn("main:", r.stdout, r.stdout + r.stderr)
+                calls = self.calls()
+                hosts = lambda part: {re.match(r"(?:ssh |scp .* )(venue-\w)", c).group(1)  # noqa: E731
+                                      for c in calls if part in c and re.match(r"(?:ssh |scp .* )venue-", c)}
+                self.assertEqual(hosts("setsid"), {where})
+                self.assertEqual(hosts("tar czf"), {where})
+                self.assertEqual(hosts("rk-setup-node.sh"), {"venue-a", "venue-b", where})
+                self.assertEqual(hosts("cd /opt/rk-2n-"), {"venue-a", "venue-b"})  # no RustKube on the client
+                self.assertEqual(hosts("get nodes -o wide"), {"venue-a"})
+                self.assertEqual(hosts("client.kubeconfig"), {"venue-c"} if client else set())
+                self.assertEqual(hosts("tar -x -C /var/lib/rk-e2e-ssh"), {"venue-c"} if client else set())
+                up = [c for c in calls if c.startswith("run.sh up")]
+                self.assertEqual(len(up), 1)
+                self.assertNotIn("venue-c", up[0])
+
 
 class RcQualifyTest(unittest.TestCase):
     """R3 / policy 19: a qualifying run refuses binaries that are not the RC build (e.g. thin LTO or

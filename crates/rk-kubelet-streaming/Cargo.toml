@@ -28,7 +28,7 @@ rk-stream.workspace = true
 rustix = { workspace = true, features = ["fs", "net", "pipe", "pty", "termios", "thread"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = "1"
-tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 zstd = { version = "0.13", default-features = false }
 

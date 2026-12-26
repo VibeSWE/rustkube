@@ -723,6 +723,8 @@ pub(super) struct EndpointParams {
     /// The `/configz` document of the agent's kubelet
     /// (`rustkube_server_single::kubelet_configz::render`).
     pub(super) configz: Vec<u8>,
+    /// Serve node log queries (`--enable-system-log-query`).
+    pub(super) node_log_query: bool,
 }
 
 /// The current serving pair: the on-disk one when still usable, else a
@@ -869,6 +871,11 @@ fn build_server(
     .map_err(|e| agent_err(format!("kubelet endpoint: {e}")))?
     .with_serving_cert(Arc::clone(&serving))
     .with_configz(p.configz.clone());
+    let server = if p.node_log_query {
+        server.with_node_log_query(rk_kubelet_streaming::NodeLogQuery::default())
+    } else {
+        server
+    };
     Ok((server, serving))
 }
 

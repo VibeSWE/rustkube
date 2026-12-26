@@ -544,3 +544,57 @@ fn parses_and_validates_pod_manifest_path_flag() {
     bad.pod_manifest_path = Some(PathBuf::new());
     assert!(bad.validate().is_err());
 }
+
+#[test]
+fn parses_and_validates_volume_plugin_dir_flag() {
+    use crate::cli::{Command, is_known_flag, parse_args};
+    assert!(is_known_flag("--volume-plugin-dir"));
+
+    let Command::RunSingleNode(default_cfg) = parse_args(["server"]).unwrap() else {
+        panic!("expected RunSingleNode");
+    };
+    assert_eq!(default_cfg.volume_plugin_dir, None);
+    assert_eq!(
+        default_cfg.effective_volume_plugin_dir(),
+        PathBuf::from(rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR)
+    );
+
+    let Command::RunSingleNode(cfg) = parse_args([
+        "server",
+        "--volume-plugin-dir",
+        "/var/lib/kubelet/volumeplugins",
+    ])
+    .unwrap() else {
+        panic!("expected RunSingleNode");
+    };
+    assert_eq!(
+        cfg.volume_plugin_dir,
+        Some(PathBuf::from("/var/lib/kubelet/volumeplugins"))
+    );
+    assert_eq!(
+        cfg.effective_volume_plugin_dir(),
+        PathBuf::from("/var/lib/kubelet/volumeplugins")
+    );
+
+    for bad_dir in ["", "relative/path", "/bad\0dir"] {
+        let mut bad = ServerConfig::for_tests("/tmp/x");
+        bad.volume_plugin_dir = Some(PathBuf::from(bad_dir));
+        assert!(bad.validate().is_err(), "{bad_dir:?} must be rejected");
+    }
+}
+
+#[test]
+fn system_log_query_is_opt_in() {
+    use crate::cli::{Command, is_known_flag, parse_args};
+    assert!(is_known_flag("--enable-system-log-query"));
+    for (args, on) in [
+        (&["server"][..], false),
+        (&["server", "--enable-system-log-query"][..], true),
+        (&["server", "--enable-system-log-query=false"][..], false),
+    ] {
+        let Command::RunSingleNode(cfg) = parse_args(args.iter().copied()).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(cfg.enable_system_log_query, on, "{args:?}");
+    }
+}

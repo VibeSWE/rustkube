@@ -280,6 +280,9 @@ pub fn builtin_resource(d: &ResourceDef) -> ResourceInfo {
     } else if d.id == ResourceId::HorizontalPodAutoscalers {
         // `autoscaling/v1` HPAs are stored as `autoscaling/v2`.
         ("autoscaling", "v2", "HorizontalPodAutoscaler")
+    } else if d.group == "resource.k8s.io" {
+        // `v1beta2` shares the `v1` storage.
+        (d.group, "v1", d.kind)
     } else {
         (d.group, d.version, d.kind)
     };

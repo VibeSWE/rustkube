@@ -55,7 +55,7 @@ use crate::erased::{DynApiObj, ErasedObj, ErasedVec, KindOps, kind_ops_of};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{AdmissionParamObject, ApiKind, GarbageCollectionPolicy, LifecycleDelete};
 use crate::quota::ChargeReq;
-use crate::registry::{ResourceDef, ResourceId};
+use crate::registry::{DraServing, ResourceDef, ResourceId};
 use crate::selector::Selectors;
 use crate::ssa::Tracking;
 
@@ -1506,9 +1506,9 @@ pub struct ApiPipeline<S: KvStore> {
     /// `apiregistration.k8s.io/v1` APIServices + the aggregation layer
     /// ([`Self::with_aggregation`]).
     pub(crate) aggregation: Option<Arc<crate::aggregation::AggregationState>>,
-    /// `resource.k8s.io/v1` `resourceclaims` storage
-    /// ([`Self::with_dynamic_resources`]).
-    pub(crate) dynamic_resources: bool,
+    /// Served `resource.k8s.io` versions ([`Self::with_dynamic_resources`],
+    /// [`Self::with_resource_v1beta2`]).
+    pub(crate) dynamic_resources: DraServing,
     /// Dynamic admission: webhooks and admission policies
     /// ([`crate::webhook`]).
     pub(crate) hooks: Arc<crate::webhook::AdmissionHooks>,
@@ -1761,7 +1761,7 @@ impl<S: KvStore> ApiPipeline<S> {
             rbac_sync: Arc::new(crate::rbac::RbacSyncState::default()),
             crds: None,
             aggregation: None,
-            dynamic_resources: false,
+            dynamic_resources: DraServing::Off,
             hooks: Arc::new(crate::webhook::AdmissionHooks::default()),
             metrics_api: None,
             component_statuses: None,

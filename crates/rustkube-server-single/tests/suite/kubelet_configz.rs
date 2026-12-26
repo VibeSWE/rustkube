@@ -61,6 +61,11 @@ async fn configz_served_through_the_node_proxy_and_authorized_as_nodes_configz()
     assert_eq!(c["authentication"]["anonymous"]["enabled"], false, "{body}");
     assert_eq!(c["cgroupsPerQOS"], false, "{body}");
     assert!(c.get("staticPodPath").is_none(), "{body}");
+    assert_eq!(
+        c["volumePluginDir"],
+        rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR,
+        "{body}"
+    );
     assert!(c["evictionHard"]["memory.available"].is_string(), "{body}");
 
     // 2. Directly on the kubelet with a ServiceAccount token.
@@ -604,4 +609,40 @@ async fn pinned_kubelet_port_serves_authenticated_configz_on_node_ip_and_loopbac
         tokio::net::TcpStream::connect(loopback_addr).await.is_err(),
         "loopback kubelet listener must close on shutdown"
     );
+}
+
+/// `--enable-system-log-query` reaches the kubelet endpoint, through the API server's node
+/// proxy (query string included), and `/configz`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_log_queries_through_the_node_proxy_are_opt_in() {
+    let Some(node_ip) = host_ip() else {
+        eprintln!("skip: no routable host address (nodes/proxy refuses loopback node IPs)");
+        return;
+    };
+    for on in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        cfg.node_name = NODE.to_owned();
+        cfg.node_ip = node_ip;
+        cfg.enable_system_log_query = on;
+        let handle = SingleNodeServer::start(cfg).await.unwrap();
+        let ca = handle.pki().ca_cert_pem().to_owned();
+        let kc = handle.pki().admin_kubeconfig(handle.server_url());
+        let admin = (kc.client_cert_pem.as_str(), kc.client_key_pem.as_str());
+        for (path, want) in [
+            ("logs/?query", (400, "may not be empty")),
+            ("logs/?query=rk-no-such-unit", (200, "log not found")),
+            ("configz", (200, "\"enableSystemLogQuery\":true")),
+        ] {
+            let uri = format!("/api/v1/nodes/{NODE}/proxy/{path}");
+            let (code, body) = raw_https_get(handle.local_addr(), &uri, &ca, Some(admin)).await;
+            if on {
+                assert_eq!(code, want.0, "{uri}: {body}");
+            } else {
+                assert_eq!(code, 200, "{uri}: {body}");
+            }
+            assert_eq!(body.contains(want.1), on, "{uri}: {body}");
+        }
+        handle.shutdown().await.unwrap();
+    }
 }

@@ -63,6 +63,9 @@ pub use crate::image_volume::ImageVolume;
 #[cfg(target_os = "linux")]
 use crate::runtime::PrivateDir;
 use crate::runtime::{Mount, VolumeHandle};
+#[cfg(target_os = "linux")]
+use crate::volumes_flex::FLEX_MARKERS_DIR;
+pub use crate::volumes_flex::FlexVolume;
 pub use crate::volumes_iscsi::IscsiVolume;
 #[cfg(target_os = "linux")]
 use crate::volumes_iscsi_mount::ISCSI_MARKERS_DIR;
@@ -73,6 +76,8 @@ use crate::volumes_local::{LOCAL_MARKERS_DIR, LocalVolumes};
 #[cfg(target_os = "linux")]
 use crate::volumes_nfs::NFS_MARKERS_DIR;
 pub use crate::volumes_nfs::NfsVolume;
+#[cfg(target_os = "linux")]
+use crate::volumes_nfs_teardown::{NfsTeardown, Probed};
 
 /// What to materialise for one pod volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -131,6 +136,9 @@ pub enum VolumeKind {
     /// Inline `spec.volumes[].iscsi` or `persistentVolumeClaim` bound to an
     /// `iscsi` PV: logged in to and mounted by `crate::volumes_iscsi_mount`.
     Iscsi(Box<IscsiVolume>),
+    /// Inline `spec.volumes[].flexVolume` or `persistentVolumeClaim` bound to a
+    /// `flexVolume` PV: mounted by [`crate::volumes_flex`].
+    Flex(Box<FlexVolume>),
 }
 
 /// Whether a pod's containers may be using its volumes, as the pod worker
@@ -287,6 +295,8 @@ pub enum ClaimSource {
     Nfs(Box<NfsVolume>),
     /// Bound to an `iscsi` PV (`spec.iscsi`).
     Iscsi(Box<IscsiVolume>),
+    /// Bound to a `flexVolume` PV (`spec.flexVolume`).
+    Flex(Box<FlexVolume>),
 }
 
 /// Publishes PVC-bound CSI volumes for [`HostVolumeManager`]. Synchronous:
@@ -486,7 +496,10 @@ impl VolumePlan {
     #[must_use]
     pub fn kubelet_managed(&self) -> bool {
         match &self.kind {
-            VolumeKind::EmptyDir { .. } | VolumeKind::Payload { .. } | VolumeKind::Nfs(_) => true,
+            VolumeKind::EmptyDir { .. }
+            | VolumeKind::Payload { .. }
+            | VolumeKind::Nfs(_)
+            | VolumeKind::Flex(_) => true,
             VolumeKind::Local(_) | VolumeKind::Iscsi(_) => !self.raw_block(),
             _ => false,
         }
@@ -505,6 +518,7 @@ impl VolumePlan {
             VolumeKind::Local(lv) => lv.read_only,
             VolumeKind::Nfs(nv) => nv.read_only,
             VolumeKind::Iscsi(iv) => iv.read_only,
+            VolumeKind::Flex(fv) => fv.read_only,
             _ => false,
         }
     }
@@ -1641,6 +1655,9 @@ async fn resolve_claim<C: RkClient>(
         ))
         .await;
     }
+    if let ClaimSource::Flex(fv) = &mut source {
+        Box::pin(crate::volumes_flex::resolve(client, ctx, ns, fv)).await;
+    }
     let mut csi = match source {
         ClaimSource::Csi(c) => *c,
         // CSI claims: the CSI host checks nodeAffinity inside every new
@@ -1649,11 +1666,13 @@ async fn resolve_claim<C: RkClient>(
         non_csi @ (ClaimSource::HostPath { .. }
         | ClaimSource::Local { .. }
         | ClaimSource::Nfs(_)
-        | ClaimSource::Iscsi(_)) => {
+        | ClaimSource::Iscsi(_)
+        | ClaimSource::Flex(_)) => {
             if expected_identity.is_some() {
                 let kind = match non_csi {
                     ClaimSource::Nfs(_) => "nfs",
                     ClaimSource::Iscsi(_) => "iscsi",
+                    ClaimSource::Flex(_) => "flexVolume",
                     _ => "hostPath",
                 };
                 return Ok(ClaimSource::Pending(format!(
@@ -2049,6 +2068,9 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     if let Some(iscsi) = pv.spec.persistent_volume_source.iscsi.as_deref() {
         return crate::volumes_iscsi::iscsi_claim(pv_name, pv, iscsi);
     }
+    if let Some(flex) = pv.spec.persistent_volume_source.flex_volume.as_deref() {
+        return crate::volumes_flex::flex_claim(pv_name, pv, flex);
+    }
     match local_path_csi_volume(pv_name, pv) {
         Ok(Some(adopted)) => ClaimSource::Csi(Box::new(adopted)),
         Err(reason) => ClaimSource::Unsupported(reason),
@@ -2105,6 +2127,9 @@ fn referenced(pod: &v1::Pod) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<(S
         }
         if let Some(iscsi) = &src.iscsi {
             secrets.extend(crate::volumes_iscsi::inline_secret(iscsi));
+        }
+        if let Some(flex) = &src.flex_volume {
+            secrets.extend(crate::volumes_flex::inline_secret(flex));
         }
         if let Some(p) = &src.projected {
             for proj in p.sources.iter().flatten() {
@@ -4381,6 +4406,14 @@ pub fn plan_volumes(
                     fsg,
                     fs_group_change_policy(pod),
                 )?,
+                Some(ClaimSource::Flex(fv)) => crate::volumes_flex::plan_claim(
+                    pod,
+                    name,
+                    fv,
+                    read_only,
+                    fsg,
+                    fs_group_change_policy(pod),
+                )?,
                 Some(ClaimSource::Unsupported(why)) => {
                     return Err(err(
                         ErrorKind::Unsupported,
@@ -4433,6 +4466,18 @@ pub fn plan_volumes(
                 pod,
                 name,
                 iscsi,
+                &sources.secrets,
+                fsg,
+                fs_group_change_policy(pod),
+            )?
+        } else if let Some(flex) = src.flex_volume.as_deref() {
+            if !volume_used(pod, name) {
+                continue;
+            }
+            crate::volumes_flex::plan_inline(
+                pod,
+                name,
+                flex,
                 &sources.secrets,
                 fsg,
                 fs_group_change_policy(pod),
@@ -4764,6 +4809,7 @@ mod host_volume_manager {
         },
         Local(crate::volumes_local::LocalPrepared),
         Nfs(crate::volumes_nfs::NfsPrepared),
+        Flex(crate::volumes_flex::FlexPrepared),
         /// Everything is checked and compared under the stripe.
         Iscsi,
     }
@@ -4809,6 +4855,10 @@ mod host_volume_manager {
         locks: [Mutex<StripeState>; VOLUME_LOCK_STRIPES],
         payload_writes: std::sync::atomic::AtomicU64,
         local: LocalVolumes,
+        pub(super) nfs: NfsTeardown,
+        /// FlexVolume plugin directory (`--volume-plugin-dir`, default
+        /// [`crate::config::defaults::VOLUME_PLUGIN_DIR`]).
+        volume_plugin_dir: PathBuf,
         csi: Option<CsiHost>,
     }
 
@@ -4909,6 +4959,8 @@ mod host_volume_manager {
         nfs: Option<&'a std::fs::File>,
         /// [`ISCSI_MARKERS_DIR`].
         iscsi: Option<&'a std::fs::File>,
+        /// [`FLEX_MARKERS_DIR`].
+        flex: Option<&'a std::fs::File>,
         /// [`EMPTY_DIR_MARKERS_DIR`].
         empty_dir: Option<&'a std::fs::File>,
         /// [`EMPTY_DIR_READY_DIR`] (setup only).
@@ -5217,7 +5269,9 @@ mod host_volume_manager {
         payload: Option<std::fs::File>,
         empty_dir: Option<std::fs::File>,
         local: Option<std::fs::File>,
+        nfs: Option<std::fs::File>,
         iscsi: Option<std::fs::File>,
+        flex: Option<std::fs::File>,
         image_records: Option<std::fs::File>,
     }
 
@@ -5287,6 +5341,8 @@ mod host_volume_manager {
                 locks: core::array::from_fn(|_| Mutex::new(StripeState::default())),
                 payload_writes: std::sync::atomic::AtomicU64::new(0),
                 local: LocalVolumes::default(),
+                nfs: NfsTeardown::default(),
+                volume_plugin_dir: PathBuf::from(crate::config::defaults::VOLUME_PLUGIN_DIR),
                 csi: None,
             }
         }
@@ -5316,6 +5372,14 @@ mod host_volume_manager {
         #[must_use]
         pub fn with_csi(mut self, host: Arc<dyn CsiVolumeHost>) -> Self {
             self.csi = Some(CsiHost(host));
+            self
+        }
+
+        /// Overrides the FlexVolume plugin directory (default:
+        /// [`crate::config::defaults::VOLUME_PLUGIN_DIR`]).
+        #[must_use]
+        pub fn with_volume_plugin_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+            self.volume_plugin_dir = dir.into();
             self
         }
 
@@ -5513,6 +5577,11 @@ mod host_volume_manager {
                 VolumeKind::Nfs(nv) => {
                     return Ok(Prepared::Nfs(crate::volumes_nfs::prepare(
                         pod_uid, name, nv,
+                    )?));
+                }
+                VolumeKind::Flex(fv) => {
+                    return Ok(Prepared::Flex(crate::volumes_flex::prepare(
+                        pod_uid, name, fv,
                     )?));
                 }
                 VolumeKind::Iscsi(_) => return Ok(Prepared::Iscsi),
@@ -5732,6 +5801,20 @@ mod host_volume_manager {
                         )?,
                         _ => None,
                     },
+                    Prepared::Flex(prep) => match &plan.kind {
+                        VolumeKind::Flex(fv) => crate::volumes_flex::setup_locked(
+                            crate::volumes_flex::SetupCtx {
+                                parent,
+                                volumes_dir,
+                                marker_dir: markers.flex,
+                                volume_plugin_dir: &self.volume_plugin_dir,
+                                name: &plan.name,
+                            },
+                            fv,
+                            prep,
+                        )?,
+                        _ => None,
+                    },
                     Prepared::Iscsi => match &plan.kind {
                         VolumeKind::Iscsi(iv) => crate::volumes_iscsi_mount::setup_locked(
                             &crate::volumes_iscsi_mount::SetupCtx {
@@ -5838,6 +5921,10 @@ mod host_volume_manager {
         /// it is detached by the pod's real teardown (deletion / orphan cleanup)
         /// only. See [`recorded_kind`] and [`detach_decision`]: a kind-marker
         /// lookup error keeps that mount and fails the release.
+        ///
+        /// With `nfs` (pod deletion), NFS volumes are unmounted by
+        /// [`NfsTeardown::unmount`] instead of detached lazily. A failure there
+        /// keeps the pod directory, after every other volume was released.
         #[allow(clippy::too_many_arguments)]
         fn teardown_locked<M: MountTable>(
             mounts: &M,
@@ -5852,16 +5939,21 @@ mod host_volume_manager {
             pod_dir: &Path,
             state: &mut StripeState,
             local: Option<&crate::volumes_local::LocalTeardown<'_>>,
+            nfs: Option<(&NfsTeardown, &Probed)>,
         ) -> Result<(usize, usize)> {
             use rk_mount::rustix::fs::{Mode, OFlags, RawDir, openat};
             let mut seen = 0usize;
             let mut detached = 0usize;
             let mut lookup_failed: Option<Error> = None;
+            let mut nfs_failed: Option<Error> = None;
             let mode = if root.is_some() {
                 TeardownMode::PodDeletion
             } else {
                 TeardownMode::ShutdownRelease
             };
+            if mode == TeardownMode::PodDeletion {
+                crate::volumes_flex::teardown_pod(parent, markers.flex, dir)?;
+            }
             if let Some(parent) = parent {
                 let mut it = RawDir::new(parent, dirents);
                 while let Some(entry) = it.next() {
@@ -5876,6 +5968,26 @@ mod host_volume_manager {
                     }
                     seen = seen.saturating_add(1);
                     state.written.remove(&volume_key(pod_uid, name));
+                    // An NFS volume is never opened here: that would keep its
+                    // mount busy, and a server that is down could block it.
+                    if let Some((nfs, probed)) = nfs {
+                        let unmounted = volume_marked(markers.nfs, name).and_then(|marked| {
+                            marked
+                                .then(|| nfs.unmount(parent, name, probed))
+                                .transpose()
+                        });
+                        match unmounted {
+                            Ok(None) => {}
+                            Ok(Some(was_mounted)) => {
+                                detached = detached.saturating_add(usize::from(was_mounted));
+                                continue;
+                            }
+                            Err(e) => {
+                                nfs_failed.get_or_insert(e);
+                                continue;
+                            }
+                        }
+                    }
                     // Unmount a tmpfs-backed volume (Secret / token / `Memory`).
                     let vol = openat(
                         parent,
@@ -5915,6 +6027,9 @@ mod host_volume_manager {
             if let Some(t) = local {
                 crate::volumes_local::release_pod(t, markers.local, pod_uid)?;
                 crate::volumes_iscsi_mount::release_pod(t, markers.iscsi, pod_uid)?;
+            }
+            if let Some(e) = nfs_failed {
+                return Err(e);
             }
             if let Some(root) = root {
                 if pod_dir.exists() {
@@ -5983,6 +6098,7 @@ mod host_volume_manager {
                 &pod_dir,
                 &mut state,
                 None,
+                None,
             )
             .map(|(_, detached)| detached);
             drop(state);
@@ -6013,6 +6129,13 @@ mod host_volume_manager {
             let pod_dir = self.pods_dir.join(pod_uid);
             let mut dirents = vec![core::mem::MaybeUninit::<u8>::uninit(); TEARDOWN_DIRENT_BUF];
             let mut scratch = PathBuf::with_capacity(dir.as_os_str().len().saturating_add(258));
+            // NFS servers are asked before the stripe is taken: one that is down
+            // must not block the other pods of the stripe. A directory that
+            // cannot be opened is reported by the pass under the stripe.
+            let probed = self
+                .existing_pod_dirs(pod_uid)
+                .map(|d| self.nfs.probe(d.volumes.as_ref(), d.nfs.as_ref()))
+                .unwrap_or_default();
             let mut state = self.stripe(pod_uid);
             let dirs = match self.existing_pod_dirs(pod_uid) {
                 Ok(d) => d,
@@ -6036,10 +6159,13 @@ mod host_volume_manager {
                     return Err(e);
                 }
             };
-            // Pod deletion detaches every other mount (no kind metadata needed).
+            // Pod deletion detaches every other mount; only NFS volumes are
+            // told apart (by their marker).
             let markers = KindMarkers {
                 local: dirs.local.as_ref(),
+                nfs: dirs.nfs.as_ref(),
                 iscsi: dirs.iscsi.as_ref(),
+                flex: dirs.flex.as_ref(),
                 ..KindMarkers::default()
             };
             let teardown = crate::volumes_local::LocalTeardown {
@@ -6060,6 +6186,7 @@ mod host_volume_manager {
                 &pod_dir,
                 &mut state,
                 Some(&teardown),
+                Some((&self.nfs, &probed)),
             );
             drop(state);
             out.map(|(seen, detached)| (seen, detached.saturating_add(images)))
@@ -6108,7 +6235,9 @@ mod host_volume_manager {
             out.payload = child_dir(&pod, PAYLOAD_MARKERS_DIR, None)?;
             out.empty_dir = child_dir(&pod, EMPTY_DIR_MARKERS_DIR, None)?;
             out.local = child_dir(&pod, LOCAL_MARKERS_DIR, None)?;
+            out.nfs = child_dir(&pod, NFS_MARKERS_DIR, None)?;
             out.iscsi = child_dir(&pod, ISCSI_MARKERS_DIR, None)?;
+            out.flex = child_dir(&pod, FLEX_MARKERS_DIR, None)?;
             out.image_records =
                 child_dir(&pod, crate::image_volume::IMAGE_VOLUME_RECORDS_DIR, None)?;
             Ok(out)
@@ -6308,6 +6437,11 @@ mod host_volume_manager {
                 ISCSI_MARKERS_DIR,
                 has(|k| matches!(k, VolumeKind::Iscsi(_))),
             )?;
+            let flex_markers = marker_dir(
+                &pod,
+                FLEX_MARKERS_DIR,
+                has(|k| matches!(k, VolumeKind::Flex(_))),
+            )?;
             // `image` volumes: the pod's empty base layer, its kubelet-private
             // mount records and the pinned image store.
             let (image_base, image_records, image_store, image_mounts) =
@@ -6342,6 +6476,7 @@ mod host_volume_manager {
                 local: local_markers.as_ref(),
                 nfs: nfs_markers.as_ref(),
                 iscsi: iscsi_markers.as_ref(),
+                flex: flex_markers.as_ref(),
                 empty_dir_ready: empty_dir_ready.as_ref(),
                 image_base: image_base.as_ref(),
                 image_records: image_records.as_ref(),
@@ -7581,332 +7716,12 @@ mod lock_tests {
 }
 
 #[cfg(test)]
-mod managed_tests {
-    use super::*;
+#[path = "volumes_managed_tests.rs"]
+mod managed_tests;
 
-    /// Env var that turns [`kubelet_dirs_keep_exact_modes_under_any_umask`]
-    /// into its child half, carrying the octal umask to apply (the umask is
-    /// process-wide, so each runs alone in a re-executed test binary and
-    /// never races other tests' file modes).
-    const UMASK_CHILD_ENV: &str = "RK_KUBELET_UMASK_CHILD";
-    const UMASK_CHILD_OK: &str = "rk-kubelet-umask-child-ok";
-    /// Permissive (group-writable), group-only and owner-only service umasks.
-    const UMASKS: [u32; 3] = [0o002, 0o027, 0o077];
-
-    /// F-082 / F-107: every directory the kubelet creates gets its exact
-    /// mode whatever the service umask — shared ones `0755` (never `0775`
-    /// under `0002`, `0750` under `0027` or `0700` under `0077`), private
-    /// ones `0700`, the image-volume base `0555` — checked per created
-    /// component in one child process per umask; a pre-existing directory
-    /// is never re-moded. The child always builds a real fixture: it can
-    /// only pass by checking modes.
-    #[test]
-    fn kubelet_dirs_keep_exact_modes_under_any_umask() {
-        use std::os::unix::fs::PermissionsExt as _;
-        let Some(umask) = std::env::var(UMASK_CHILD_ENV)
-            .ok()
-            .and_then(|v| u32::from_str_radix(&v, 8).ok())
-        else {
-            for umask in UMASKS {
-                let out = std::process::Command::new(std::env::current_exe().expect("test binary"))
-                    .args([
-                        "volumes::managed_tests::kubelet_dirs_keep_exact_modes_under_any_umask",
-                        "--exact",
-                        "--nocapture",
-                        "--test-threads=1",
-                    ])
-                    .env(UMASK_CHILD_ENV, format!("{umask:04o}"))
-                    .output()
-                    .expect("run the umask child");
-                let text = format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                assert!(
-                    out.status.success(),
-                    "umask {umask:04o} child failed: {text}"
-                );
-                let token = format!("{UMASK_CHILD_OK} umask={umask:04o}");
-                assert!(
-                    text.contains(&token),
-                    "umask {umask:04o} child never ran: {text}"
-                );
-            }
-            return;
-        };
-        let _old =
-            rk_mount::rustix::process::umask(rk_mount::rustix::fs::Mode::from_raw_mode(umask));
-        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o7777;
-        let chmod = |p: &Path, m: u32| {
-            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
-        };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos());
-        let base = std::env::temp_dir().join(format!(
-            "rk-kubelet-umask-{umask:04o}-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&base).expect("fixture dir");
-        chmod(&base, 0o755);
-        // The umask is in effect.
-        let plain = base.join("plain");
-        std::fs::create_dir(&plain).expect("mkdir");
-        assert_eq!(
-            mode(&plain),
-            0o777 & !umask,
-            "umask {umask:04o} not in effect"
-        );
-
-        // `create_kubelet_dirs`: every new component exactly 0755.
-        create_kubelet_dirs(&base.join("k/a/b")).expect("kubelet dirs");
-        for c in ["k", "k/a", "k/a/b"] {
-            assert_eq!(
-                mode(&base.join(c)),
-                KUBELET_DIR_MODE,
-                "{c} under umask {umask:04o}"
-            );
-        }
-        // A pre-existing directory keeps its mode; only the new child is set.
-        let pre = base.join("pre");
-        std::fs::create_dir(&pre).expect("mkdir");
-        chmod(&pre, 0o711);
-        create_kubelet_dirs(&pre.join("x")).expect("kubelet dirs");
-        assert_eq!(mode(&pre), 0o711, "pre-existing dir re-moded");
-        assert_eq!(mode(&pre.join("x")), KUBELET_DIR_MODE);
-
-        // `ensure_child_dir`: the requested exact mode, shared and private.
-        let parent = std::fs::File::open(&base).expect("open fixture");
-        let _shared = ensure_child_dir(&parent, "shared", KUBELET_DIR_MODE).expect("shared");
-        let _private = ensure_child_dir(&parent, "private", 0o700).expect("private");
-        assert_eq!(
-            mode(&base.join("shared")),
-            KUBELET_DIR_MODE,
-            "umask {umask:04o}"
-        );
-        assert_eq!(mode(&base.join("private")), 0o700, "umask {umask:04o}");
-
-        // Image-volume base layer: exactly 0555.
-        let _layer = crate::image_volume::open_image_volume_base(&parent).expect("base layer");
-        assert_eq!(
-            mode(&base.join(crate::image_volume::IMAGE_VOLUME_BASE_DIR)),
-            0o555,
-            "umask {umask:04o}"
-        );
-
-        // The manager's own pods root / pod dir / termination-log dir, and a
-        // termination file that reads back through the private walk (only
-        // where the host's temp dir ancestry is kubelet-trustworthy).
-        if let Some(trusted) = crate::runtime::private_test_tmp("rk-kubelet-umask-mgr") {
-            let root = trusted.join("root");
-            let mgr = HostVolumeManager::new(&root, false);
-            let (path, _handle) = mgr
-                .create_termination_log("pod-u", "app.0")
-                .expect("termination log")
-                .expect("supported");
-            let pods = root.join("pods");
-            let pod = pods.join("pod-u");
-            for d in [&root, &pods, &pod] {
-                assert_eq!(
-                    mode(d),
-                    KUBELET_DIR_MODE,
-                    "{} under umask {umask:04o}",
-                    d.display()
-                );
-            }
-            assert_eq!(
-                mode(&pod.join("termination-log")),
-                0o700,
-                "termination-log dir"
-            );
-            assert_eq!(mode(&path), 0o666, "termination-message file");
-            assert_eq!(
-                mgr.read_termination_log(
-                    "pod-u",
-                    "app.0",
-                    crate::termination::MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH
-                )
-                .expect("readable"),
-                Some(Vec::new())
-            );
-            let _cleanup = std::fs::remove_dir_all(&trusted).is_err();
-        }
-        let _cleanup = std::fs::remove_dir_all(&base).is_err();
-        println!("{UMASK_CHILD_OK} umask={umask:04o}");
-    }
-
-    /// Astra R3 P1-6: only volumes the kubelet materialised itself are
-    /// marked kubelet-managed; a `hostPath` volume is never — even when it
-    /// names a directory beneath the kubelet's own root.
-    #[test]
-    fn host_path_mounts_are_never_kubelet_managed() {
-        let root = std::env::temp_dir().join(format!("rk-kubelet-managed-{}", std::process::id()));
-        let _fresh = std::fs::remove_dir_all(&root).is_err();
-        let inside = root.join("hp-inside-root");
-        let mgr = HostVolumeManager::new(&root, false);
-        let plans = vec![
-            VolumePlan {
-                name: "scratch".to_owned(),
-                kind: VolumeKind::EmptyDir {
-                    memory: false,
-                    size_limit: None,
-                    mode: None,
-                    fs_group: None,
-                },
-            },
-            VolumePlan {
-                name: "host".to_owned(),
-                kind: VolumeKind::HostPath {
-                    path: inside.to_string_lossy().into_owned(),
-                    type_: "DirectoryOrCreate".to_owned(),
-                    read_only: false,
-                },
-            },
-        ];
-        assert!(plans.first().is_some_and(VolumePlan::kubelet_managed));
-        assert!(!plans.get(1).is_some_and(VolumePlan::kubelet_managed));
-        let vols = mgr.setup("pod-m", &plans).expect("setup");
-        assert_eq!(
-            vols.managed.iter().map(String::as_str).collect::<Vec<_>>(),
-            ["scratch"]
-        );
-        let mut c = v1::Container::default();
-        for (name, path) in [("scratch", "/scratch"), ("host", "/host")] {
-            c.volume_mounts.push(v1::VolumeMount {
-                name: name.to_owned(),
-                mount_path: path.to_owned(),
-                ..v1::VolumeMount::default()
-            });
-        }
-        let mounts = container_mounts(&c, &vols, &BTreeSet::new(), false, true, &|s| s.to_owned())
-            .expect("mounts");
-        let managed: Vec<(&str, bool)> = mounts
-            .iter()
-            .map(|m| (m.container_path.as_str(), m.kubelet_managed))
-            .collect();
-        assert_eq!(managed, [("/scratch", true), ("/host", false)]);
-        assert!(
-            mounts
-                .iter()
-                .any(|m| m.host_path.starts_with(&root) && !m.kubelet_managed),
-            "a hostPath under the kubelet root stays unmanaged"
-        );
-        mgr.teardown("pod-m").expect("teardown");
-        let _cleanup = std::fs::remove_dir_all(&root).is_err();
-    }
-
-    /// Termination-message files: created exclusively `0666` in a
-    /// kubelet-private `0700` directory, pinned by the creating fd, and read
-    /// back only while the name still names that very inode.
-    #[test]
-    fn termination_log_files_keep_their_created_identity() {
-        use std::os::unix::fs::PermissionsExt as _;
-
-        let Some(base) = crate::runtime::private_test_tmp("rk-kubelet-term") else {
-            return;
-        };
-        let root = base.join("root");
-        let mgr = HostVolumeManager::new(&root, false);
-        let max = crate::termination::MAX_CONTAINER_TERMINATION_MESSAGE_LENGTH;
-        assert_eq!(
-            mgr.read_termination_log("pod-t", "app.0", max)
-                .expect("none"),
-            None
-        );
-        let (path, handle) = mgr
-            .create_termination_log("pod-t", "app.0")
-            .expect("create")
-            .expect("supported");
-        let dir = root.join("pods").join("pod-t").join("termination-log");
-        assert_eq!(path, dir.join("app.0"));
-        let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o7777;
-        assert_eq!(mode(&dir), 0o700);
-        assert_eq!(mode(&path), 0o666);
-        assert_eq!(
-            crate::termination::ident_of(&handle).expect("ident"),
-            crate::termination::ident_of(std::fs::File::open(&path).expect("open")).expect("ident")
-        );
-        assert_eq!(
-            mgr.read_termination_log("pod-t", "app.0", max)
-                .expect("empty"),
-            Some(Vec::new())
-        );
-        std::fs::write(&path, b"OK").expect("container writes");
-        assert_eq!(
-            mgr.read_termination_log("pod-t", "app.0", max)
-                .expect("read")
-                .as_deref(),
-            Some(&b"OK"[..])
-        );
-        // A replacement inode at the same name is refused, as is a symlink.
-        std::fs::remove_file(&path).expect("unlink");
-        std::fs::write(&path, b"planted").expect("plant");
-        assert!(mgr.read_termination_log("pod-t", "app.0", max).is_err());
-        std::fs::remove_file(&path).expect("unlink");
-        std::os::unix::fs::symlink("/etc/hostname", &path).expect("symlink");
-        assert!(mgr.read_termination_log("pod-t", "app.0", max).is_err());
-        // A file without an identity record is unverifiable.
-        std::fs::remove_file(&path).expect("unlink");
-        std::fs::write(dir.join("app.1"), b"x").expect("plant");
-        assert!(mgr.read_termination_log("pod-t", "app.1", max).is_err());
-        // A fresh attempt replaces whatever is at its name.
-        mgr.create_termination_log("pod-t", "app.1")
-            .expect("recreate");
-        assert_eq!(
-            mgr.read_termination_log("pod-t", "app.1", max)
-                .expect("fresh"),
-            Some(Vec::new())
-        );
-        // An incarnation's source record round-trips and is dropped by the
-        // next creation of its file.
-        assert_eq!(
-            mgr.read_termination_source("pod-t", "app.1").expect("none"),
-            None
-        );
-        mgr.write_termination_source("pod-t", "app.1", b"rec")
-            .expect("record");
-        assert_eq!(
-            mgr.read_termination_source("pod-t", "app.1")
-                .expect("rec")
-                .as_deref(),
-            Some(&b"rec"[..])
-        );
-        mgr.create_termination_log("pod-t", "app.1")
-            .expect("recreate");
-        assert_eq!(
-            mgr.read_termination_source("pod-t", "app.1")
-                .expect("dropped"),
-            None
-        );
-        for bad in ["../x.0", "app", "app.0.ident", "app.0.source", "app.0/x"] {
-            assert!(
-                mgr.write_termination_source("pod-t", bad, b"r").is_err(),
-                "{bad}"
-            );
-            assert!(mgr.read_termination_source("pod-t", bad).is_err(), "{bad}");
-            assert!(mgr.create_termination_log("pod-t", bad).is_err(), "{bad}");
-            assert!(
-                mgr.read_termination_log("pod-t", bad, max).is_err(),
-                "{bad}"
-            );
-        }
-        // A symlinked termination-log directory is refused.
-        std::fs::create_dir_all(root.join("elsewhere")).expect("mkdir");
-        std::fs::create_dir_all(root.join("pods").join("pod-s")).expect("mkdir");
-        std::os::unix::fs::symlink(
-            root.join("elsewhere"),
-            root.join("pods").join("pod-s").join("termination-log"),
-        )
-        .expect("symlink");
-        assert!(mgr.create_termination_log("pod-s", "app.0").is_err());
-        assert!(!root.join("elsewhere").join("app.0").exists());
-        drop(handle);
-        mgr.teardown("pod-t").expect("teardown");
-        assert!(!dir.exists());
-        std::fs::remove_dir_all(&base).ok();
-    }
-}
+#[cfg(test)]
+#[path = "volumes_nfs_outage_tests.rs"]
+mod nfs_outage_tests;
 
 #[cfg(test)]
 mod shutdown_plan_tests {
@@ -7916,14 +7731,14 @@ mod shutdown_plan_tests {
     /// In-memory [`MountTable`]: the host paths currently mounted. Runs
     /// unprivileged everywhere, so every assertion below always executes.
     #[derive(Debug, Default)]
-    struct FakeMounts(RefCell<BTreeSet<PathBuf>>);
+    pub(super) struct FakeMounts(RefCell<BTreeSet<PathBuf>>);
 
     impl FakeMounts {
-        fn mount(&self, path: PathBuf) {
+        pub(super) fn mount(&self, path: PathBuf) {
             assert!(self.0.borrow_mut().insert(path), "never stacked");
         }
 
-        fn mounted(&self, path: &Path) -> bool {
+        pub(super) fn mounted(&self, path: &Path) -> bool {
             self.0.borrow().contains(path)
         }
 
@@ -7956,10 +7771,10 @@ mod shutdown_plan_tests {
     }
 
     const TOKEN: &str = "kube-api-access-x7k2p";
-    const SECRET: &str = "db-creds";
+    pub(super) const SECRET: &str = "db-creds";
     const CACHE: &str = "cache";
 
-    fn payload(plugin: &'static str, name: &str) -> VolumePlan {
+    pub(super) fn payload(plugin: &'static str, name: &str) -> VolumePlan {
         let mut payload = Payload::new();
         payload.insert(
             "token".to_owned(),
