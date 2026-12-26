@@ -285,7 +285,7 @@ pub struct MountEntry {
     pub source: String,
 }
 
-fn unescape_mount_field(field: &str) -> String {
+pub(crate) fn unescape_mount_field(field: &str) -> String {
     const OCTAL: u8 = 8;
     let bytes = field.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

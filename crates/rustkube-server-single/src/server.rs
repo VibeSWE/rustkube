@@ -340,13 +340,12 @@ pub fn build_rt_volume_manager(config: &ServerConfig) -> HostVolumeManager {
     build_rt_volume_manager_with(config, &local)
 }
 
-/// [`build_rt_volume_manager`] over the server's shared built-in driver
-/// (the one the in-process provisioner creates volumes with), so pods
-/// stage / publish exactly the volumes it provisioned.
+/// [`build_rt_volume_manager`] using the same driver as the in-process provisioner.
 #[must_use]
 pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> HostVolumeManager {
     let kcfg = build_kubelet_config(config, None, 0);
-    let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
+    let volumes = HostVolumeManager::new(&kcfg.root_dir, true)
+        .with_volume_plugin_dir(&kcfg.volume_plugin_dir);
     if matches!(local, LocalCsi::Disabled) {
         return volumes;
     }
@@ -365,7 +364,8 @@ where
     S::Watch: 'static,
 {
     let kcfg = build_kubelet_config(config, None, 0);
-    let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
+    let volumes = HostVolumeManager::new(&kcfg.root_dir, true)
+        .with_volume_plugin_dir(&kcfg.volume_plugin_dir);
     let (host, dra) = crate::csi::node_kubelet_csi_host_synced_with_dra(
         local,
         &kcfg.root_dir,
@@ -826,6 +826,7 @@ where
         })
         .with_crds()
         .with_dynamic_resources()
+        .with_resource_v1beta2(config.resource_v1beta2)
         .with_legacy_core_apis(Arc::new(move || {
             let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
             health.snapshot(store_fenced)
@@ -896,6 +897,7 @@ where
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
                 .with_dynamic_resources()
+                .with_resource_v1beta2(config.resource_v1beta2)
                 .with_shared_runtime(pipeline.as_ref()),
             );
             AuditingLoopback::new(LoopbackClient::new(ctrl_pipeline), Arc::clone(&audit))
@@ -2841,6 +2843,7 @@ async fn start_ha_control_plane(
         })
         .with_crds()
         .with_dynamic_resources()
+        .with_resource_v1beta2(config.resource_v1beta2)
         .with_legacy_core_apis(Arc::new(move || {
             let store_fenced = this.upgrade().map(|p| p.store().is_fenced());
             health.snapshot(store_fenced)
@@ -2893,6 +2896,7 @@ async fn start_ha_control_plane(
                 .with_token_issuer(Arc::clone(&sa_issuer))
                 .with_crds()
                 .with_dynamic_resources()
+                .with_resource_v1beta2(config.resource_v1beta2)
                 .with_shared_runtime(pipeline.as_ref()),
             );
             AuditingLoopback::new(LoopbackClient::new(ctrl_pipeline), Arc::clone(&audit))
@@ -5267,6 +5271,8 @@ fn build_kubelet_config(
     kcfg.pod_resources_socket = Some(kcfg.root_dir.join("pod-resources").join("kubelet.sock"));
     kcfg.set_log_layout(&config.log_layout());
     kcfg.static_pod_path.clone_from(&config.pod_manifest_path);
+    kcfg.volume_plugin_dir = config.effective_volume_plugin_dir();
+    kcfg.enable_system_log_query = config.enable_system_log_query;
     if config.local_csi {
         kcfg.labels.insert(
             rk_csi_local::TOPOLOGY_KEY.to_owned(),

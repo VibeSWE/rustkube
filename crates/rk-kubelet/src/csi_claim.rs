@@ -270,7 +270,8 @@ pub async fn operation_csi_volume<C: RkClient>(
         crate::volumes::ClaimSource::HostPath { .. }
         | crate::volumes::ClaimSource::Local { .. }
         | crate::volumes::ClaimSource::Nfs(_)
-        | crate::volumes::ClaimSource::Iscsi(_) => {
+        | crate::volumes::ClaimSource::Iscsi(_)
+        | crate::volumes::ClaimSource::Flex(_) => {
             return Ok(Err(format!(
                 "persistentvolume {pv_name} is no longer a CSI or adopted local-path volume"
             )));
@@ -389,6 +390,7 @@ pub fn held_csi_volume_names(
                         | ClaimSource::Local { .. }
                         | ClaimSource::Nfs(_)
                         | ClaimSource::Iscsi(_)
+                        | ClaimSource::Flex(_)
                 )
             );
             if !ready {

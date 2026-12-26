@@ -355,10 +355,10 @@ async fn run_cri_agent(
     ));
     let runtime = Arc::new(rustkube_cri_client::CriPodRuntime::new(cri_client, rt_cfg));
     #[cfg(target_os = "linux")]
-    let volumes = Arc::new(rk_kubelet::volumes::HostVolumeManager::new(
-        &kubelet_cfg.root_dir,
-        false,
-    ));
+    let volumes = Arc::new(
+        rk_kubelet::volumes::HostVolumeManager::new(&kubelet_cfg.root_dir, false)
+            .with_volume_plugin_dir(&kubelet_cfg.volume_plugin_dir),
+    );
     #[cfg(not(target_os = "linux"))]
     let volumes = Arc::new(rk_kubelet::portable_volumes::PortableVolumeManager::new(
         kubelet_cfg.root_dir.clone(),

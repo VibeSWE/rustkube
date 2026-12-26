@@ -48,6 +48,8 @@ pub mod defaults {
     pub const HEALTHZ_PORT: u16 = 10248;
     /// Default kubelet loopback HTTP read-only port (upstream `readOnlyPort`).
     pub const READ_ONLY_PORT: u16 = 10255;
+    /// Default FlexVolume plugin directory (upstream `DefaultVolumePluginDir`).
+    pub const VOLUME_PLUGIN_DIR: &str = "/usr/libexec/kubernetes/kubelet-plugins/volume/exec";
     /// Max pods.
     pub const MAX_PODS: u32 = 110;
 }
@@ -223,6 +225,13 @@ pub struct KubeletConfig {
     /// `KubeletConfiguration.staticPodPath`). `None` disables static pod
     /// ingestion (and omits `staticPodPath` from `/configz`).
     pub static_pod_path: Option<PathBuf>,
+    /// FlexVolume plugin directory (`--volume-plugin-dir` /
+    /// `KubeletConfiguration.volumePluginDir`, defaulting to
+    /// [`defaults::VOLUME_PLUGIN_DIR`]).
+    pub volume_plugin_dir: PathBuf,
+    /// Serve node log queries on the kubelet's `/logs/`
+    /// (`KubeletConfiguration.enableSystemLogQuery`; off by default, as upstream).
+    pub enable_system_log_query: bool,
     /// Advertise `"linux"` as `kubernetes.io/os` and `nodeInfo.operatingSystem`
     /// (used strictly for macOS Apple Silicon VM-backed Linux CRI workers).
     pub vm_linux_os: bool,
@@ -284,6 +293,8 @@ impl KubeletConfig {
             apparmor_enabled: None,
             seccomp_default: false,
             static_pod_path: None,
+            volume_plugin_dir: PathBuf::from(defaults::VOLUME_PLUGIN_DIR),
+            enable_system_log_query: false,
             vm_linux_os: false,
         }
     }

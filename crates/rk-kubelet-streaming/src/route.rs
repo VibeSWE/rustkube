@@ -42,7 +42,7 @@ pub enum Route {
     Pods,
     /// `/runningpods/` (running pods on this kubelet).
     RunningPods,
-    /// `/logs/…` (kubelet host log listing).
+    /// `/logs/…` (host logs, [`crate::node_logs`]).
     Logs,
     /// `/stats/summary` (upstream `stats/v1alpha1` `Summary`; `GET` or `POST`).
     StatsSummary,

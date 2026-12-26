@@ -477,6 +477,12 @@ pub struct ServerConfig {
     /// Optional static pod manifest directory or file (`--pod-manifest-path`;
     /// disabled by default).
     pub pod_manifest_path: Option<PathBuf>,
+    /// Optional FlexVolume plugin directory override (`--volume-plugin-dir`;
+    /// default [`rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR`]).
+    pub volume_plugin_dir: Option<PathBuf>,
+    /// Serve node log queries on the kubelet's `/logs/`
+    /// (`--enable-system-log-query`; default off).
+    pub enable_system_log_query: bool,
     /// Optional audit log file (in addition to the in-memory ring, if any).
     /// Writes RustKube's native JSON-lines audit schema
     /// (`AuditRecord::to_json_line`), not Kubernetes `audit.k8s.io/v1` `Event`.
@@ -678,6 +684,10 @@ pub struct ServerConfig {
     /// Storage TTL for Kubernetes Events (`--event-ttl`, upstream
     /// `kube-apiserver` default `1h`; `0` disables expiry).
     pub event_ttl: Duration,
+    /// Serve `resource.k8s.io/v1beta2` next to `v1`
+    /// (`--runtime-config resource.k8s.io/v1beta2=true`; default off, as
+    /// upstream leaves every beta group-version off).
+    pub resource_v1beta2: bool,
     /// Serve `apiregistration.k8s.io/v1` `APIService`s and proxy remote
     /// group-versions to extension API servers (the aggregation layer,
     /// default on like upstream `kube-apiserver`). A user `APIService` such
@@ -1157,6 +1167,8 @@ impl ServerConfig {
             },
             log_root: None,
             pod_manifest_path: None,
+            volume_plugin_dir: None,
+            enable_system_log_query: false,
             audit_log_path: None,
             audit_capacity: 16_384,
             audit_ring: false,
@@ -1194,6 +1206,7 @@ impl ServerConfig {
             memory_profile: MemoryProfile::Default,
             history: crate::history::HistoryBudget::default(),
             event_ttl: DEFAULT_EVENT_TTL,
+            resource_v1beta2: false,
             enable_aggregation: true,
             aggregation_resolver: None,
             psa_exemptions: rk_admission::PodSecurityExemptions::default(),
@@ -1560,6 +1573,16 @@ impl ServerConfig {
                 return Err(err_config("--pod-manifest-path must be a non-empty path"));
             }
         }
+        if let Some(plugin_dir) = &self.volume_plugin_dir {
+            if plugin_dir.as_os_str().is_empty()
+                || !plugin_dir.is_absolute()
+                || plugin_dir.to_string_lossy().contains('\0')
+            {
+                return Err(err_config(
+                    "--volume-plugin-dir must be a non-empty absolute path",
+                ));
+            }
+        }
         if self.disable_agent && self.managed_runtime.is_some() {
             return Err(err_config(
                 "--disable-agent cannot be combined with --spawn-runtime",
@@ -1666,6 +1689,15 @@ impl ServerConfig {
     #[must_use]
     pub fn effective_log_root(&self) -> PathBuf {
         self.log_layout().pod_logs_dir
+    }
+
+    /// Resolved FlexVolume plugin directory (`--volume-plugin-dir`, defaulting
+    /// to [`rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR`]).
+    #[must_use]
+    pub fn effective_volume_plugin_dir(&self) -> PathBuf {
+        self.volume_plugin_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR))
     }
 
     /// Unified pod and sibling legacy container log layout.

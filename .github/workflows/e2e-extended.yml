@@ -204,8 +204,12 @@ jobs:
       # install-snapshots.sh: the add-on the snapshot specs need
       RK_2N_SETUP_CMD: ${{ needs.resolve.outputs.tier == 'disruptive' && 'bash tools/e2e-extended/dedicate-control-plane.sh' || 'bash tools/e2e-extended/install-snapshots.sh' }}${{ needs.resolve.outputs.tier == 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || '' }}
       RK_2N_E2E_EXTRA_ARGS: --node-os-distro=ubuntu  # the AppArmor specs skip on any other distro
-      RK_NSPAWN_NODES: ${{ needs.resolve.outputs.tier == 'zones' && 'rkA rkB rkC rkD rkE rkF' || needs.resolve.outputs.tier == 'disruptive' && 'rkA rkB rkC' || 'rkA rkB' }}
-      RK_2N_E2E_SSH: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || '' }}  # the specs stop kubelets over SSH
+      RK_NSPAWN_NODES: ${{ needs.resolve.outputs.tier == 'zones' && 'rkA rkB rkC rkD rkE rkF' || contains(fromJSON('["disruptive","features"]'), needs.resolve.outputs.tier) && 'rkA rkB rkC' || 'rkA rkB' }}
+      # features: rkC is not a cluster node but the client, as the runner is for kind: the LoadBalancer specs test from outside
+      RK_2N_E2E_CLIENT: ${{ needs.resolve.outputs.tier == 'features' && 'rkC' || '' }}
+      RK_2N_E2E_SSH: ${{ contains(fromJSON('["disruptive","features"]'), needs.resolve.outputs.tier) && '1' || '' }}  # the specs stop kubelets or read node journals over SSH
+      RK_2N_NODE_LOG_QUERY: ${{ needs.resolve.outputs.tier == 'features' && '1' || '' }}  # off by default, as upstream
+      RK_2N_RUNTIME_CONFIG: ${{ needs.resolve.outputs.tier == 'features' && 'resource.k8s.io/v1beta2=true' || '' }}  # off by default, as upstream
       RK_2N_LB_MODE: ${{ needs.resolve.outputs.tier == 'features' && 'l2' || '' }}
       RK_2N_LB_POOL: ${{ needs.resolve.outputs.tier == 'features' && '10.77.0.240-10.77.0.250' || '' }}
     steps:
@@ -262,7 +266,7 @@ jobs:
           RK_NSPAWN_LOOP: "64"      # csi-hostpath block / local blockfs tests need losetup inside the nodes, which share them
           RK_NSPAWN_NFS: "1"        # in-tree NFS / NFSv3 volume tests need mount.nfs (nfs-common) inside the nodes
           RK_NSPAWN_SECURITY: "1"   # AppArmor + subordinate IDs, as on an Ubuntu server
-          RK_NSPAWN_NODE_SSH: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || '0' }}
+          RK_NSPAWN_NODE_SSH: ${{ contains(fromJSON('["disruptive","features"]'), needs.resolve.outputs.tier) && '1' || '0' }}
           RK_NSPAWN_XFS: ${{ needs.resolve.outputs.tier == 'features' && '1' || '0' }}
         # sudo -E is ignored on GitHub runners (env_reset), so pass the variables explicitly.
         run: sudo env RK_NSPAWN_NODES="$RK_NSPAWN_NODES" RK_NSPAWN_DNS="$RK_NSPAWN_DNS" RK_NSPAWN_LOOP="$RK_NSPAWN_LOOP" RK_NSPAWN_NFS="$RK_NSPAWN_NFS" RK_NSPAWN_XFS="$RK_NSPAWN_XFS" RK_NSPAWN_SECURITY="$RK_NSPAWN_SECURITY" RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
@@ -278,7 +282,7 @@ jobs:
           focus=$(cat "dl/e2e-ext-plan/$SHARD.focus")
           # An empty --focus would make nightly-2n.sh run every spec.
           [ -n "$focus" ] || { echo "::error::empty focus for $SHARD"; exit 1; }
-          extra=(); for n in $RK_NSPAWN_NODES; do case $n in rkA|rkB) ;; *) extra+=(--extra-agent "$n") ;; esac; done
+          extra=(); for n in $RK_NSPAWN_NODES; do case $n in rkA|rkB|"$RK_2N_E2E_CLIENT") ;; *) extra+=(--extra-agent "$n") ;; esac; done
           rc=0
           bash tools/nightly-conformance/nightly-2n.sh --server-node rkA --agent-node rkB "${extra[@]}" \
             --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$SHA" --procs "$PROCS" --no-rerun --focus "$focus" || rc=$?
@@ -362,12 +366,13 @@ jobs:
           SHARD: ${{ matrix.shard }}
           PROCS: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || inputs.procs || '4' }}
           NODES: ${{ needs.resolve.outputs.tier == 'zones' && '6' || needs.resolve.outputs.tier == 'disruptive' && '3' || '2' }}
-          SSH: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || '' }}
+          SSH: ${{ contains(fromJSON('["disruptive","features"]'), needs.resolve.outputs.tier) && '1' || '' }}
+          FEATURES: ${{ needs.resolve.outputs.tier == 'features' && '1' || '' }}
           # RustKube serves metrics.k8s.io itself; kind needs metrics-server for the HPA specs.
           SETUP: ${{ needs.resolve.outputs.tier == 'disruptive' && 'bash tools/e2e-extended/dedicate-control-plane.sh' || 'bash tools/e2e-extended/install-snapshots.sh && bash tools/e2e-extended/install-metrics-server.sh' }}${{ needs.resolve.outputs.tier == 'zones' && ' && bash tools/e2e-extended/label-zones.sh' || '' }}
         run: >-
           bash tools/e2e-extended/run-upstream-kind.sh --focus-file "plan/$SHARD.focus" --out "results/$SHARD"
-          --procs "$PROCS" --nodes "$NODES" ${SSH:+--ssh} --setup-cmd "$SETUP"
+          --procs "$PROCS" --nodes "$NODES" ${SSH:+--ssh} ${FEATURES:+--features} --setup-cmd "$SETUP"
 
       - name: Upload results
         if: always()

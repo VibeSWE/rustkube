@@ -14,6 +14,7 @@
 )]
 
 mod logs_perf;
+mod node_logs;
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};
@@ -642,6 +643,18 @@ impl TestRig {
 
     /// [`Self::start`], serving `configz` on `/configz` when given.
     async fn start_with(limits: ServerLimits, configz: Option<&'static str>) -> Self {
+        Self::start_configured(limits, |server| match configz {
+            Some(doc) => server.with_configz(doc),
+            None => server,
+        })
+        .await
+    }
+
+    /// [`Self::start`], with `configure` applied to the server.
+    async fn start_configured(
+        limits: ServerLimits,
+        configure: impl FnOnce(KubeletServer) -> KubeletServer,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("helper.sock");
         let log_root = dir.path().join("pods");
@@ -709,10 +722,7 @@ impl TestRig {
         .unwrap()
         .with_stats(stats)
         .with_limits(limits);
-        let server = match configz {
-            Some(doc) => server.with_configz(doc),
-            None => server,
-        };
+        let server = configure(server);
 
         let handle = server
             .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))

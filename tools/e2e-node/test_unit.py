@@ -254,7 +254,79 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("--healthz-port 10248", rk_sh)
         self.assertIn("--read-only-port 10255", rk_sh)
         self.assertIn("/var/lib/rustkube-agent/kubelet/pod-resources", rk_sh)
+        self.assertIn("/var/lib/rustkube/kubelet/pods", rk_sh)
+        self.assertIn("/var/lib/rustkube-agent/kubelet/pods", rk_sh)
+        self.assertIn('ln -s "$PODS_SRC" /var/lib/kubelet/pods', rk_sh)
         self.assertIn("kubernetes.io/kubelet-serving", rk_sh)
+        self.assertIn("ensure_nfs_client", rk_sh)
+        self.assertLess(rk_sh.index('read_focus "$FOCUS_FILE"'), rk_sh.index("ensure_nfs_client"))
+        with open(os.path.join(HERE, "run-upstream.sh")) as f:
+            up_sh = f.read()
+        self.assertIn("ensure_nfs_client", up_sh)
+        self.assertLess(up_sh.index('read_focus "$FOCUS_FILE"'), up_sh.index("ensure_nfs_client"))
+
+        # Functional checks for ensure_nfs_client in common.sh:
+        # 1. Only the serial tier focus triggers NFS client installation.
+        rows = plan.read_list(LIST)
+        common_sh = os.path.join(HERE, "common.sh")
+        for tier, shards in (("default", 3), ("slow", 3), ("all", 5), ("phase2", 1)):
+            for sh in plan.build_plan(rows, tier, shards)["shards"]:
+                r = subprocess.run(
+                    ["bash", "-c", f'set -euo pipefail; source "{common_sh}"; FOCUS="$1"; RK_E2E_MOUNT_NFS=/nonexistent ensure_nfs_client', "_", sh["focus"]],
+                    capture_output=True, text=True,
+                )
+                self.assertEqual(r.returncode, 0, f"tier {tier}/{sh['id']} should not trigger nfs install: {r.stderr}")
+
+        serial_focus = plan.build_plan(rows, "serial", 1)["shards"][0]["focus"]
+        with tempfile.TemporaryDirectory() as d:
+            fake_bin = os.path.join(d, "bin")
+            os.makedirs(fake_bin)
+            log_file = os.path.join(d, "calls.log")
+            fake_mount_nfs = os.path.join(d, "mount.nfs")
+            with open(os.path.join(fake_bin, "apt-get"), "w") as f:
+                f.write(
+                    "#!/usr/bin/env bash\n"
+                    f'echo "apt-get $*" >> "{log_file}"\n'
+                    'if [[ "$*" == *"install"*"nfs-common"* ]]; then\n'
+                    f'  printf "#!/bin/sh\\nexit 0\\n" > "{fake_mount_nfs}"\n'
+                    f'  chmod 0755 "{fake_mount_nfs}"\n'
+                    "fi\n"
+                )
+            os.chmod(os.path.join(fake_bin, "apt-get"), 0o755)
+            with open(os.path.join(fake_bin, "modprobe"), "w") as f:
+                f.write(f'#!/usr/bin/env bash\necho "modprobe $*" >> "{log_file}"\n')
+            os.chmod(os.path.join(fake_bin, "modprobe"), 0o755)
+
+            # Missing mount.nfs -> installs nfs-common and loads nfs modules.
+            r = subprocess.run(
+                ["bash", "-c", f'set -euo pipefail; PATH="{fake_bin}:$PATH"; source "{common_sh}"; FOCUS="$1"; RK_E2E_MOUNT_NFS="{fake_mount_nfs}" ensure_nfs_client', "_", serial_focus],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            with open(log_file) as f:
+                calls = f.read().splitlines()
+            self.assertTrue(any("apt-get" in c and "install" in c and "nfs-common" in c for c in calls), calls)
+            self.assertTrue(any(c.startswith("modprobe -a nfs") for c in calls), calls)
+
+            # Already executable mount.nfs -> skips apt-get, still probes modules.
+            os.remove(log_file)
+            r = subprocess.run(
+                ["bash", "-c", f'set -euo pipefail; PATH="{fake_bin}:$PATH"; source "{common_sh}"; FOCUS="$1"; RK_E2E_MOUNT_NFS="{fake_mount_nfs}" ensure_nfs_client', "_", serial_focus],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            with open(log_file) as f:
+                calls = f.read().splitlines()
+            self.assertFalse(any(c.startswith("apt-get") for c in calls), calls)
+            self.assertTrue(any(c.startswith("modprobe -a nfs") for c in calls), calls)
+
+            # Fail closed (exit 4) when mount.nfs is still absent after install.
+            os.remove(fake_mount_nfs)
+            r = subprocess.run(
+                ["bash", "-c", f'set -euo pipefail; PATH="{fake_bin}:$PATH"; source "{common_sh}"; FOCUS="$1"; RK_E2E_MOUNT_NFS="{d}/still-missing" ensure_nfs_client', "_", serial_focus],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(r.returncode, 4, r.stderr + r.stdout)
 
         # Astra 6.3 L3: EXIT cleanup trap must be installed before creating any
         # /run/systemd/system/*.service unit file or invoking systemctl.

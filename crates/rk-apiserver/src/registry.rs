@@ -131,6 +131,21 @@ pub enum ResourceId {
     /// `resource.k8s.io/v1` `devicetaintrules` (KEP-5055; opt-in: served only
     /// when dynamic resource allocation is enabled, never in [`ALL`]).
     DeviceTaintRules,
+    /// `resource.k8s.io/v1beta2` `deviceclasses` (opt-in: [`DraServing::V1AndV1Beta2`];
+    /// stored as `v1`).
+    DeviceClassesV1Beta2,
+    /// `resource.k8s.io/v1beta2` `resourceclaims` (opt-in: [`DraServing::V1AndV1Beta2`];
+    /// stored as `v1`).
+    ResourceClaimsV1Beta2,
+    /// `resource.k8s.io/v1beta2` `resourceclaimtemplates` (opt-in: [`DraServing::V1AndV1Beta2`];
+    /// stored as `v1`).
+    ResourceClaimTemplatesV1Beta2,
+    /// `resource.k8s.io/v1beta2` `resourceslices` (opt-in: [`DraServing::V1AndV1Beta2`];
+    /// stored as `v1`).
+    ResourceSlicesV1Beta2,
+    /// `resource.k8s.io/v1beta2` `devicetaintrules` (opt-in: [`DraServing::V1AndV1Beta2`];
+    /// stored as `v1`).
+    DeviceTaintRulesV1Beta2,
 }
 
 const _: () = assert!(core::mem::size_of::<ResourceId>() == 1);
@@ -210,6 +225,7 @@ impl ResourceDef {
             ("flowcontrol.apiserver.k8s.io", _) => "flowcontrol.apiserver.k8s.io/v1",
             ("apiextensions.k8s.io", _) => "apiextensions.k8s.io/v1",
             ("apiregistration.k8s.io", _) => "apiregistration.k8s.io/v1",
+            ("resource.k8s.io", "v1beta2") => "resource.k8s.io/v1beta2",
             ("resource.k8s.io", _) => "resource.k8s.io/v1",
             ("storagemigration.k8s.io", _) => "storagemigration.k8s.io/v1",
             _ => "",
@@ -357,12 +373,13 @@ impl ResourceDef {
             | R::PodCertificateRequests => FieldLabelConversion::Custom { namespace: true },
             // `pkg/apis/core/v1/conversion.go:60-72` (Node), `:291-302` (Namespace);
             // `pkg/apis/certificates/v1/conversion.go:30-41` (CertificateSigningRequest, ClusterTrustBundle);
-            // `pkg/apis/resource/v1/conversion.go` (ResourceSlice).
+            // `pkg/apis/resource/{v1,v1beta2}/conversion.go` (ResourceSlice).
             R::Nodes
             | R::Namespaces
             | R::CertificateSigningRequests
             | R::ClusterTrustBundles
-            | R::ResourceSlices => FieldLabelConversion::Custom { namespace: false },
+            | R::ResourceSlices
+            | R::ResourceSlicesV1Beta2 => FieldLabelConversion::Custom { namespace: false },
             _ => FieldLabelConversion::Default,
         }
     }
@@ -801,6 +818,36 @@ def!(DEVICETAINTRULES, DeviceTaintRules, "resource.k8s.io", "v1", "devicetaintru
     prefix = "/registry/devicetaintrules/", sub = SUB_STATUS, gen = true, ret = false,
     cou = false, uu = false, ttl = 0, short = [], fields = []);
 
+// ---- resource.k8s.io/v1beta2 (opt-in) --------------------------------------
+// Beta group-versions are off by default upstream
+// (`--runtime-config=resource.k8s.io/v1beta2=true` turns this one on). It
+// shares the `v1` storage. The REST storage is the `v1` one except for
+// `devicetaintrules`: its `NewRESTLegacy`
+// (`pkg/registry/resource/devicetaintrule/storage/storage.go`) keeps
+// `ReturnDeletedObject: true` and allows an unconditional PUT.
+def!(DEVICECLASSES_V1BETA2, DeviceClassesV1Beta2, "resource.k8s.io", "v1beta2", "deviceclasses",
+    "deviceclass", "DeviceClass", "DeviceClassList", ns = false,
+    prefix = "/registry/deviceclasses/", sub = 0, gen = true, ret = true,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCECLAIMS_V1BETA2, ResourceClaimsV1Beta2, "resource.k8s.io", "v1beta2", "resourceclaims",
+    "resourceclaim", "ResourceClaim", "ResourceClaimList", ns = true,
+    prefix = "/registry/resourceclaims/", sub = SUB_STATUS, gen = false, ret = true,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCECLAIMTEMPLATES_V1BETA2, ResourceClaimTemplatesV1Beta2, "resource.k8s.io", "v1beta2",
+    "resourceclaimtemplates", "resourceclaimtemplate", "ResourceClaimTemplate",
+    "ResourceClaimTemplateList", ns = true,
+    prefix = "/registry/resourceclaimtemplates/", sub = 0, gen = false, ret = true,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+def!(RESOURCESLICES_V1BETA2, ResourceSlicesV1Beta2, "resource.k8s.io", "v1beta2", "resourceslices",
+    "resourceslice", "ResourceSlice", "ResourceSliceList", ns = false,
+    prefix = "/registry/resourceslices/", sub = 0, gen = true, ret = true,
+    cou = false, uu = true, ttl = 0, short = [],
+    fields = ["spec.nodeName", "spec.driver", "spec.pool.name"]);
+def!(DEVICETAINTRULES_V1BETA2, DeviceTaintRulesV1Beta2, "resource.k8s.io", "v1beta2", "devicetaintrules",
+    "devicetaintrule", "DeviceTaintRule", "DeviceTaintRuleList", ns = false,
+    prefix = "/registry/devicetaintrules/", sub = SUB_STATUS, gen = true, ret = true,
+    cou = false, uu = true, ttl = 0, short = [], fields = []);
+
 // ---- storagemigration.k8s.io/v1 -------------------------------------------------
 // Upstream `pkg/registry/storagemigration/storageversionmigration` (KEP-4192,
 // GA in v1.37): cluster-scoped, a `/status` subresource that keeps `spec`,
@@ -1000,8 +1047,55 @@ const DRA_DEFS: [&ResourceDef; 5] = [
     &DEVICETAINTRULES,
 ];
 
-/// [`lookup_opt`] plus the opt-in `resource.k8s.io/v1` kinds when
-/// `dynamic_resources`.
+/// Opt-in `resource.k8s.io/v1beta2` resource definitions, in [`DRA_DEFS`]
+/// order: the same storage served at the beta version.
+const DRA_V1BETA2_DEFS: [&ResourceDef; 5] = [
+    &DEVICECLASSES_V1BETA2,
+    &RESOURCECLAIMS_V1BETA2,
+    &RESOURCECLAIMTEMPLATES_V1BETA2,
+    &RESOURCESLICES_V1BETA2,
+    &DEVICETAINTRULES_V1BETA2,
+];
+
+/// Which `resource.k8s.io` versions the server serves.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DraServing {
+    /// None (the built-in catalog alone).
+    #[default]
+    Off,
+    /// `v1`.
+    V1,
+    /// `v1` (preferred, and the storage version) and `v1beta2`.
+    V1AndV1Beta2,
+}
+
+impl DraServing {
+    /// Every definition served in this mode.
+    fn defs(self) -> impl Iterator<Item = &'static ResourceDef> {
+        let v1: &[&'static ResourceDef] = if self == Self::Off { &[] } else { &DRA_DEFS };
+        let beta: &[&'static ResourceDef] = if self == Self::V1AndV1Beta2 {
+            &DRA_V1BETA2_DEFS
+        } else {
+            &[]
+        };
+        v1.iter().chain(beta).copied()
+    }
+
+    /// Every version `group` / `resource` is served at when it is served at
+    /// more than one (what `matchPolicy: Equivalent` may match a hook rule
+    /// at); empty otherwise.
+    pub(crate) fn equivalent_versions(self, group: &str, resource: &str) -> Vec<String> {
+        if self != Self::V1AndV1Beta2 {
+            return Vec::new();
+        }
+        self.defs()
+            .filter(|d| d.group == group && d.resource == resource)
+            .map(|d| d.version.to_owned())
+            .collect()
+    }
+}
+
+/// [`lookup_opt`] plus the opt-in `resource.k8s.io` kinds of `dra`.
 #[must_use]
 pub fn lookup_served(
     group: &str,
@@ -1009,14 +1103,10 @@ pub fn lookup_served(
     resource: &str,
     crds: bool,
     aggregation: bool,
-    dynamic_resources: bool,
+    dra: DraServing,
 ) -> Option<&'static ResourceDef> {
     lookup_opt(group, version, resource, crds, aggregation).or_else(|| {
-        if !dynamic_resources {
-            return None;
-        }
-        DRA_DEFS
-            .into_iter()
+        dra.defs()
             .find(|d| d.group == group && d.version == version && d.resource == resource)
     })
 }
@@ -1062,14 +1152,14 @@ pub fn installs_group_version(
     version: &str,
     crds: bool,
     aggregation: bool,
-    dynamic_resources: bool,
+    dra: DraServing,
 ) -> bool {
     let is = |d: &ResourceDef| d.group == group && d.version == version;
     in_group_version(group, version).next().is_some()
         || (version == "v1" && matches!(group, "authentication.k8s.io" | "authorization.k8s.io"))
         || (crds && is(&CUSTOMRESOURCEDEFINITIONS))
         || (aggregation && is(&APISERVICES))
-        || (dynamic_resources && DRA_DEFS.into_iter().any(is))
+        || dra.defs().any(is)
 }
 
 /// Every resource served under `group/version`.
@@ -1349,6 +1439,26 @@ macro_rules! with_kind {
                 type $K = $crate::kind::types::DeviceTaintRule;
                 $body
             }
+            __Rid::DeviceClassesV1Beta2 => {
+                type $K = $crate::kind::types::DeviceClassV1Beta2;
+                $body
+            }
+            __Rid::ResourceClaimsV1Beta2 => {
+                type $K = $crate::kind::types::ResourceClaimV1Beta2;
+                $body
+            }
+            __Rid::ResourceClaimTemplatesV1Beta2 => {
+                type $K = $crate::kind::types::ResourceClaimTemplateV1Beta2;
+                $body
+            }
+            __Rid::ResourceSlicesV1Beta2 => {
+                type $K = $crate::kind::types::ResourceSliceV1Beta2;
+                $body
+            }
+            __Rid::DeviceTaintRulesV1Beta2 => {
+                type $K = $crate::kind::types::DeviceTaintRuleV1Beta2;
+                $body
+            }
         }
     }};
 }
@@ -1568,21 +1678,23 @@ mod tests {
             | ResourceId::ResourceClaims
             | ResourceId::ResourceClaimTemplates
             | ResourceId::ResourceSlices
-            | ResourceId::DeviceTaintRules => false,
+            | ResourceId::DeviceTaintRules
+            | ResourceId::DeviceClassesV1Beta2
+            | ResourceId::ResourceClaimsV1Beta2
+            | ResourceId::ResourceClaimTemplatesV1Beta2
+            | ResourceId::ResourceSlicesV1Beta2
+            | ResourceId::DeviceTaintRulesV1Beta2 => false,
         }
     }
 
     #[test]
     fn create_on_update_matches_upstream() {
-        for d in ALL.iter().copied().chain([
-            &CUSTOMRESOURCEDEFINITIONS,
-            &APISERVICES,
-            &DEVICECLASSES,
-            &RESOURCECLAIMS,
-            &RESOURCECLAIMTEMPLATES,
-            &RESOURCESLICES,
-            &DEVICETAINTRULES,
-        ]) {
+        for d in ALL
+            .iter()
+            .copied()
+            .chain([&CUSTOMRESOURCEDEFINITIONS, &APISERVICES])
+            .chain(DraServing::V1AndV1Beta2.defs())
+        {
             assert_eq!(
                 d.create_on_update,
                 upstream_allow_create_on_update(d.id),

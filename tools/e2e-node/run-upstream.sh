@@ -37,6 +37,7 @@ done
 [[ "$PROCS" =~ ^[1-9][0-9]?$ ]] || { echo "bad --procs"; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "needs root"; exit 2; }
 read_focus "$FOCUS_FILE"
+ensure_nfs_client
 W=${RUNNER_TEMP:-/tmp}/rk-node-e2e-up
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)

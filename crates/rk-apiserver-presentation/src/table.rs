@@ -6,11 +6,14 @@
 //! Column names, types, formats, priorities and cell formatting mirror
 //! `k8s.io/kubernetes/pkg/printers/internalversion/printers.go` (`v1.37.3`).
 
+use std::borrow::Borrow;
+
 use rk_api_apiregistration::APIService;
 use rk_api_autoscaling::{HorizontalPodAutoscaler, Scale, autoscaling_v2};
 use rk_api_certificates::{CertificateSigningRequest, ClusterTrustBundle, PodCertificateRequest};
 use rk_api_events::Event as EventV1;
 use rk_api_flowcontrol::{FlowSchema, PriorityLevelConfiguration};
+use rk_api_meta::schema::Message;
 use rk_api_meta::{ListMeta, Table};
 use rk_api_networking::{IPAddress, Ingress, IngressClass, NetworkPolicy, ServiceCIDR};
 use rk_api_node::RuntimeClass;
@@ -24,7 +27,7 @@ use rk_wire::table::{
 };
 use rk_wire::{TableOptions, WireError};
 
-fn dispatch<M: rk_api_meta::schema::Message>(
+fn dispatch<M: Message>(
     items: &[M],
     list: Option<&ListMeta>,
     columns: &[Column],
@@ -1691,13 +1694,14 @@ fn resource_claim_state(c: &ResourceClaim) -> String {
 }
 
 /// Server-side `Table` for `resource.k8s.io/v1` `ResourceClaim` (upstream
-/// `printResourceClaim`: `Name`, `State`, `Age`).
-pub fn resource_claim(
-    items: &[ResourceClaim],
+/// `printResourceClaim`: `Name`, `State`, `Age`), or of its `v1beta2` view.
+pub fn resource_claim<M: Message + Borrow<ResourceClaim>>(
+    items: &[M],
     list: Option<&ListMeta>,
     opts: &TableOptions,
 ) -> Result<Table, WireError> {
     dispatch(items, list, RESOURCE_CLAIM_COLUMNS, opts, |c, now, row| {
+        let c: &ResourceClaim = c.borrow();
         row.push_str(&c.metadata.name);
         row.push_str(&resource_claim_state(c));
         row.push_str(&since(&c.metadata.creation_timestamp, now));
@@ -1731,9 +1735,10 @@ const DEVICE_TAINT_RULE_COLUMNS: &[Column] = &[
     AGE,
 ];
 
-/// Upstream `printDeviceTaint` / `printDeviceTaintRuleList`.
-pub fn device_taint_rule(
-    items: &[DeviceTaintRule],
+/// Upstream `printDeviceTaint` / `printDeviceTaintRuleList` (`v1`, or its
+/// `v1beta2` view).
+pub fn device_taint_rule<M: Message + Borrow<DeviceTaintRule>>(
+    items: &[M],
     list: Option<&ListMeta>,
     opts: &TableOptions,
 ) -> Result<Table, WireError> {
@@ -1743,6 +1748,7 @@ pub fn device_taint_rule(
         DEVICE_TAINT_RULE_COLUMNS,
         opts,
         |r, now, row| {
+            let r: &DeviceTaintRule = r.borrow();
             let taint = &r.spec.taint;
             row.push_str(&r.metadata.name);
             row.push_str(&taint.key);

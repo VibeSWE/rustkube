@@ -445,7 +445,8 @@ impl VolumeManager for PortableVolumeManager {
                 | VolumeKind::Image(_)
                 | VolumeKind::Local(_)
                 | VolumeKind::Nfs(_)
-                | VolumeKind::Iscsi(_) => {
+                | VolumeKind::Iscsi(_)
+                | VolumeKind::Flex(_) => {
                     return Err(err(
                         ErrorKind::Unsupported,
                         format!(

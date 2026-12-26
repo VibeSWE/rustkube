@@ -9,6 +9,7 @@
 //!  POST|GET-upgrade /portForward/{ns}/{pod}[/{uid}] portforward::serve_*(get|create nodes/proxy)
 //!  GET  /metrics/resource                           stats::encode       (get nodes/metrics)
 //!  GET|POST /stats/summary                          summary::encode_summary (get|create nodes/stats)
+//!  GET  /logs/?query=<service|file>                 node_logs (opt-in)  (get nodes/log)
 //!  GET  /healthz                                    "ok"                (get nodes/healthz, fallback get nodes/proxy)
 //!  GET  /configz                                    KubeletServer::with_configz (get nodes/configz, fallback get nodes/proxy)
 //! ```
@@ -53,6 +54,7 @@ mod error;
 pub mod exec;
 mod fdio;
 pub mod logs;
+pub mod node_logs;
 pub mod portforward;
 pub mod route;
 pub mod scm;
@@ -68,6 +70,7 @@ pub use backend::{
     StreamingBackend, TerminalSize,
 };
 pub use error::{BackendError, ErrorKind};
+pub use node_logs::NodeLogQuery;
 pub use server::{
     KubeletServer, ObservedKubeletUpgrade, ReloadableServingCert, ServerHandle, ServerLimits,
     TlsMaterial, UpgradeObserver,

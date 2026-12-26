@@ -432,6 +432,11 @@ impl KubeletEndpointSetup {
             Some(document) => server.with_configz(document),
             None => server,
         };
+        let server = if config.enable_system_log_query {
+            server.with_node_log_query(rk_kubelet_streaming::NodeLogQuery::default())
+        } else {
+            server
+        };
         let handle = server
             .serve_on_listeners(listeners.into_vec())
             .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;

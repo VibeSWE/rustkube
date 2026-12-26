@@ -320,6 +320,15 @@ class Rendering(unittest.TestCase):
         )
         self.assertEqual(set(flags_of(s_argv)) - known, set())
 
+    def test_runtime_config_is_opt_in(self):
+        self.assertNotIn("--runtime-config", t.server_argv(self.p))
+        self.p.runtime_config = "resource.k8s.io/v1beta2=true"
+        argv = t.server_argv(self.p)
+        self.assertEqual(argv[argv.index("--runtime-config") + 1], "resource.k8s.io/v1beta2=true")
+        self.assertNotIn("--runtime-config", t.agent_argv(self.p))
+        known = source_flags(REPO / "crates/rustkube-server-single/src/cli.rs")
+        self.assertEqual(set(flags_of(argv)) - known, set())
+
     def test_server_argv_values(self):
         argv = t.server_argv(self.p)
         kv = dict(zip(argv[2:], argv[3:]))
@@ -673,6 +682,45 @@ class Rendering(unittest.TestCase):
                     t._start_unit(u, argv, "/w/l", "/w", "desc", alias=t.KUBELET_ALIAS)
             finally:
                 t.sh, t.UNIT_FILE_DIR, t.unit_state = orig
+
+    def test_node_log_query_is_opt_in(self):
+        for argv in (t.server_argv(self.p), t.agent_argv(self.p)):
+            self.assertNotIn("--enable-system-log-query", argv)
+        p = plan(cni_profile="conformance", kubelet_service=True, node_log_query=True)
+        for argv, src in ((t.server_argv(p), "crates/rustkube-server-single/src/cli.rs"), (t.agent_argv(p), "crates/rustkube/src/agent.rs")):
+            self.assertIn("--enable-system-log-query", argv)
+            self.assertIn("--enable-system-log-query", source_flags(REPO / src))
+        self.assertFalse(any("--node-log-query" in v for v in t.plan_violations(p)))
+        self.assertTrue(any("--node-log-query" in v for v in t.plan_violations(plan(node_log_query=True))))
+
+    def test_kubelet_journal_unit_is_run_scoped(self):
+        p = plan(cni_profile="conformance", kubelet_service=True, node_log_query=True)
+        orig = (t.sh, t.UNIT_FILE_DIR)
+        calls = []
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                t.sh = lambda argv, timeout=None: (calls.append(argv), (0, "", ""))[1]
+                t.UNIT_FILE_DIR = d
+                path = os.path.join(d, "kubelet.service")
+                t._start_kubelet_journal(p)
+                self.assertEqual(calls[-1], ["systemctl", "start", "kubelet.service"])
+                self.assertEqual(t._stop_kubelet_journal("other000"), "")  # another run's stays
+                self.assertTrue(os.path.exists(path))
+                self.assertNotEqual(t._stop_kubelet_journal(p.run_id), "")
+                self.assertFalse(os.path.exists(path))
+                self.assertEqual(t._stop_kubelet_journal(p.run_id), "")
+            finally:
+                t.sh, t.UNIT_FILE_DIR = orig
+
+    def test_kubelet_journal_command_copies_the_node_agent_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "server.log")
+            Path(log).write_text("rustkube level=INFO component=csi event=a\nrustkube level=INFO component=scheduler event=b\nkubelet dra: c\n")
+            exec_start = next(line for line in t.kubelet_journal_unit("abcd1234", log).splitlines() if line.startswith("ExecStart="))
+            argv = shlex.split(exec_start.removeprefix("ExecStart="))
+            argv[2] = argv[2].replace(" -F ", " ")  # end at the end of the file
+            out = subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout.splitlines()
+            self.assertEqual(out, [f"kubelet log from {log}", "rustkube level=INFO component=csi event=a", "kubelet dra: c"])
 
     def test_mvcc_stats_env_is_opt_in_and_server_only(self):
         u = "rk2n-abcd1234-server-server.service"

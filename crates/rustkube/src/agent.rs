@@ -203,6 +203,9 @@ options:
   --log-root <PATH>               CRI pod-log root (default: <data-dir>/logs; must match
                                   rustkube-rt --log-root)
   --pod-manifest-path <PATH>      directory or file of static Pod manifests (default: disabled)
+  --volume-plugin-dir <PATH>      FlexVolume plugin directory (default: /usr/libexec/kubernetes/kubelet-plugins/volume/exec)
+  --enable-system-log-query       let clients with get nodes/log read the node's journal and
+                                  /var/log through the kubelet's /logs/?query= (default: off)
   --pod-cidr <CIDR>               spec.podCIDR registered for this Node
   --register-with-taints <LIST>   registration taints KEY[=VALUE]:EFFECT[,…]
                                   (EFFECT: NoSchedule, PreferNoSchedule, NoExecute)
@@ -611,6 +614,12 @@ pub struct AgentConfig {
     /// Optional static pod manifest directory or file (`--pod-manifest-path`;
     /// disabled by default).
     pub pod_manifest_path: Option<PathBuf>,
+    /// Optional FlexVolume plugin directory override (`--volume-plugin-dir`;
+    /// default [`rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR`]).
+    pub volume_plugin_dir: Option<PathBuf>,
+    /// Serve node log queries on the kubelet's `/logs/`
+    /// (`--enable-system-log-query`; default off).
+    pub enable_system_log_query: bool,
     /// `spec.podCIDR`.
     pub pod_cidr: Option<String>,
     /// Registration taints (`--register-with-taints`).
@@ -727,6 +736,8 @@ impl AgentConfig {
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
             log_root: None,
             pod_manifest_path: None,
+            volume_plugin_dir: None,
+            enable_system_log_query: false,
             pod_cidr: None,
             taints: Vec::new(),
             labels: BTreeMap::new(),
@@ -776,6 +787,15 @@ impl AgentConfig {
     #[must_use]
     pub fn effective_log_root(&self) -> PathBuf {
         self.log_layout().pod_logs_dir
+    }
+
+    /// Resolved FlexVolume plugin directory (`--volume-plugin-dir`, defaulting
+    /// to [`rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR`]).
+    #[must_use]
+    pub fn effective_volume_plugin_dir(&self) -> PathBuf {
+        self.volume_plugin_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR))
     }
 
     /// Unified pod and legacy container log layout propagated to the kubelet
@@ -859,6 +879,16 @@ impl AgentConfig {
                 || manifest_path.to_string_lossy().contains('\0')
             {
                 return Err(agent_err("--pod-manifest-path must be a non-empty path"));
+            }
+        }
+        if let Some(plugin_dir) = &self.volume_plugin_dir {
+            if plugin_dir.as_os_str().is_empty()
+                || !plugin_dir.is_absolute()
+                || plugin_dir.to_string_lossy().contains('\0')
+            {
+                return Err(agent_err(
+                    "--volume-plugin-dir must be a non-empty absolute path",
+                ));
             }
         }
         if let AgentRuntime::Rt { cgroup_parent, .. } = &self.runtime {
@@ -950,6 +980,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut data_dir = None;
     let mut log_root = None;
     let mut pod_manifest_path = None;
+    let mut volume_plugin_dir = None;
     let mut pod_cidr = None;
     let mut fake = false;
     let mut no_default_cni = false;
@@ -977,6 +1008,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut drain_on_sleep = true;
     let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
     let mut clear_device_plugin_sockets = false;
+    let mut enable_system_log_query = false;
     let (mut local_csi, mut adopt_k3s_local_path) = (true, false);
     let mut memory_profile = rustkube_server_single::MemoryProfile::Default;
     let mut i = 0;
@@ -1021,6 +1053,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--clear-device-plugin-sockets" => {
                 clear_device_plugin_sockets = bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
+            "--enable-system-log-query" => {
+                enable_system_log_query = bool_switch(flag, inline.as_deref())?;
                 i += 1;
                 continue;
             }
@@ -1119,6 +1156,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--pod-manifest-path" => {
                 pod_manifest_path = (!value.is_empty()).then(|| PathBuf::from(value));
             }
+            "--volume-plugin-dir" => volume_plugin_dir = Some(PathBuf::from(value)),
             "--pod-cidr" => pod_cidr = Some(value),
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cri-endpoint" => cri_endpoint = Some(PathBuf::from(value)),
@@ -1254,6 +1292,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         cfg.drain_on_sleep = drain_on_sleep;
         cfg.device_plugin_dir = device_plugin_dir;
         cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
+        cfg.enable_system_log_query = enable_system_log_query;
         cfg.local_csi = local_csi;
         cfg.adopt_k3s_local_path = adopt_k3s_local_path;
         cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
@@ -1269,6 +1308,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 data_dir,
                 log_root,
                 pod_manifest_path,
+                volume_plugin_dir,
                 pod_cidr,
                 taints,
                 labels,
@@ -1330,6 +1370,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     cfg.drain_on_sleep = drain_on_sleep;
     cfg.device_plugin_dir = device_plugin_dir;
     cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
+    cfg.enable_system_log_query = enable_system_log_query;
     cfg.local_csi = local_csi;
     cfg.adopt_k3s_local_path = adopt_k3s_local_path;
     cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
@@ -1350,6 +1391,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             data_dir,
             log_root,
             pod_manifest_path,
+            volume_plugin_dir,
             pod_cidr,
             taints,
             labels,
@@ -1388,6 +1430,7 @@ struct CommonFlags {
     data_dir: Option<PathBuf>,
     log_root: Option<PathBuf>,
     pod_manifest_path: Option<PathBuf>,
+    volume_plugin_dir: Option<PathBuf>,
     pod_cidr: Option<String>,
     taints: Vec<TaintSpec>,
     labels: BTreeMap<String, String>,
@@ -1430,6 +1473,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     }
     cfg.log_root = f.log_root;
     cfg.pod_manifest_path = f.pod_manifest_path;
+    cfg.volume_plugin_dir = f.volume_plugin_dir;
     cfg.pod_cidr = f.pod_cidr;
     cfg.pod_overlay = f.pod_overlay;
     cfg.pod_overlay_given = f.overlay_given;
@@ -2866,7 +2910,8 @@ fn agent_volume_manager_with_driver(
     kubelet_root: &Path,
     client: &RemoteClient,
 ) -> Result<AgentVolumes, AgentError> {
-    let volumes = HostVolumeManager::new(kubelet_root, true);
+    let volumes = HostVolumeManager::new(kubelet_root, true)
+        .with_volume_plugin_dir(cfg.effective_volume_plugin_dir());
     let local = if cfg.local_csi {
         rustkube_server_single::csi::LocalCsi::open_node(
             &cfg.data_dir,
@@ -2956,6 +3001,8 @@ impl AgentKubelet {
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.set_log_layout(&cfg.log_layout());
         kcfg.static_pod_path.clone_from(&cfg.pod_manifest_path);
+        kcfg.volume_plugin_dir = cfg.effective_volume_plugin_dir();
+        kcfg.enable_system_log_query = cfg.enable_system_log_query;
         kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
         kcfg.taints.clone_from(&cfg.taints);
@@ -4847,6 +4894,7 @@ async fn start_endpoint(
         pods: kubelet.pod_lookup(),
         log_root: cfg.effective_log_root(),
         configz: kubelet.configz(cfg, node_ip),
+        node_log_query: cfg.enable_system_log_query,
     };
     let (task, state) = kubelet_endpoint::spawn(params, listener, bg.signal());
     (Some(task), state)
@@ -5717,156 +5765,7 @@ mod tests {
         a.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    #[allow(clippy::unreachable)]
-    fn worker_registry(mode: &str, extra: &[&str]) -> RegistryConfig {
-        let mut argv = args(&[mode, "k", "--node-name", "worker"]);
-        argv.extend(args(extra));
-        match parse_args(&argv) {
-            Ok(AgentCommand::Run(cfg)) => cfg.registry_config().expect("validated registry"),
-            other => unreachable!("unexpected parse result: {other:?}"),
-        }
-    }
-
-    #[test]
-    fn insecure_registry_is_explicit_and_repeatable_in_both_worker_modes() {
-        for mode in ["--kubeconfig", "--bootstrap-kubeconfig"] {
-            let default = worker_registry(mode, &[]);
-            assert!(default.insecure_registries.is_empty());
-            assert!(default.allow_loopback_http_by_default);
-            let cfg = worker_registry(
-                mode,
-                &[
-                    "--insecure-registry=localhost:1",
-                    "--insecure-registry",
-                    "127.0.0.1:65535",
-                    "--insecure-registry",
-                    "[::1]:8080",
-                    "--insecure-registry",
-                    "localhost:1",
-                ],
-            );
-            assert_eq!(
-                cfg.insecure_registries,
-                ["localhost:1", "127.0.0.1:65535", "[::1]:8080"]
-            );
-        }
-    }
-
-    #[test]
-    fn insecure_registry_rejects_non_loopback_and_malformed_authorities() {
-        for invalid in [
-            "",
-            "localhost",
-            "localhost:",
-            "localhost:0",
-            "localhost:+1",
-            "localhost:65536",
-            "localhost:443/path",
-            "http://localhost:80",
-            "localhost.example:80",
-            "0.0.0.0:80",
-            "10.0.0.1:80",
-            "user:registry-secret@127.0.0.1:80",
-            "::1:80",
-            "[::]:80",
-        ] {
-            let parsed = parse_args(&args(&[
-                "--kubeconfig",
-                "k",
-                "--node-name",
-                "worker",
-                "--insecure-registry",
-                invalid,
-            ]));
-            assert!(
-                matches!(parsed, Err(e) if e.contains("--insecure-registry") && !e.contains("registry-secret")),
-                "{invalid:?}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn insecure_registry_fetches_http_for_loopback_worker_authorities() {
-        use rustkube_oci::{ImageReference, MEDIA_TYPE_OCI_MANIFEST_V1, RegistryClient};
-        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-        use tokio::net::TcpListener;
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("address");
-        let ip = addr.to_string();
-        let localhost = format!("localhost:{}", addr.port());
-        let other_port = format!("localhost:{}", if addr.port() == 1 { 2 } else { 1 });
-        let manifest = r#"{
-            "schemaVersion": 2,
-            "config": {
-                "mediaType": "application/vnd.oci.image.config.v1+json",
-                "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000",
-                "size": 2
-            },
-            "layers": []
-        }"#;
-        for (authority, selection, http) in [
-            (&localhost, None, true),
-            (&localhost, Some(&ip), true),
-            (&localhost, Some(&other_port), true),
-            (&localhost, Some(&localhost), true),
-            (&ip, Some(&ip), true),
-        ] {
-            let image = ImageReference::parse(&format!("{authority}/demo:v1")).expect("image");
-            let cfg = match selection {
-                None => worker_registry("--kubeconfig", &[]),
-                Some(host) => worker_registry("--kubeconfig", &["--insecure-registry", host]),
-            };
-            let client = RegistryClient::new(cfg).expect("registry client");
-            let serve = async {
-                let (mut stream, _) = listener.accept().await.expect("accept");
-                if !http {
-                    // TLS handshake record. Closing here must fail the fetch.
-                    assert_eq!(stream.read_u8().await.expect("TLS record"), 0x16);
-                    return;
-                }
-                let mut lines = BufReader::new(&mut stream).lines();
-                assert_eq!(
-                    lines.next_line().await.expect("request").as_deref(),
-                    Some("GET /v2/demo/manifests/v1 HTTP/1.1")
-                );
-                let mut saw_host = false;
-                loop {
-                    let line = lines
-                        .next_line()
-                        .await
-                        .expect("header")
-                        .expect("end of headers");
-                    if line.is_empty() {
-                        break;
-                    }
-                    saw_host |= line.eq_ignore_ascii_case(&format!("host: {authority}"));
-                }
-                assert!(saw_host, "expected the original Host header");
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: {MEDIA_TYPE_OCI_MANIFEST_V1}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{manifest}",
-                    manifest.len()
-                );
-                stream
-                    .write_all(response.as_bytes())
-                    .await
-                    .expect("respond");
-            };
-            let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
-                tokio::join!(serve, client.fetch_manifest(&image, None))
-            })
-            .await
-            .expect("registry exchange timed out");
-            if http {
-                assert_eq!(
-                    result.expect("HTTP manifest").raw_bytes,
-                    manifest.as_bytes()
-                );
-            } else {
-                assert!(result.is_err());
-            }
-        }
-    }
+    mod insecure_registry_tests;
 
     #[test]
     #[allow(clippy::unreachable)]

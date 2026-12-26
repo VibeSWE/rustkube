@@ -113,6 +113,10 @@ Options:
   --log-root <PATH>            CRI pod-log root (default: <data-dir>/logs; e.g. /var/log/pods
                                for upstream layout with sibling /var/log/containers symlinks)
   --pod-manifest-path <PATH>   Directory or file of static Pod manifests (default: disabled)
+  --volume-plugin-dir <PATH>   FlexVolume plugin directory (default: /usr/libexec/kubernetes/kubelet-plugins/volume/exec)
+  --enable-system-log-query[=BOOL]
+                               Let clients with get nodes/log read the node's journal and
+                               /var/log through the kubelet's /logs/?query= (default: false)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
                                a real runtime so pods reach the API, else 127.0.0.1:6443)
@@ -289,6 +293,8 @@ Options:
   --snapshot-dir <PATH>        Directory for scheduled snapshots (default: <data-dir>/snapshots)
   --snapshot-retention <N>     Number of scheduled snapshots to retain after each save (default: 5)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --runtime-config <LIST>      API versions to turn on or off, as GROUP/VERSION[=BOOL],...; the
+                               one switchable version is resource.k8s.io/v1beta2 (default: off)
   --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
                                and list continues from it never get 410 (default: 75s,
                                capped at --compaction-retention; also `--ha-voter`)
@@ -832,6 +838,36 @@ fn apply_service_cidr(cfg: &mut ServerConfig, flag: &str, value: &str) -> Result
     }
 }
 
+/// `--runtime-config` (upstream `cliflag.ConfigurationMap`: `key[=value]`
+/// pairs, a bare key means `true`, a later pair wins). Every other
+/// group-version is either always served or not implemented, so naming one is
+/// an error rather than a setting that silently does nothing.
+fn apply_runtime_config(
+    cfg: &mut ServerConfig,
+    flag: &str,
+    value: &str,
+) -> Result<(), ServerError> {
+    const SWITCHABLE: &str = "resource.k8s.io/v1beta2";
+    for item in value.split(',').map(str::trim) {
+        let (key, on) = item.split_once('=').unwrap_or((item, ""));
+        if key.trim() != SWITCHABLE {
+            return Err(err_config(format!(
+                "invalid {flag} {value:?}: only {SWITCHABLE} can be turned on or off"
+            )));
+        }
+        cfg.resource_v1beta2 = match on.trim() {
+            "" | "true" => true,
+            "false" => false,
+            other => {
+                return Err(err_config(format!(
+                    "invalid {flag} {value:?}: {other:?} is not true or false"
+                )));
+            }
+        };
+    }
+    Ok(())
+}
+
 /// Adds the comma-separated, non-empty entries of `value` (a
 /// `--psa-exempt-*` flag) to `set`; an empty entry is rejected.
 fn extend_csv(
@@ -907,6 +943,7 @@ fn apply_extra_flag(
         f if f.starts_with("--compaction-") => crate::mvcc_compactor::apply(cfg, f, value),
         f if f.starts_with("--snapshot-") => crate::snapshot_scheduler::apply(cfg, f, value),
         "--event-ttl" => Some(parse_duration(flag, value).map(|d| cfg.event_ttl = d)),
+        "--runtime-config" => Some(apply_runtime_config(cfg, flag, value)),
         "--memory-profile" => Some(MemoryProfile::parse(value).map(|p| cfg.memory_profile = p)),
         "--dns-mode" => Some(crate::dns::DnsMode::parse(value).map(|m| cfg.dns_mode = m)),
         "--in-process-dns-bind" => Some(
@@ -1168,6 +1205,7 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
         "--no-aggregation" => |c, on| c.enable_aggregation = !on,
         "--allow-absolute-oci-tar-paths" => |c, on| c.allow_absolute_oci_tar_paths = on,
         "--clear-device-plugin-sockets" => |c, on| c.clear_device_plugin_sockets = on,
+        "--enable-system-log-query" => |c, on| c.enable_system_log_query = on,
         "--allow-volatile-wal" => |c, on| c.wal.allow_volatile = on,
         "--anonymous-auth" => |c, on| {
             c.anonymous_auth = on;
@@ -1282,6 +1320,9 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         "--log-root" => state.cfg.log_root = Some(PathBuf::from(value)),
         "--pod-manifest-path" => {
             state.cfg.pod_manifest_path = (!value.is_empty()).then(|| PathBuf::from(value));
+        }
+        "--volume-plugin-dir" => {
+            state.cfg.volume_plugin_dir = Some(PathBuf::from(value));
         }
         "--kubeconfig" => state.cfg.kubeconfig_out = Some(PathBuf::from(value)),
         "--audit-log" => state.cfg.audit_log_path = Some(PathBuf::from(value)),
@@ -3079,158 +3120,7 @@ mod tests {
         assert_eq!(cfg.runtime, RuntimeMode::Fake);
     }
 
-    #[test]
-    fn no_mode_flag_means_single_node_with_quickstart_defaults() {
-        let Command::RunSingleNode(cfg) = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap()
-        else {
-            panic!("expected RunSingleNode");
-        };
-        assert!(!cfg.disable_agent);
-        assert!(cfg.managed_runtime.is_some());
-        // Pods must reach the API through the `kubernetes` Service.
-        assert_eq!(cfg.bind_addr, QUICKSTART_BIND_ADDR);
-        assert_eq!(cfg.healthz_port, 0);
-        // Sandboxes keep the historical node identity and loopback listener.
-        let Command::RunSingleNode(cfg) = parse_args(["server", "--fake-runtime"]).unwrap() else {
-            panic!("expected RunSingleNode");
-        };
-        assert!(cfg.managed_runtime.is_none());
-        assert_eq!(cfg.bind_addr, crate::config::DEFAULT_BIND_ADDR);
-        assert_eq!(cfg.node_name, crate::config::DEFAULT_NODE_NAME);
-        assert_eq!(cfg.node_ip, IpAddr::from([127, 0, 0, 1]));
-        assert_eq!(cfg.healthz_port, 0);
-        // Explicit flags always win over the defaults.
-        let Command::RunSingleNode(cfg) = parse_args([
-            "server",
-            "--node-name",
-            "n1",
-            "--node-ip",
-            "10.0.0.9",
-            "--healthz-port",
-            "10248",
-        ])
-        .unwrap() else {
-            panic!("expected RunSingleNode");
-        };
-        assert_eq!(cfg.node_name, "n1");
-        assert_eq!(cfg.node_ip, IpAddr::from([10, 0, 0, 9]));
-        assert_eq!(cfg.healthz_port, crate::config::DEFAULT_HEALTHZ_PORT);
-        let Command::RunSingleNode(cfg) =
-            parse_args(["server", "--fake-runtime", "--healthz-port=10248"]).unwrap()
-        else {
-            panic!("expected RunSingleNode");
-        };
-        assert_eq!(cfg.healthz_port, 10248);
-        let Command::RunSingleNode(cfg) = parse_args(["server", "--healthz-port=0"]).unwrap()
-        else {
-            panic!("expected RunSingleNode");
-        };
-        assert_eq!(cfg.healthz_port, 0);
-        assert!(parse_args(["server", "--healthz-port", "not-a-port"]).is_err());
-        let Command::RunSingleNode(cfg) =
-            parse_args(["server", "--bind-addr", "127.0.0.1:7443"]).unwrap()
-        else {
-            panic!("expected RunSingleNode");
-        };
-        assert_eq!(cfg.bind_addr, "127.0.0.1:7443".parse().unwrap());
-        // Reseal never starts a runtime, so no default --spawn-runtime.
-        assert!(
-            parse_args([
-                "server",
-                "--reseal-encryption-marker",
-                "--kms-key-file",
-                "/k"
-            ])
-            .is_ok_and(|c| matches!(c, Command::ResealEncryptionMarker(_)))
-        );
-    }
-
-    /// Runs `f` with the parser's non-root defaults.
-    fn as_user<T>(f: impl FnOnce() -> T) -> T {
-        TEST_AS_ROOT.with(|c| c.set(false));
-        let out = f();
-        TEST_AS_ROOT.with(|c| c.set(true));
-        out
-    }
-
-    #[test]
-    fn non_root_bare_server_runs_the_control_plane_only() {
-        let Command::RunSingleNode(cfg) =
-            as_user(|| parse_args(["server", "--data-dir", "/tmp/rk"])).unwrap()
-        else {
-            panic!("expected RunSingleNode");
-        };
-        assert!(cfg.disable_agent, "no node without root");
-        assert!(cfg.unprivileged_control_plane, "the start-up note is shown");
-        assert!(cfg.managed_runtime.is_none(), "no runtime is spawned");
-        assert_eq!(
-            cfg.bind_addr,
-            crate::config::DEFAULT_BIND_ADDR,
-            "loopback API"
-        );
-        // Flags that are not about the node keep the default.
-        let Command::RunSingleNode(cfg) = as_user(|| {
-            parse_args([
-                "server",
-                "--data-dir",
-                "/tmp/rk",
-                "--no-metrics",
-                "--event-ttl",
-                "2h",
-            ])
-        })
-        .unwrap() else {
-            panic!("expected RunSingleNode");
-        };
-        assert!(cfg.disable_agent && cfg.unprivileged_control_plane);
-    }
-
-    #[test]
-    fn non_root_with_an_explicit_node_choice_keeps_the_node() {
-        for args in [
-            &["server", "--single-node"][..],
-            &["server", "--fake-runtime"],
-            &["server", "--spawn-runtime"],
-            &["server", "--runtime-socket", "/run/ext/rt.sock"],
-            // `--cri-endpoint` counts as a node choice too; parsing it needs the
-            // opt-in `cri` feature, so it is not exercised here.
-        ] {
-            let Command::RunSingleNode(cfg) = as_user(|| parse_args(args.iter().copied())).unwrap()
-            else {
-                panic!("expected RunSingleNode for {args:?}");
-            };
-            assert!(!cfg.disable_agent, "{args:?} asks for a node");
-            assert!(!cfg.unprivileged_control_plane, "{args:?}");
-        }
-        // Explicit control plane only: same mode, no note.
-        let Command::RunSingleNode(cfg) = as_user(|| parse_args(["server", "--no-agent"])).unwrap()
-        else {
-            panic!("expected RunSingleNode");
-        };
-        assert!(cfg.disable_agent && !cfg.unprivileged_control_plane);
-        // `--single-node=false` is still a usage error, not a silent mode switch.
-        let err = as_user(|| parse_args(["server", "--single-node=false"])).unwrap_err();
-        assert!(err.to_string().contains("without a mode"), "{err}");
-    }
-
-    #[test]
-    fn root_bare_server_still_runs_a_full_node() {
-        let Command::RunSingleNode(cfg) = parse_args(["server", "--data-dir", "/tmp/rk"]).unwrap()
-        else {
-            panic!("expected RunSingleNode");
-        };
-        assert!(!cfg.disable_agent && !cfg.unprivileged_control_plane);
-        assert!(cfg.managed_runtime.is_some());
-    }
-
-    #[test]
-    fn quickstart_names_the_non_root_default() {
-        assert!(QUICKSTART.contains("sudo rustkube server "), "{QUICKSTART}");
-        assert!(
-            QUICKSTART.contains("without root: control plane only"),
-            "{QUICKSTART}"
-        );
-    }
+    mod quickstart_tests;
 
     #[test]
     fn disable_list_and_no_agent_alias() {
@@ -3829,6 +3719,41 @@ mod tests {
                 parse(bad).is_err(),
                 "expected error for invalid --event-ttl {bad:?}"
             );
+        }
+    }
+
+    #[test]
+    fn runtime_config_switches_resource_v1beta2_only() {
+        let on = |args: &[&str]| {
+            let args = ["server", "--single-node", "--data-dir", "/tmp/rk"]
+                .into_iter()
+                .chain(args.iter().copied());
+            parse_args(args).map(|c| match c {
+                Command::RunSingleNode(cfg) => cfg.resource_v1beta2,
+                other => panic!("expected RunSingleNode, got {other:?}"),
+            })
+        };
+        assert!(!on(&[]).unwrap(), "beta versions are off by default");
+        for (value, want) in [
+            ("resource.k8s.io/v1beta2=true", true),
+            ("resource.k8s.io/v1beta2", true),
+            ("resource.k8s.io/v1beta2=false", false),
+            (
+                "resource.k8s.io/v1beta2=true, resource.k8s.io/v1beta2=false",
+                false,
+            ),
+        ] {
+            assert_eq!(on(&["--runtime-config", value]).unwrap(), want, "{value}");
+        }
+        for bad in [
+            "",
+            "resource.k8s.io/v1beta2=yes",
+            "resource.k8s.io/v1beta1=true",
+            "resource.k8s.io/v1=false",
+            "api/all=true",
+            "resource.k8s.io/v1beta2=true,",
+        ] {
+            assert!(on(&["--runtime-config", bad]).is_err(), "{bad:?}");
         }
     }
 

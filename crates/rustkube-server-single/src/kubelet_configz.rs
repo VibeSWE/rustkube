@@ -131,6 +131,16 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
     put("clusterDNS", json!(kubelet.cluster_dns));
     put("resolvConf", json!(path_str(&kubelet.resolv_conf_path)));
     put("podLogsDir", json!(path_str(&kubelet.log_root)));
+    if !kubelet.volume_plugin_dir.as_os_str().is_empty() {
+        put(
+            "volumePluginDir",
+            json!(path_str(&kubelet.volume_plugin_dir)),
+        );
+    }
+    if kubelet.enable_system_log_query {
+        put("enableSystemLogHandler", json!(true));
+        put("enableSystemLogQuery", json!(true));
+    }
     if let Some(path) = &kubelet.static_pod_path {
         put("staticPodPath", json!(path_str(path)));
     }
@@ -454,6 +464,7 @@ mod tests {
             "clusterDomain": "cluster.local",
             "resolvConf": "/etc/resolv.conf",
             "podLogsDir": "/var/lib/rustkube/logs",
+            "volumePluginDir": rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR,
             "nodeStatusUpdateFrequency": go_duration(k.node_status_update_frequency),
             "nodeLeaseDurationSeconds": k.node_lease_duration_seconds,
             "maxPods": 110,
@@ -539,6 +550,18 @@ mod tests {
         assert_eq!(with_healthz["healthzPort"], 10248);
         assert_eq!(with_healthz["healthzBindAddress"], "127.0.0.1");
         assert_eq!(with_healthz["readOnlyPort"], 10255);
+    }
+
+    #[test]
+    fn emits_system_log_query_only_when_enabled() {
+        for on in [false, true] {
+            let mut k = sample_config();
+            k.enable_system_log_query = on;
+            let c = kubelet_configuration(&k, &serving(ConfigzRuntime::Native));
+            for key in ["enableSystemLogHandler", "enableSystemLogQuery"] {
+                assert_eq!(c.get(key), on.then_some(&json!(true)), "{key}");
+            }
+        }
     }
 
     #[test]

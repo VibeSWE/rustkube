@@ -243,6 +243,8 @@ fn pv_plugin_name(pv: &PersistentVolume) -> String {
         "kubernetes.io/local".to_owned()
     } else if pv.spec.persistent_volume_source.nfs.is_some() {
         "kubernetes.io/nfs".to_owned()
+    } else if let Some(flex) = pv.spec.persistent_volume_source.flex_volume.as_deref() {
+        super::qualified_plugin_name("kubernetes.io/flexvolume", Some(&flex.driver))
     } else {
         "N/A".to_owned()
     }

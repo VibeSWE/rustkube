@@ -36,6 +36,7 @@ if [ "$USE_SYSTEMD" = 1 ]; then
   [ ! -e /var/lib/rustkube-agent ] || { echo "/var/lib/rustkube-agent exists: run on a fresh host"; exit 4; }
 fi
 read_focus "$FOCUS_FILE"
+ensure_nfs_client
 W=${RUNNER_TEMP:-/tmp}/rk-node-e2e
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
@@ -53,17 +54,23 @@ mkdir -p "$MANIFEST_DIR"
 # [NodeConformance] specs find both CRI logs and legacy container log symlinks at their standard paths.
 # Enable --pod-manifest-path so MirrorPod and MirrorPodWithGracePeriod [NodeConformance] specs read
 # staticPodPath from /configz and exercise local static pods.
-# Expose RustKube's kubelet pod-resources socket at upstream's default path
-# (/var/lib/kubelet/pod-resources/kubelet.sock) so e2e_node PodResourcesAPI specs
-# dial the live UDS gRPC server directly.
+# Expose RustKube's kubelet pod-resources socket (/var/lib/kubelet/pod-resources/kubelet.sock) and
+# pod volume root (/var/lib/kubelet/pods) at upstream's default paths so e2e_node PodResourcesAPI
+# and serial MirrorPod volume-unmount specs inspect them at the standard host paths.
 POD_RESOURCES_SRC=/var/lib/rustkube/kubelet/pod-resources
+PODS_SRC=/var/lib/rustkube/kubelet/pods
 if [ "$USE_SYSTEMD" = 1 ]; then
   POD_RESOURCES_SRC=/var/lib/rustkube-agent/kubelet/pod-resources
+  PODS_SRC=/var/lib/rustkube-agent/kubelet/pods
 fi
-mkdir -p /var/lib/kubelet "$POD_RESOURCES_SRC"
-rm -f /var/lib/kubelet/pod-resources 2>/dev/null || true
+mkdir -p /var/lib/kubelet "$POD_RESOURCES_SRC" "$PODS_SRC"
+chmod 0755 /var/lib/kubelet "$PODS_SRC"
+rm -f /var/lib/kubelet/pod-resources /var/lib/kubelet/pods 2>/dev/null || true
 if [ ! -e /var/lib/kubelet/pod-resources ]; then
   ln -s "$POD_RESOURCES_SRC" /var/lib/kubelet/pod-resources
+fi
+if [ ! -e /var/lib/kubelet/pods ]; then
+  ln -s "$PODS_SRC" /var/lib/kubelet/pods
 fi
 
 # The suite's own API server runs without it (upstream test/e2e_node/services/apiserver.go), so no
