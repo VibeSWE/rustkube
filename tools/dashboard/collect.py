@@ -29,6 +29,7 @@ WORKFLOWS: list[tuple[str, str]] = [
     ("conformance.yml", "Conformance (two-node)"),
     ("conformance-smoke.yml", "Conformance smoke"),
     ("e2e-extended.yml", "Extended e2e"),
+    ("e2e-node.yml", "Node e2e"),
     ("ha-3node.yml", "HA (three voters)"),
     ("portability.yml", "Portability"),
     ("upgrade-migration.yml", "Upgrade + migration"),
