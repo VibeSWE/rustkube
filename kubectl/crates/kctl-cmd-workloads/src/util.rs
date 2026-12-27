@@ -701,27 +701,54 @@ pub(crate) fn now_rfc3339() -> String {
 }
 
 fn format_unix_rfc3339(seconds: u64) -> String {
-    let days = i64::try_from(seconds / 86_400).unwrap_or(0);
-    let rem = seconds % 86_400;
-    let hour = rem / 3600;
-    let minute = (rem % 3600) / 60;
-    let second = rem % 60;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let mut month = if mp < 10 { mp + 3 } else { mp - 9 };
-    if month <= 2 {
-        year += 1;
+    let time = CivilTime::from_unix(i64::try_from(seconds).unwrap_or(0));
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        time.year, time.month, time.day, time.hour, time.minute, time.second
+    )
+}
+
+/// A Unix time split into calendar and clock fields.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct CivilTime {
+    /// Calendar year.
+    pub(crate) year: i64,
+    /// Month, 1 to 12.
+    pub(crate) month: i64,
+    /// Day of the month, 1 to 31.
+    pub(crate) day: i64,
+    /// Days since Sunday, 0 to 6.
+    pub(crate) weekday: i64,
+    /// Hour, 0 to 23.
+    pub(crate) hour: i64,
+    /// Minute, 0 to 59.
+    pub(crate) minute: i64,
+    /// Second, 0 to 59.
+    pub(crate) second: i64,
+}
+
+impl CivilTime {
+    /// Splits seconds since the Unix epoch.
+    pub(crate) fn from_unix(seconds: i64) -> Self {
+        let days = seconds.div_euclid(86_400);
+        let clock = seconds.rem_euclid(86_400);
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let month = if mp < 10 { mp + 3 } else { mp - 9 };
+        Self {
+            year: yoe + era * 400 + i64::from(month <= 2),
+            month,
+            day: doy - (153 * mp + 2) / 5 + 1,
+            weekday: (days + 4).rem_euclid(7),
+            hour: clock / 3600,
+            minute: clock % 3600 / 60,
+            second: clock % 60,
+        }
     }
-    if month == 0 {
-        month = 12;
-    }
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
 /// Converts milliseconds/seconds into a printable age if needed.

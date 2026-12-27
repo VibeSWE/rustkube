@@ -1,0 +1,325 @@
+Name:              full
+Namespace:         golden
+Priority:          0
+Service Account:   default
+Node:              127.0.0.1/10.0.0.1
+Start Time:        Wed, 01 Jul 2026 01:02:03 +0000
+Labels:            a=
+                   b=1
+Annotations:       esc: x^[[31m  y
+                   html: <a>&b
+                   long:
+                     yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy...
+                   multi:
+                     l1
+                     l2
+Status:            Running
+Reason:            R
+Message:           some message
+SeccompProfile:    Localhost
+LocalhostProfile:  p/x.json
+IP:                10.1.0.1
+IPs:
+  IP:  10.1.0.1
+  IP:  fd00::1
+Init Containers:
+  init:
+    Container ID:  containerd://1
+    Image:         busybox
+    Image ID:      sha256:1
+    Port:          <none>
+    Host Port:     <none>
+    Command:
+      sh
+      -c
+      echo a
+      echo b
+    Args:
+      x
+    State:          Terminated
+      Reason:       Completed
+      Exit Code:    0
+      Started:      Wed, 01 Jul 2026 01:02:03 +0000
+      Finished:     Wed, 01 Jul 2026 01:02:04 +0000
+    Ready:          True
+    Restart Count:  0
+    Environment:    <none>
+    Mounts:         <none>
+Containers:
+  app:
+    Container ID:    
+    Image:           example.com/app:1
+    Image ID:        
+    Ports:           80/TCP (http), 53/UDP
+    Host Ports:      0/TCP (http), 5353/UDP
+    SeccompProfile:  RuntimeDefault
+    State:           Running
+      Started:       Tue, 01 Dec 2026 01:02:03 +0000
+    Last State:      Terminated
+      Reason:        Error
+      Message:       boom
+      Exit Code:     137
+      Signal:        9
+      Started:       Mon, 01 Jan 0001 00:00:00 +0000
+      Finished:      Mon, 01 Jan 0001 00:00:00 +0000
+    Ready:           True
+    Restart Count:   3
+    Limits:
+      memory:  256Mi
+    Requests:
+      cpu:      100m
+      memory:   100M
+    Liveness:   http-get https://:http/a%20b%3Fx=1%21 delay=3s timeout=1s period=10s successThreshold=1 failureThreshold=3
+    Readiness:  tcp-socket :80 delay=3s timeout=1s period=10s successThreshold=1 failureThreshold=3
+    Startup:    exec [cat /x] delay=3s timeout=1s period=10s successThreshold=1 failureThreshold=3
+    Environment Variables from:
+      cm  ConfigMap                Optional: false
+      s   Secret with prefix 'P_'  Optional: true
+    Environment:
+      MULTI:   one
+               two
+      EMPTY:   
+      N:       full (v1:metadata.name)
+      IP:       (v1:status.podIP)
+      L:        (v1:metadata.labels['app'])
+      NODE:     (v1:spec.nodeName)
+      CPU:     node allocatable (limits.cpu)
+      CPUM:    100 (requests.cpu)
+      MEM:     256 (limits.memory)
+      S:       <set to the key 'pw' in secret 'sec'>     Optional: false
+      LONGER:  <set to the key 'k' of config map 'cfg'>  Optional: true
+    Mounts:
+      /b from c (ro,path="p\"q")
+      /z from e (rw)
+  second:
+    Container ID:   
+    Image:          img
+    Image ID:       
+    Port:           <none>
+    Host Port:      <none>
+    State:          Waiting
+      Reason:       CrashLoopBackOff
+    Ready:          False
+    Restart Count:  0
+    Liveness:       grpc <pod>:99  delay=0s timeout=1s period=10s successThreshold=1 failureThreshold=3
+    Readiness:      http-get http://[::1]:8/rel delay=0s timeout=1s period=10s successThreshold=1 failureThreshold=3
+    Environment:    <none>
+    Mounts:         <none>
+    Devices:        <none>
+      /dev/x from pvc
+Readiness Gates:
+  Type               Status
+  example.com/gate   False 
+  example.com/none   <none> 
+Conditions:
+  Type               Status
+  Ready              True 
+  example.com/gate   False 
+Volumes:
+  e:
+    Type:       EmptyDir (a temporary directory that shares a pod's lifetime)
+    Medium:     
+    SizeLimit:  <unset>
+  e2:
+    Type:       EmptyDir (a temporary directory that shares a pod's lifetime)
+    Medium:     Memory
+    SizeLimit:  1Gi
+  c:
+    Type:      ConfigMap (a volume populated by a ConfigMap)
+    Name:      cm
+    Optional:  true
+  s:
+    Type:        Secret (a volume populated by a Secret)
+    SecretName:  s
+    Optional:    false
+  h:
+    Type:          HostPath (bare host directory volume)
+    Path:          /x
+    HostPathType:  
+  h2:
+    Type:          HostPath (bare host directory volume)
+    Path:          /x
+    HostPathType:  Directory
+  pvc:
+    Type:       PersistentVolumeClaim (a reference to a PersistentVolumeClaim in the same namespace)
+    ClaimName:  cl
+    ReadOnly:   false
+  n:
+    Type:      NFS (an NFS mount that lasts the lifetime of a pod)
+    Server:    a
+    Path:      /p
+    ReadOnly:  true
+  d:
+    Type:  DownwardAPI (a volume populated by information about the pod)
+    Items:
+      metadata.labels -> l
+      limits.cpu -> cpu
+  p:
+    Type:                    Projected (a volume that contains injected data from multiple sources)
+    SecretName:              a
+    Optional:                false
+    DownwardAPI:             true
+    ConfigMapName:           b
+    Optional:                true
+    TokenExpirationSeconds:  3600
+  csi:
+    Type:              CSI (a Container Storage Interface (CSI) volume source)
+    Driver:            d.example.com
+    FSType:            
+    ReadOnly:          false
+    VolumeAttributes:      a=1
+                           b=2
+                           long=xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx...
+  csi2:
+    Type:              CSI (a Container Storage Interface (CSI) volume source)
+    Driver:            d.example.com
+    FSType:            ext4
+    ReadOnly:          true
+    VolumeAttributes:  <none>
+  eph:
+    Type:          EphemeralVolume (an inline specification for a volume that gets created and deleted with the pod)
+    StorageClass:  fast
+    Volume:        
+    Labels:            k=v
+                       x=y
+    Annotations:       q: r
+    Capacity:      
+    Access Modes:  
+    VolumeMode:    Filesystem
+    DataSource:
+      APIGroup:  snapshot.storage.k8s.io
+      Kind:      VolumeSnapshot
+      Name:      sn
+  img:
+    Type:        Image (a container image or OCI artifact)
+    Reference:   quay.io/x:1
+    PullPolicy:  Always
+  isc:
+    Type:               ISCSI (an ISCSI Disk resource that is attached to a kubelet's host machine and then exposed to the pod)
+    TargetPortal:       1.2.3.4
+    IQN:                iqn.2001-04.com.example:storage.x
+    Lun:                1
+    ISCSIInterface      default
+    FSType:             
+    ReadOnly:           false
+    Portals:            [a b]
+    DiscoveryCHAPAuth:  false
+    SessionCHAPAuth:    false
+    SecretRef:          nil
+    InitiatorName:      <none>
+  rbd:
+    Type:          RBD (a Rados Block Device mount on the host that shares a pod's lifetime)
+    CephMonitors:  [a b]
+    RBDImage:      i
+    FSType:        
+    RBDPool:       rbd
+    RadosUser:     admin
+    Keyring:       /etc/ceph/keyring
+    SecretRef:     &LocalObjectReference{Name:rs,}
+    ReadOnly:      false
+  fc:
+    Type:        FC (a Fibre Channel disk)
+    TargetWWNs:  a, b
+    LUN:         2
+    FSType:      
+    ReadOnly:    false
+  flex:
+    Type:       FlexVolume (a generic volume resource that is provisioned/attached using an exec based plugin)
+    Driver:     e/d
+    FSType:     
+    SecretRef:  nil
+    ReadOnly:   false
+    Options:    map[a:1 b:2]
+  az:
+    Type:         AzureDisk (an Azure Data Disk mount on the host and bind mount to the pod)
+    DiskName:     a
+    DiskURI:      https://blob.core.windows.net/a.vhd
+    Kind:         Shared
+    FSType:       ext4
+    CachingMode:  ReadWrite
+    ReadOnly:     false
+  ceph:
+    Type:        CephFS (a CephFS mount on the host that shares a pod's lifetime)
+    Monitors:    [m]
+    Path:        
+    User:        
+    SecretFile:  
+    SecretRef:   nil
+    ReadOnly:    false
+  gce:
+    Type:       GCEPersistentDisk (a Persistent Disk resource in Google Compute Engine)
+    PDName:     x
+    FSType:     
+    Partition:  0
+    ReadOnly:   false
+  aws:
+    Type:       AWSElasticBlockStore (a Persistent Disk resource in AWS)
+    VolumeID:   v
+    FSType:     
+    Partition:  0
+    ReadOnly:   false
+  git:
+    Type:        GitRepo (a volume that is pulled from git when the pod is created)
+    Repository:  r
+    Revision:    
+  cin:
+    Type:       Cinder (a Persistent Disk resource in OpenStack)
+    VolumeID:   v
+    FSType:     
+    ReadOnly:   false
+    SecretRef:  nil
+  gl:
+    Type:           Glusterfs (a Glusterfs mount on the host that shares a pod's lifetime)
+    EndpointsName:  e
+    Path:           p
+    ReadOnly:       false
+  vs:
+    Type:               vSphereVolume (a Persistent Disk resource in vSphere)
+    VolumePath:         p
+    FSType:             
+    StoragePolicyName:  
+  azf:
+    Type:        AzureFile (an Azure File Service mount on the host and bind mount to the pod)
+    SecretName:  s
+    ShareName:   t
+    ReadOnly:    false
+  sio:
+    Type:               ScaleIO (a persistent volume backed by a block device in ScaleIO)
+    Gateway:            g
+    System:             s
+    Protection Domain:  
+    Storage Pool:       
+    Storage Mode:       ThinProvisioned
+    VolumeName:         v
+    FSType:             xfs
+    ReadOnly:           false
+  so:
+    Type:             StorageOS (a StorageOS Persistent Disk resource)
+    VolumeName:       v
+    VolumeNamespace:  
+    FSType:           
+    ReadOnly:         false
+  px:
+    Type:      PortworxVolume (a Portworx Volume resource)
+    VolumeID:  v
+  ph:
+    Type:    PhotonPersistentDisk (a Persistent Disk resource in photon platform)
+    PdID:    v
+    FSType:  
+  qb:
+    Type:      Quobyte (a Quobyte mount on the host that shares a pod's lifetime)
+    Registry:  a:1
+    Volume:    v
+    ReadOnly:  false
+  fl:
+    Type:                     Flocker (a Flocker volume mounted by the Flocker agent)
+    DatasetName:              v
+    DatasetUUID:              
+QoS Class:                    Burstable
+Node-Selectors:               a=1
+                              b=2
+Tolerations:                  op=Exists
+                              m:NoExecute op=Exists for 30s
+                              z=v:NoSchedule
+Topology Spread Constraints:  host:DoNotSchedule when max skew 1 is exceeded for selector <none>
+                              zone:ScheduleAnyway when max skew 2 is exceeded for selector app=x,!d,e,k in (a,b),n notin (q),z=1

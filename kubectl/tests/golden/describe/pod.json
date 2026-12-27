@@ -1,0 +1,781 @@
+{
+    "apiVersion": "v1",
+    "kind": "Pod",
+    "metadata": {
+        "annotations": {
+            "esc": "x\u001b[31m\ty",
+            "html": "\u003ca\u003e\u0026b",
+            "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"metadata\":{\"annotations\":{\"esc\":\"x\\u001b[31m\\ty\",\"html\":\"\\u003ca\\u003e\\u0026b\",\"long\":\"yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy\",\"multi\":\"l1\\nl2\\n\"},\"labels\":{\"a\":\"\",\"b\":\"1\"},\"name\":\"full\",\"namespace\":\"golden\"},\"spec\":{\"containers\":[{\"env\":[{\"name\":\"MULTI\",\"value\":\"one\\ntwo\"},{\"name\":\"EMPTY\"},{\"name\":\"N\",\"valueFrom\":{\"fieldRef\":{\"apiVersion\":\"v1\",\"fieldPath\":\"metadata.name\"}}},{\"name\":\"IP\",\"valueFrom\":{\"fieldRef\":{\"apiVersion\":\"v1\",\"fieldPath\":\"status.podIP\"}}},{\"name\":\"L\",\"valueFrom\":{\"fieldRef\":{\"apiVersion\":\"v1\",\"fieldPath\":\"metadata.labels['app']\"}}},{\"name\":\"NODE\",\"valueFrom\":{\"fieldRef\":{\"apiVersion\":\"v1\",\"fieldPath\":\"spec.nodeName\"}}},{\"name\":\"CPU\",\"valueFrom\":{\"resourceFieldRef\":{\"divisor\":\"0\",\"resource\":\"limits.cpu\"}}},{\"name\":\"CPUM\",\"valueFrom\":{\"resourceFieldRef\":{\"divisor\":\"1m\",\"resource\":\"requests.cpu\"}}},{\"name\":\"MEM\",\"valueFrom\":{\"resourceFieldRef\":{\"divisor\":\"1Mi\",\"resource\":\"limits.memory\"}}},{\"name\":\"S\",\"valueFrom\":{\"secretKeyRef\":{\"key\":\"pw\",\"name\":\"sec\"}}},{\"name\":\"LONGER\",\"valueFrom\":{\"configMapKeyRef\":{\"key\":\"k\",\"name\":\"cfg\",\"optional\":true}}}],\"envFrom\":[{\"configMapRef\":{\"name\":\"cm\"}},{\"prefix\":\"P_\",\"secretRef\":{\"name\":\"s\",\"optional\":true}}],\"image\":\"example.com/app:1\",\"imagePullPolicy\":\"IfNotPresent\",\"livenessProbe\":{\"failureThreshold\":3,\"httpGet\":{\"path\":\"/a b?x=1!\",\"port\":\"http\",\"scheme\":\"HTTPS\"},\"initialDelaySeconds\":3,\"periodSeconds\":10,\"successThreshold\":1,\"timeoutSeconds\":1},\"name\":\"app\",\"ports\":[{\"containerPort\":80,\"name\":\"http\",\"protocol\":\"TCP\"},{\"containerPort\":53,\"hostPort\":5353,\"protocol\":\"UDP\"}],\"readinessProbe\":{\"failureThreshold\":3,\"initialDelaySeconds\":3,\"periodSeconds\":10,\"successThreshold\":1,\"tcpSocket\":{\"port\":80},\"timeoutSeconds\":1},\"resources\":{\"limits\":{\"memory\":\"256Mi\"},\"requests\":{\"cpu\":\"100m\",\"memory\":\"100M\"}},\"securityContext\":{\"seccompProfile\":{\"type\":\"RuntimeDefault\"}},\"startupProbe\":{\"exec\":{\"command\":[\"cat\",\"/x\"]},\"failureThreshold\":3,\"initialDelaySeconds\":3,\"periodSeconds\":10,\"successThreshold\":1,\"timeoutSeconds\":1},\"terminationMessagePath\":\"/dev/termination-log\",\"terminationMessagePolicy\":\"File\",\"volumeMounts\":[{\"mountPath\":\"/z\",\"name\":\"e\"},{\"mountPath\":\"/b\",\"name\":\"c\",\"readOnly\":true,\"subPath\":\"p\\\"q\"}]},{\"image\":\"img\",\"imagePullPolicy\":\"Always\",\"livenessProbe\":{\"failureThreshold\":3,\"grpc\":{\"port\":99,\"service\":\"\"},\"periodSeconds\":10,\"successThreshold\":1,\"timeoutSeconds\":1},\"name\":\"second\",\"readinessProbe\":{\"failureThreshold\":3,\"httpGet\":{\"host\":\"::1\",\"path\":\"rel\",\"port\":8,\"scheme\":\"HTTP\"},\"periodSeconds\":10,\"successThreshold\":1,\"timeoutSeconds\":1},\"resources\":{},\"terminationMessagePath\":\"/dev/termination-log\",\"terminationMessagePolicy\":\"File\",\"volumeDevices\":[{\"devicePath\":\"/dev/x\",\"name\":\"pvc\"}]}],\"dnsPolicy\":\"ClusterFirst\",\"enableServiceLinks\":true,\"hostname\":\"h\",\"initContainers\":[{\"args\":[\"x\"],\"command\":[\"sh\",\"-c\",\"echo a\\necho b\"],\"image\":\"busybox\",\"imagePullPolicy\":\"Always\",\"name\":\"init\",\"resources\":{},\"terminationMessagePath\":\"/dev/termination-log\",\"terminationMessagePolicy\":\"File\"}],\"nodeName\":\"127.0.0.1\",\"nodeSelector\":{\"a\":\"1\",\"b\":\"2\"},\"preemptionPolicy\":\"PreemptLowerPriority\",\"priority\":0,\"readinessGates\":[{\"conditionType\":\"example.com/gate\"},{\"conditionType\":\"example.com/none\"}],\"restartPolicy\":\"Always\",\"schedulerName\":\"default-scheduler\",\"securityContext\":{\"seccompProfile\":{\"localhostProfile\":\"p/x.json\",\"type\":\"Localhost\"}},\"serviceAccount\":\"default\",\"serviceAccountName\":\"default\",\"terminationGracePeriodSeconds\":30,\"tolerations\":[{\"operator\":\"Exists\"},{\"effect\":\"NoSchedule\",\"key\":\"z\",\"value\":\"v\"},{\"effect\":\"NoExecute\",\"key\":\"m\",\"operator\":\"Exists\",\"tolerationSeconds\":30}],\"topologySpreadConstraints\":[{\"labelSelector\":{\"matchExpressions\":[{\"key\":\"k\",\"operator\":\"In\",\"values\":[\"b\",\"a\"]},{\"key\":\"n\",\"operator\":\"NotIn\",\"values\":[\"q\"]},{\"key\":\"e\",\"operator\":\"Exists\"},{\"key\":\"d\",\"operator\":\"DoesNotExist\"}],\"matchLabels\":{\"app\":\"x\",\"z\":\"1\"}},\"maxSkew\":2,\"topologyKey\":\"zone\",\"whenUnsatisfiable\":\"ScheduleAnyway\"},{\"labelSelector\":{},\"maxSkew\":1,\"topologyKey\":\"host\",\"whenUnsatisfiable\":\"DoNotSchedule\"}],\"volumes\":[{\"emptyDir\":{},\"name\":\"e\"},{\"emptyDir\":{\"medium\":\"Memory\",\"sizeLimit\":\"1Gi\"},\"name\":\"e2\"},{\"configMap\":{\"defaultMode\":420,\"name\":\"cm\",\"optional\":true},\"name\":\"c\"},{\"name\":\"s\",\"secret\":{\"defaultMode\":420,\"secretName\":\"s\"}},{\"hostPath\":{\"path\":\"/x\",\"type\":\"\"},\"name\":\"h\"},{\"hostPath\":{\"path\":\"/x\",\"type\":\"Directory\"},\"name\":\"h2\"},{\"name\":\"pvc\",\"persistentVolumeClaim\":{\"claimName\":\"cl\"}},{\"name\":\"n\",\"nfs\":{\"path\":\"/p\",\"readOnly\":true,\"server\":\"a\"}},{\"downwardAPI\":{\"defaultMode\":420,\"items\":[{\"fieldRef\":{\"apiVersion\":\"v1\",\"fieldPath\":\"metadata.labels\"},\"path\":\"l\"},{\"path\":\"cpu\",\"resourceFieldRef\":{\"containerName\":\"app\",\"divisor\":\"0\",\"resource\":\"limits.cpu\"}}]},\"name\":\"d\"},{\"name\":\"p\",\"projected\":{\"defaultMode\":420,\"sources\":[{\"secret\":{\"name\":\"a\"}},{\"downwardAPI\":{\"items\":[{\"fieldRef\":{\"apiVersion\":\"v1\",\"fieldPath\":\"metadata.name\"},\"path\":\"l\"}]}},{\"configMap\":{\"name\":\"b\",\"optional\":true}},{\"serviceAccountToken\":{\"audience\":\"q\",\"expirationSeconds\":3600,\"path\":\"t\"}}]}},{\"csi\":{\"driver\":\"d.example.com\",\"volumeAttributes\":{\"a\":\"1\",\"b\":\"2\",\"long\":\"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}},\"name\":\"csi\"},{\"csi\":{\"driver\":\"d.example.com\",\"fsType\":\"ext4\",\"readOnly\":true},\"name\":\"csi2\"},{\"ephemeral\":{\"volumeClaimTemplate\":{\"metadata\":{\"annotations\":{\"q\":\"r\"},\"labels\":{\"k\":\"v\",\"x\":\"y\"}},\"spec\":{\"accessModes\":[\"ReadWriteOnce\"],\"dataSource\":{\"apiGroup\":\"snapshot.storage.k8s.io\",\"kind\":\"VolumeSnapshot\",\"name\":\"sn\"},\"resources\":{\"requests\":{\"storage\":\"1Gi\"}},\"storageClassName\":\"fast\",\"volumeMode\":\"Filesystem\"}}},\"name\":\"eph\"},{\"image\":{\"pullPolicy\":\"Always\",\"reference\":\"quay.io/x:1\"},\"name\":\"img\"},{\"iscsi\":{\"iqn\":\"iqn.2001-04.com.example:storage.x\",\"iscsiInterface\":\"default\",\"lun\":1,\"portals\":[\"a\",\"b\"],\"targetPortal\":\"1.2.3.4\"},\"name\":\"isc\"},{\"name\":\"rbd\",\"rbd\":{\"image\":\"i\",\"keyring\":\"/etc/ceph/keyring\",\"monitors\":[\"a\",\"b\"],\"pool\":\"rbd\",\"secretRef\":{\"name\":\"rs\"},\"user\":\"admin\"}},{\"fc\":{\"lun\":2,\"targetWWNs\":[\"a\",\"b\"]},\"name\":\"fc\"},{\"flexVolume\":{\"driver\":\"e/d\",\"options\":{\"a\":\"1\",\"b\":\"2\"}},\"name\":\"flex\"},{\"azureDisk\":{\"cachingMode\":\"ReadWrite\",\"diskName\":\"a\",\"diskURI\":\"https://blob.core.windows.net/a.vhd\",\"fsType\":\"ext4\",\"kind\":\"Shared\",\"readOnly\":false},\"name\":\"az\"},{\"cephfs\":{\"monitors\":[\"m\"]},\"name\":\"ceph\"},{\"gcePersistentDisk\":{\"pdName\":\"x\"},\"name\":\"gce\"},{\"awsElasticBlockStore\":{\"volumeID\":\"v\"},\"name\":\"aws\"},{\"gitRepo\":{\"repository\":\"r\"},\"name\":\"git\"},{\"cinder\":{\"volumeID\":\"v\"},\"name\":\"cin\"},{\"glusterfs\":{\"endpoints\":\"e\",\"path\":\"p\"},\"name\":\"gl\"},{\"name\":\"vs\",\"vsphereVolume\":{\"volumePath\":\"p\"}},{\"azureFile\":{\"secretName\":\"s\",\"shareName\":\"t\"},\"name\":\"azf\"},{\"name\":\"sio\",\"scaleIO\":{\"fsType\":\"xfs\",\"gateway\":\"g\",\"secretRef\":{\"name\":\"q\"},\"storageMode\":\"ThinProvisioned\",\"system\":\"s\",\"volumeName\":\"v\"}},{\"name\":\"so\",\"storageos\":{\"volumeName\":\"v\"}},{\"name\":\"px\",\"portworxVolume\":{\"volumeID\":\"v\"}},{\"name\":\"ph\",\"photonPersistentDisk\":{\"pdID\":\"v\"}},{\"name\":\"qb\",\"quobyte\":{\"registry\":\"a:1\",\"volume\":\"v\"}},{\"flocker\":{\"datasetName\":\"v\"},\"name\":\"fl\"}]},\"status\":{\"conditions\":[{\"lastProbeTime\":null,\"lastTransitionTime\":null,\"status\":\"True\",\"type\":\"Ready\"},{\"lastProbeTime\":null,\"lastTransitionTime\":null,\"status\":\"False\",\"type\":\"example.com/gate\"}],\"containerStatuses\":[{\"image\":\"i\",\"imageID\":\"\",\"lastState\":{\"terminated\":{\"exitCode\":137,\"finishedAt\":null,\"message\":\"boom\",\"reason\":\"Error\",\"signal\":9,\"startedAt\":null}},\"name\":\"app\",\"ready\":true,\"restartCount\":3,\"state\":{\"running\":{\"startedAt\":\"2026-12-01T01:02:03Z\"}}},{\"image\":\"i\",\"imageID\":\"\",\"lastState\":{},\"name\":\"second\",\"ready\":false,\"restartCount\":0,\"state\":{\"waiting\":{\"message\":\"back-off\",\"reason\":\"CrashLoopBackOff\"}}}],\"hostIP\":\"10.0.0.1\",\"hostIPs\":[{\"ip\":\"10.0.0.1\"}],\"initContainerStatuses\":[{\"containerID\":\"containerd://1\",\"image\":\"busybox\",\"imageID\":\"sha256:1\",\"lastState\":{},\"name\":\"init\",\"ready\":true,\"restartCount\":0,\"state\":{\"terminated\":{\"exitCode\":0,\"finishedAt\":\"2026-07-01T01:02:04Z\",\"reason\":\"Completed\",\"startedAt\":\"2026-07-01T01:02:03Z\"}}}],\"message\":\"some message\",\"phase\":\"Running\",\"podIP\":\"10.1.0.1\",\"podIPs\":[{\"ip\":\"10.1.0.1\"},{\"ip\":\"fd00::1\"}],\"qosClass\":\"Burstable\",\"reason\":\"R\",\"startTime\":\"2026-07-01T01:02:03Z\"}}\n",
+            "long": "yyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+            "multi": "l1\nl2\n"
+        },
+        "creationTimestamp": "2026-12-27T13:03:43Z",
+        "generation": 1,
+        "labels": {
+            "a": "",
+            "b": "1"
+        },
+        "name": "full",
+        "namespace": "golden",
+        "resourceVersion": "6769",
+        "uid": "b49a5188-2c7c-4c2c-90a7-e9cef8f0165f"
+    },
+    "spec": {
+        "containers": [
+            {
+                "env": [
+                    {
+                        "name": "MULTI",
+                        "value": "one\ntwo"
+                    },
+                    {
+                        "name": "EMPTY"
+                    },
+                    {
+                        "name": "N",
+                        "valueFrom": {
+                            "fieldRef": {
+                                "apiVersion": "v1",
+                                "fieldPath": "metadata.name"
+                            }
+                        }
+                    },
+                    {
+                        "name": "IP",
+                        "valueFrom": {
+                            "fieldRef": {
+                                "apiVersion": "v1",
+                                "fieldPath": "status.podIP"
+                            }
+                        }
+                    },
+                    {
+                        "name": "L",
+                        "valueFrom": {
+                            "fieldRef": {
+                                "apiVersion": "v1",
+                                "fieldPath": "metadata.labels['app']"
+                            }
+                        }
+                    },
+                    {
+                        "name": "NODE",
+                        "valueFrom": {
+                            "fieldRef": {
+                                "apiVersion": "v1",
+                                "fieldPath": "spec.nodeName"
+                            }
+                        }
+                    },
+                    {
+                        "name": "CPU",
+                        "valueFrom": {
+                            "resourceFieldRef": {
+                                "divisor": "0",
+                                "resource": "limits.cpu"
+                            }
+                        }
+                    },
+                    {
+                        "name": "CPUM",
+                        "valueFrom": {
+                            "resourceFieldRef": {
+                                "divisor": "1m",
+                                "resource": "requests.cpu"
+                            }
+                        }
+                    },
+                    {
+                        "name": "MEM",
+                        "valueFrom": {
+                            "resourceFieldRef": {
+                                "divisor": "1Mi",
+                                "resource": "limits.memory"
+                            }
+                        }
+                    },
+                    {
+                        "name": "S",
+                        "valueFrom": {
+                            "secretKeyRef": {
+                                "key": "pw",
+                                "name": "sec"
+                            }
+                        }
+                    },
+                    {
+                        "name": "LONGER",
+                        "valueFrom": {
+                            "configMapKeyRef": {
+                                "key": "k",
+                                "name": "cfg",
+                                "optional": true
+                            }
+                        }
+                    }
+                ],
+                "envFrom": [
+                    {
+                        "configMapRef": {
+                            "name": "cm"
+                        }
+                    },
+                    {
+                        "prefix": "P_",
+                        "secretRef": {
+                            "name": "s",
+                            "optional": true
+                        }
+                    }
+                ],
+                "image": "example.com/app:1",
+                "imagePullPolicy": "IfNotPresent",
+                "livenessProbe": {
+                    "failureThreshold": 3,
+                    "httpGet": {
+                        "path": "/a b?x=1!",
+                        "port": "http",
+                        "scheme": "HTTPS"
+                    },
+                    "initialDelaySeconds": 3,
+                    "periodSeconds": 10,
+                    "successThreshold": 1,
+                    "timeoutSeconds": 1
+                },
+                "name": "app",
+                "ports": [
+                    {
+                        "containerPort": 80,
+                        "name": "http",
+                        "protocol": "TCP"
+                    },
+                    {
+                        "containerPort": 53,
+                        "hostPort": 5353,
+                        "protocol": "UDP"
+                    }
+                ],
+                "readinessProbe": {
+                    "failureThreshold": 3,
+                    "initialDelaySeconds": 3,
+                    "periodSeconds": 10,
+                    "successThreshold": 1,
+                    "tcpSocket": {
+                        "port": 80
+                    },
+                    "timeoutSeconds": 1
+                },
+                "resources": {
+                    "limits": {
+                        "memory": "256Mi"
+                    },
+                    "requests": {
+                        "cpu": "100m",
+                        "memory": "100M"
+                    }
+                },
+                "securityContext": {
+                    "seccompProfile": {
+                        "type": "RuntimeDefault"
+                    }
+                },
+                "startupProbe": {
+                    "exec": {
+                        "command": [
+                            "cat",
+                            "/x"
+                        ]
+                    },
+                    "failureThreshold": 3,
+                    "initialDelaySeconds": 3,
+                    "periodSeconds": 10,
+                    "successThreshold": 1,
+                    "timeoutSeconds": 1
+                },
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "volumeMounts": [
+                    {
+                        "mountPath": "/z",
+                        "name": "e"
+                    },
+                    {
+                        "mountPath": "/b",
+                        "name": "c",
+                        "readOnly": true,
+                        "subPath": "p\"q"
+                    }
+                ]
+            },
+            {
+                "image": "img",
+                "imagePullPolicy": "Always",
+                "livenessProbe": {
+                    "failureThreshold": 3,
+                    "grpc": {
+                        "port": 99,
+                        "service": ""
+                    },
+                    "periodSeconds": 10,
+                    "successThreshold": 1,
+                    "timeoutSeconds": 1
+                },
+                "name": "second",
+                "readinessProbe": {
+                    "failureThreshold": 3,
+                    "httpGet": {
+                        "host": "::1",
+                        "path": "rel",
+                        "port": 8,
+                        "scheme": "HTTP"
+                    },
+                    "periodSeconds": 10,
+                    "successThreshold": 1,
+                    "timeoutSeconds": 1
+                },
+                "resources": {},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File",
+                "volumeDevices": [
+                    {
+                        "devicePath": "/dev/x",
+                        "name": "pvc"
+                    }
+                ]
+            }
+        ],
+        "dnsPolicy": "ClusterFirst",
+        "enableServiceLinks": true,
+        "hostname": "h",
+        "initContainers": [
+            {
+                "args": [
+                    "x"
+                ],
+                "command": [
+                    "sh",
+                    "-c",
+                    "echo a\necho b"
+                ],
+                "image": "busybox",
+                "imagePullPolicy": "Always",
+                "name": "init",
+                "resources": {},
+                "terminationMessagePath": "/dev/termination-log",
+                "terminationMessagePolicy": "File"
+            }
+        ],
+        "nodeName": "127.0.0.1",
+        "nodeSelector": {
+            "a": "1",
+            "b": "2"
+        },
+        "preemptionPolicy": "PreemptLowerPriority",
+        "priority": 0,
+        "readinessGates": [
+            {
+                "conditionType": "example.com/gate"
+            },
+            {
+                "conditionType": "example.com/none"
+            }
+        ],
+        "restartPolicy": "Always",
+        "schedulerName": "default-scheduler",
+        "securityContext": {
+            "seccompProfile": {
+                "localhostProfile": "p/x.json",
+                "type": "Localhost"
+            }
+        },
+        "serviceAccount": "default",
+        "serviceAccountName": "default",
+        "terminationGracePeriodSeconds": 30,
+        "tolerations": [
+            {
+                "operator": "Exists"
+            },
+            {
+                "effect": "NoSchedule",
+                "key": "z",
+                "value": "v"
+            },
+            {
+                "effect": "NoExecute",
+                "key": "m",
+                "operator": "Exists",
+                "tolerationSeconds": 30
+            }
+        ],
+        "topologySpreadConstraints": [
+            {
+                "labelSelector": {
+                    "matchExpressions": [
+                        {
+                            "key": "k",
+                            "operator": "In",
+                            "values": [
+                                "b",
+                                "a"
+                            ]
+                        },
+                        {
+                            "key": "n",
+                            "operator": "NotIn",
+                            "values": [
+                                "q"
+                            ]
+                        },
+                        {
+                            "key": "e",
+                            "operator": "Exists"
+                        },
+                        {
+                            "key": "d",
+                            "operator": "DoesNotExist"
+                        }
+                    ],
+                    "matchLabels": {
+                        "app": "x",
+                        "z": "1"
+                    }
+                },
+                "maxSkew": 2,
+                "topologyKey": "zone",
+                "whenUnsatisfiable": "ScheduleAnyway"
+            },
+            {
+                "labelSelector": {},
+                "maxSkew": 1,
+                "topologyKey": "host",
+                "whenUnsatisfiable": "DoNotSchedule"
+            }
+        ],
+        "volumes": [
+            {
+                "emptyDir": {},
+                "name": "e"
+            },
+            {
+                "emptyDir": {
+                    "medium": "Memory",
+                    "sizeLimit": "1Gi"
+                },
+                "name": "e2"
+            },
+            {
+                "configMap": {
+                    "defaultMode": 420,
+                    "name": "cm",
+                    "optional": true
+                },
+                "name": "c"
+            },
+            {
+                "name": "s",
+                "secret": {
+                    "defaultMode": 420,
+                    "secretName": "s"
+                }
+            },
+            {
+                "hostPath": {
+                    "path": "/x",
+                    "type": ""
+                },
+                "name": "h"
+            },
+            {
+                "hostPath": {
+                    "path": "/x",
+                    "type": "Directory"
+                },
+                "name": "h2"
+            },
+            {
+                "name": "pvc",
+                "persistentVolumeClaim": {
+                    "claimName": "cl"
+                }
+            },
+            {
+                "name": "n",
+                "nfs": {
+                    "path": "/p",
+                    "readOnly": true,
+                    "server": "a"
+                }
+            },
+            {
+                "downwardAPI": {
+                    "defaultMode": 420,
+                    "items": [
+                        {
+                            "fieldRef": {
+                                "apiVersion": "v1",
+                                "fieldPath": "metadata.labels"
+                            },
+                            "path": "l"
+                        },
+                        {
+                            "path": "cpu",
+                            "resourceFieldRef": {
+                                "containerName": "app",
+                                "divisor": "0",
+                                "resource": "limits.cpu"
+                            }
+                        }
+                    ]
+                },
+                "name": "d"
+            },
+            {
+                "name": "p",
+                "projected": {
+                    "defaultMode": 420,
+                    "sources": [
+                        {
+                            "secret": {
+                                "name": "a"
+                            }
+                        },
+                        {
+                            "downwardAPI": {
+                                "items": [
+                                    {
+                                        "fieldRef": {
+                                            "apiVersion": "v1",
+                                            "fieldPath": "metadata.name"
+                                        },
+                                        "path": "l"
+                                    }
+                                ]
+                            }
+                        },
+                        {
+                            "configMap": {
+                                "name": "b",
+                                "optional": true
+                            }
+                        },
+                        {
+                            "serviceAccountToken": {
+                                "audience": "q",
+                                "expirationSeconds": 3600,
+                                "path": "t"
+                            }
+                        }
+                    ]
+                }
+            },
+            {
+                "csi": {
+                    "driver": "d.example.com",
+                    "volumeAttributes": {
+                        "a": "1",
+                        "b": "2",
+                        "long": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+                    }
+                },
+                "name": "csi"
+            },
+            {
+                "csi": {
+                    "driver": "d.example.com",
+                    "fsType": "ext4",
+                    "readOnly": true
+                },
+                "name": "csi2"
+            },
+            {
+                "ephemeral": {
+                    "volumeClaimTemplate": {
+                        "metadata": {
+                            "annotations": {
+                                "q": "r"
+                            },
+                            "labels": {
+                                "k": "v",
+                                "x": "y"
+                            }
+                        },
+                        "spec": {
+                            "accessModes": [
+                                "ReadWriteOnce"
+                            ],
+                            "dataSource": {
+                                "apiGroup": "snapshot.storage.k8s.io",
+                                "kind": "VolumeSnapshot",
+                                "name": "sn"
+                            },
+                            "resources": {
+                                "requests": {
+                                    "storage": "1Gi"
+                                }
+                            },
+                            "storageClassName": "fast",
+                            "volumeMode": "Filesystem"
+                        }
+                    }
+                },
+                "name": "eph"
+            },
+            {
+                "image": {
+                    "pullPolicy": "Always",
+                    "reference": "quay.io/x:1"
+                },
+                "name": "img"
+            },
+            {
+                "iscsi": {
+                    "iqn": "iqn.2001-04.com.example:storage.x",
+                    "iscsiInterface": "default",
+                    "lun": 1,
+                    "portals": [
+                        "a",
+                        "b"
+                    ],
+                    "targetPortal": "1.2.3.4"
+                },
+                "name": "isc"
+            },
+            {
+                "name": "rbd",
+                "rbd": {
+                    "image": "i",
+                    "keyring": "/etc/ceph/keyring",
+                    "monitors": [
+                        "a",
+                        "b"
+                    ],
+                    "pool": "rbd",
+                    "secretRef": {
+                        "name": "rs"
+                    },
+                    "user": "admin"
+                }
+            },
+            {
+                "fc": {
+                    "lun": 2,
+                    "targetWWNs": [
+                        "a",
+                        "b"
+                    ]
+                },
+                "name": "fc"
+            },
+            {
+                "flexVolume": {
+                    "driver": "e/d",
+                    "options": {
+                        "a": "1",
+                        "b": "2"
+                    }
+                },
+                "name": "flex"
+            },
+            {
+                "azureDisk": {
+                    "cachingMode": "ReadWrite",
+                    "diskName": "a",
+                    "diskURI": "https://blob.core.windows.net/a.vhd",
+                    "fsType": "ext4",
+                    "kind": "Shared",
+                    "readOnly": false
+                },
+                "name": "az"
+            },
+            {
+                "cephfs": {
+                    "monitors": [
+                        "m"
+                    ]
+                },
+                "name": "ceph"
+            },
+            {
+                "gcePersistentDisk": {
+                    "pdName": "x"
+                },
+                "name": "gce"
+            },
+            {
+                "awsElasticBlockStore": {
+                    "volumeID": "v"
+                },
+                "name": "aws"
+            },
+            {
+                "gitRepo": {
+                    "repository": "r"
+                },
+                "name": "git"
+            },
+            {
+                "cinder": {
+                    "volumeID": "v"
+                },
+                "name": "cin"
+            },
+            {
+                "glusterfs": {
+                    "endpoints": "e",
+                    "path": "p"
+                },
+                "name": "gl"
+            },
+            {
+                "name": "vs",
+                "vsphereVolume": {
+                    "volumePath": "p"
+                }
+            },
+            {
+                "azureFile": {
+                    "secretName": "s",
+                    "shareName": "t"
+                },
+                "name": "azf"
+            },
+            {
+                "name": "sio",
+                "scaleIO": {
+                    "fsType": "xfs",
+                    "gateway": "g",
+                    "secretRef": {
+                        "name": "q"
+                    },
+                    "storageMode": "ThinProvisioned",
+                    "system": "s",
+                    "volumeName": "v"
+                }
+            },
+            {
+                "name": "so",
+                "storageos": {
+                    "volumeName": "v"
+                }
+            },
+            {
+                "name": "px",
+                "portworxVolume": {
+                    "volumeID": "v"
+                }
+            },
+            {
+                "name": "ph",
+                "photonPersistentDisk": {
+                    "pdID": "v"
+                }
+            },
+            {
+                "name": "qb",
+                "quobyte": {
+                    "registry": "a:1",
+                    "volume": "v"
+                }
+            },
+            {
+                "flocker": {
+                    "datasetName": "v"
+                },
+                "name": "fl"
+            }
+        ]
+    },
+    "status": {
+        "conditions": [
+            {
+                "lastProbeTime": null,
+                "lastTransitionTime": null,
+                "status": "True",
+                "type": "Ready"
+            },
+            {
+                "lastProbeTime": null,
+                "lastTransitionTime": null,
+                "status": "False",
+                "type": "example.com/gate"
+            }
+        ],
+        "containerStatuses": [
+            {
+                "image": "i",
+                "imageID": "",
+                "lastState": {
+                    "terminated": {
+                        "exitCode": 137,
+                        "finishedAt": null,
+                        "message": "boom",
+                        "reason": "Error",
+                        "signal": 9,
+                        "startedAt": null
+                    }
+                },
+                "name": "app",
+                "ready": true,
+                "restartCount": 3,
+                "state": {
+                    "running": {
+                        "startedAt": "2026-12-01T01:02:03Z"
+                    }
+                }
+            },
+            {
+                "image": "i",
+                "imageID": "",
+                "lastState": {},
+                "name": "second",
+                "ready": false,
+                "restartCount": 0,
+                "state": {
+                    "waiting": {
+                        "message": "back-off",
+                        "reason": "CrashLoopBackOff"
+                    }
+                }
+            }
+        ],
+        "hostIP": "10.0.0.1",
+        "hostIPs": [
+            {
+                "ip": "10.0.0.1"
+            }
+        ],
+        "initContainerStatuses": [
+            {
+                "containerID": "containerd://1",
+                "image": "busybox",
+                "imageID": "sha256:1",
+                "lastState": {},
+                "name": "init",
+                "ready": true,
+                "restartCount": 0,
+                "state": {
+                    "terminated": {
+                        "exitCode": 0,
+                        "finishedAt": "2026-07-01T01:02:04Z",
+                        "reason": "Completed",
+                        "startedAt": "2026-07-01T01:02:03Z"
+                    }
+                }
+            }
+        ],
+        "message": "some message",
+        "phase": "Running",
+        "podIP": "10.1.0.1",
+        "podIPs": [
+            {
+                "ip": "10.1.0.1"
+            },
+            {
+                "ip": "fd00::1"
+            }
+        ],
+        "qosClass": "Burstable",
+        "reason": "R",
+        "startTime": "2026-07-01T01:02:03Z"
+    }
+}

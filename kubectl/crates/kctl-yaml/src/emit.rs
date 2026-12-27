@@ -3,15 +3,16 @@
 #![allow(clippy::too_many_lines, clippy::too_many_arguments)]
 
 use std::cell::RefCell;
-use std::fmt::{self, Write as _};
+use std::fmt;
 
-use kctl_dyndoc::{DynDoc, DynNode, NodeId, ScratchBuf};
+use kctl_dyndoc::{DynDoc, DynNode, NodeId, ObjectEntry, ScratchBuf};
 
 use crate::error::{YamlError, YamlErrorKind, err_cold};
-use crate::scalar::{is_digits_only_with_sign, string_needs_quotes};
+use crate::key_order;
+use crate::scalar::string_needs_quotes;
 
 thread_local! {
-    static EMIT_TASKS: RefCell<Vec<EmitTask>> = const { RefCell::new(Vec::new()) };
+    static EMIT_TASKS: RefCell<Tasks> = const { RefCell::new(Tasks { stack: Vec::new(), orders: Vec::new() }) };
 }
 
 #[derive(Copy, Clone, Debug)]
@@ -26,6 +27,8 @@ enum EmitTask {
         index: u32,
         indent: u32,
         inline_first: bool,
+        /// From [`Tasks::order_of`].
+        order: Option<usize>,
     },
     SeqItems {
         start: u32,
@@ -34,6 +37,46 @@ enum EmitTask {
         indent: u32,
         inline_first: bool,
     },
+}
+
+struct Tasks {
+    stack: Vec<EmitTask>,
+    /// Entry positions of the maps whose keys are written in another order than they are stored.
+    orders: Vec<u32>,
+}
+
+impl Tasks {
+    fn push(&mut self, task: EmitTask) {
+        self.stack.push(task);
+    }
+
+    fn clear(&mut self) {
+        self.stack.clear();
+        self.orders.clear();
+    }
+
+    /// Decides the order of a map's entries. Returns where it is in `orders`, or `None` for the
+    /// stored order, which is by byte value and nearly always right.
+    fn order_of(&mut self, doc: &DynDoc, start: u32, len: u32) -> Option<usize> {
+        let end = start.checked_add(len)?;
+        let entries = doc
+            .entries
+            .get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)?;
+        let key = |entry: &ObjectEntry| doc.try_str_span(entry.key).unwrap_or("");
+        let in_order = entries
+            .iter()
+            .zip(entries.iter().skip(1))
+            .all(|(entry, next)| key_order::compare(key(entry), key(next)).is_le());
+        if in_order {
+            return None;
+        }
+        let mut keyed: Vec<(u32, &str)> = (start..end).zip(entries.iter().map(key)).collect();
+        key_order::sort(&mut keyed, |a, b| key_order::compare(a.1, b.1));
+        let at = self.orders.len();
+        self.orders
+            .extend(keyed.iter().map(|&(position, _)| position));
+        Some(at)
+    }
 }
 
 /// Encodes one document root as canonical Kubernetes YAML (append to `out`).
@@ -60,7 +103,7 @@ pub(crate) fn encode_impl(
             id: root,
             indent: 0,
         });
-        while let Some(task) = tasks.pop() {
+        while let Some(task) = tasks.stack.pop() {
             match task {
                 EmitTask::Block { id, indent } => emit_block(doc, id, indent, out, tasks)?,
                 EmitTask::MapEntries {
@@ -69,7 +112,18 @@ pub(crate) fn encode_impl(
                     index,
                     indent,
                     inline_first,
-                } => emit_map_entry(doc, start, len, index, indent, inline_first, out, tasks)?,
+                    order,
+                } => emit_map_entry(
+                    doc,
+                    start,
+                    len,
+                    index,
+                    indent,
+                    inline_first,
+                    order,
+                    out,
+                    tasks,
+                )?,
                 EmitTask::SeqItems {
                     start,
                     len,
@@ -89,7 +143,7 @@ fn emit_block(
     id: NodeId,
     indent: u32,
     out: &mut ScratchBuf,
-    tasks: &mut Vec<EmitTask>,
+    tasks: &mut Tasks,
 ) -> Result<(), YamlError> {
     let Some(node) = doc.node(id).copied() else {
         return Err(err_cold(
@@ -120,14 +174,7 @@ fn emit_block(
                     "string span is out of bounds",
                 ));
             };
-            if needs_block_literal(value) {
-                write_block_header(out, value);
-                out.push_byte(b'\n');
-                write_block_body(out, value, indent.saturating_add(2));
-            } else {
-                write_string_inline(out, value);
-                out.push_byte(b'\n');
-            }
+            write_string_value(out, value, indent.saturating_add(2));
         }
         DynNode::Array { start, len } => {
             if doc.array(id).is_none() {
@@ -162,12 +209,14 @@ fn emit_block(
             if len == 0 {
                 out.push_str("{}\n");
             } else {
+                let order = tasks.order_of(doc, start, len);
                 tasks.push(EmitTask::MapEntries {
                     start,
                     len,
                     index: 0,
                     indent,
                     inline_first: false,
+                    order,
                 });
             }
         }
@@ -182,8 +231,9 @@ fn emit_map_entry(
     index: u32,
     indent: u32,
     inline_first: bool,
+    order: Option<usize>,
     out: &mut ScratchBuf,
-    tasks: &mut Vec<EmitTask>,
+    tasks: &mut Tasks,
 ) -> Result<(), YamlError> {
     if index >= len {
         return Ok(());
@@ -193,6 +243,14 @@ fn emit_map_entry(
     let position = start_usize
         .checked_add(index_usize)
         .ok_or_else(|| bad_node("object entry index overflow"))?;
+    let position = match order {
+        None => position,
+        Some(order) => order
+            .checked_add(index_usize)
+            .and_then(|at| tasks.orders.get(at))
+            .and_then(|&position| usize::try_from(position).ok())
+            .ok_or_else(|| bad_node("object entry order"))?,
+    };
     let Some(entry) = doc.entries.get(position).copied() else {
         return Err(err_cold(
             YamlErrorKind::InvalidNode,
@@ -212,7 +270,7 @@ fn emit_map_entry(
     if !(inline_first && index == 0) {
         write_indent(out, indent);
     }
-    write_string_inline(out, key);
+    write_key(out, key);
     out.push_byte(b':');
     let next_index = index.saturating_add(1);
     let Some(value_node) = doc.node(entry.val).copied() else {
@@ -247,14 +305,7 @@ fn emit_map_entry(
                 ));
             };
             out.push_byte(b' ');
-            if needs_block_literal(value) {
-                write_block_header(out, value);
-                out.push_byte(b'\n');
-                write_block_body(out, value, indent.saturating_add(2));
-            } else {
-                write_string_inline(out, value);
-                out.push_byte(b'\n');
-            }
+            write_string_value(out, value, indent.saturating_add(2));
         }
         DynNode::Array {
             start: child_start,
@@ -279,6 +330,7 @@ fn emit_map_entry(
                         index: next_index,
                         indent,
                         inline_first,
+                        order,
                     });
                 }
                 tasks.push(EmitTask::SeqItems {
@@ -314,14 +366,17 @@ fn emit_map_entry(
                         index: next_index,
                         indent,
                         inline_first,
+                        order,
                     });
                 }
+                let order = tasks.order_of(doc, child_start, child_len);
                 tasks.push(EmitTask::MapEntries {
                     start: child_start,
                     len: child_len,
                     index: 0,
                     indent: indent.saturating_add(2),
                     inline_first: false,
+                    order,
                 });
                 return Ok(());
             }
@@ -334,6 +389,7 @@ fn emit_map_entry(
             index: next_index,
             indent,
             inline_first,
+            order,
         });
     }
     Ok(())
@@ -347,7 +403,7 @@ fn emit_seq_item(
     indent: u32,
     inline_first: bool,
     out: &mut ScratchBuf,
-    tasks: &mut Vec<EmitTask>,
+    tasks: &mut Tasks,
 ) -> Result<(), YamlError> {
     if index >= len {
         return Ok(());
@@ -399,14 +455,7 @@ fn emit_seq_item(
                     "string span is out of bounds",
                 ));
             };
-            if needs_block_literal(value) {
-                write_block_header(out, value);
-                out.push_byte(b'\n');
-                write_block_body(out, value, indent.saturating_add(2));
-            } else {
-                write_string_inline(out, value);
-                out.push_byte(b'\n');
-            }
+            write_string_value(out, value, indent.saturating_add(2));
         }
         DynNode::Array {
             start: child_start,
@@ -466,12 +515,14 @@ fn emit_seq_item(
                         inline_first,
                     });
                 }
+                let order = tasks.order_of(doc, child_start, child_len);
                 tasks.push(EmitTask::MapEntries {
                     start: child_start,
                     len: child_len,
                     index: 0,
                     indent: indent.saturating_add(2),
                     inline_first: true,
+                    order,
                 });
                 return Ok(());
             }
@@ -560,129 +611,251 @@ fn write_float(out: &mut ScratchBuf, value: f64) -> Result<(), YamlError> {
         ));
     }
     let mut writer = FmtBuf { out };
-    write!(writer, "{value:?}")
+    write_go_float(&mut writer, value)
         .map_err(|_err| err_cold(YamlErrorKind::State, 0, 0, "float formatting failed"))
 }
 
-fn write_string_inline(out: &mut ScratchBuf, value: &str) {
-    if plain_scalar_safe(value) {
-        out.push_str(value);
+/// Formats a number the way it leaves upstream, which turns JSON numbers into Go's `int` or
+/// `float64` first: whole numbers print as integers and the rest like `strconv`'s `'g'` format.
+fn write_go_float(out: &mut impl fmt::Write, value: f64) -> fmt::Result {
+    /// Whole numbers in this range fit Go's `int64` or `uint64`.
+    const I64_START: f64 = -9_223_372_036_854_776_000.0;
+    const U64_END: f64 = 18_446_744_073_709_552_000.0;
+    let magnitude = value.abs();
+    if magnitude == 0.0
+        || (1e-4..1e6).contains(&magnitude)
+        || (value.fract() == 0.0 && (I64_START..U64_END).contains(&value))
+    {
+        return write!(out, "{value}");
+    }
+    let text = format!("{value:e}");
+    let (digits, exponent) = text.split_once('e').unwrap_or((&text, "0"));
+    let (sign, exponent) = match exponent.strip_prefix('-') {
+        Some(rest) => ('-', rest),
+        None => ('+', exponent),
+    };
+    write!(out, "{digits}e{sign}{exponent:0>2}")
+}
+
+/// Column after which upstream continues a long string on the next line.
+const FOLD_COLUMN: usize = 80;
+
+/// How a string is written.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Style {
+    Plain,
+    SingleQuoted,
+    DoubleQuoted,
+    Literal,
+}
+
+/// Picks the style that upstream's YAML library picks.
+fn select_style(value: &str, is_key: bool) -> Style {
+    let bytes = value.as_bytes();
+    let multiline = bytes.contains(&b'\n');
+    if value.is_empty() || (!multiline && string_needs_quotes(value)) || (multiline && is_key) {
+        return Style::DoubleQuoted;
+    }
+    // A space next to a line break, or a character that has to be escaped.
+    let mut previous = 0u8;
+    let mut space_before_break = false;
+    for &byte in bytes {
+        // Below 0xc2 0xa0 only `\n` and printable ASCII may appear as they are, and characters
+        // of four bytes may not.
+        if (byte < 0x20 && byte != b'\n')
+            || byte == 0x7f
+            || byte >= 0xf0
+            || (previous == 0xc2 && byte < 0xa0)
+        {
+            return Style::DoubleQuoted;
+        }
+        space_before_break |= previous == b' ' && byte == b'\n';
+        previous = byte;
+    }
+    if space_before_break || value.contains(['\u{2028}', '\u{2029}', '\u{feff}']) {
+        return Style::DoubleQuoted;
+    }
+    if multiline {
+        return if previous == b' ' {
+            Style::DoubleQuoted
+        } else {
+            Style::Literal
+        };
+    }
+    if plain_allowed(bytes) && !(is_key && value == "<<") {
+        Style::Plain
     } else {
-        write_double_quoted(out, value);
+        Style::SingleQuoted
     }
 }
 
-fn plain_scalar_safe(value: &str) -> bool {
-    if value.is_empty() {
-        return false;
-    }
-    let bytes = value.as_bytes();
-    let Some(&first) = bytes.first() else {
+/// Whether a printable string on one line can go without quotes.
+fn plain_allowed(bytes: &[u8]) -> bool {
+    let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
         return false;
     };
-    let Some(&last) = bytes.last() else {
-        return false;
-    };
-    if matches!(first, b' ' | b'\t' | b'\n' | b'\r') || matches!(last, b' ' | b'\t' | b'\n' | b'\r')
-    {
+    if first == b' ' || last == b' ' || bytes.starts_with(b"---") || bytes.starts_with(b"...") {
         return false;
     }
-    for &byte in bytes {
-        if byte < 0x20 || byte == 0x7f || byte == b'#' {
+    if b"#,[]{}&*!|>'\"%@`".contains(&first) {
+        return false;
+    }
+    // Tabs never get here, so the only blank is a space.
+    let blank_after = |index: usize| {
+        bytes
+            .get(index.saturating_add(1))
+            .is_none_or(|&byte| byte == b' ')
+    };
+    if matches!(first, b'?' | b'-') && blank_after(0) {
+        return false;
+    }
+    let mut previous = b' ';
+    for (index, &byte) in bytes.iter().enumerate() {
+        if (byte == b':' && blank_after(index)) || (byte == b'#' && previous == b' ') {
             return false;
         }
+        previous = byte;
     }
-    if value.chars().any(|ch| {
-        matches!(
-            ch,
-            '\u{0080}'..='\u{009F}' | '\u{2028}' | '\u{2029}' | '\u{FEFF}'
-        )
-    }) {
-        return false;
+    true
+}
+
+fn write_key(out: &mut ScratchBuf, key: &str) {
+    match select_style(key, true) {
+        Style::Plain => out.push_str(key),
+        Style::SingleQuoted => write_folded(out, key, Style::SingleQuoted, None),
+        Style::DoubleQuoted | Style::Literal => write_folded(out, key, Style::DoubleQuoted, None),
     }
-    match first {
-        b'-' | b'?' | b':' => {
-            if bytes.len() == 1 || matches!(bytes.get(1), Some(b' ' | b'\t')) {
-                return false;
+}
+
+/// Writes a string and the line break after it. Further lines start at `content_indent`.
+fn write_string_value(out: &mut ScratchBuf, value: &str, content_indent: u32) {
+    match select_style(value, false) {
+        Style::Literal => {
+            write_block_header(out, value);
+            out.push_byte(b'\n');
+            write_block_body(out, value, content_indent);
+            return;
+        }
+        // Most strings are short and plain.
+        Style::Plain if value.len() < 8 => out.push_str(value),
+        style => write_folded(out, value, style, Some(content_indent)),
+    }
+    out.push_byte(b'\n');
+}
+
+/// Writes a plain or quoted string, breaking it at spaces past [`FOLD_COLUMN`] when it may fold.
+fn write_folded(out: &mut ScratchBuf, value: &str, style: Style, fold_indent: Option<u32>) {
+    let quote = match style {
+        Style::SingleQuoted => Some(b'\''),
+        Style::DoubleQuoted => Some(b'"'),
+        Style::Plain | Style::Literal => None,
+    };
+    if let Some(quote) = quote {
+        out.push_byte(quote);
+    }
+    let mut line_start = out
+        .as_slice()
+        .iter()
+        .rposition(|&byte| byte == b'\n')
+        .map_or(0, |at| at.saturating_add(1));
+    let mut previous_space = false;
+    let mut chunks = value.split(' ').peekable();
+    let mut first = true;
+    while let Some(chunk) = chunks.next() {
+        if !first {
+            // `chunk` follows a space. Upstream never breaks at the ends of a quoted string or,
+            // outside double quotes, before another space.
+            let next_is_space = chunk.is_empty() && chunks.peek().is_some();
+            let at_end = chunk.is_empty() && chunks.peek().is_none();
+            let may_fold =
+                !previous_space && !at_end && (style == Style::DoubleQuoted || !next_is_space);
+            match fold_indent {
+                Some(indent) if may_fold && column_past_limit(out, line_start) => {
+                    out.push_byte(b'\n');
+                    line_start = out.len();
+                    write_indent(out, indent);
+                    if next_is_space {
+                        out.push_byte(b'\\');
+                    }
+                }
+                _ => out.push_byte(b' '),
             }
         }
-        b',' | b'[' | b']' | b'{' | b'}' | b'&' | b'*' | b'!' | b'|' | b'>' | b'\'' | b'"'
-        | b'%' | b'@' | b'`' => return false,
-        _ => {}
-    }
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte == b':'
-            && (index.saturating_add(1) == bytes.len()
-                || matches!(bytes.get(index.saturating_add(1)), Some(b' ' | b'\t')))
-        {
-            return false;
-        }
-    }
-    !string_needs_quotes(value) && !is_digits_only_with_sign(value)
-}
-
-fn write_double_quoted(out: &mut ScratchBuf, value: &str) {
-    out.push_byte(b'"');
-    for ch in value.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000c}' => out.push_str("\\f"),
-            '\0' => out.push_str("\\0"),
-            other => {
-                let code = u32::from(other);
-                if code < 0x20
-                    || code == 0x7f
-                    || (0x80..=0x9f).contains(&code)
-                    || matches!(code, 0x2028 | 0x2029 | 0xfeff)
-                {
-                    out.push_str("\\u");
-                    write_hex4(out, code & 0xffff);
-                } else {
-                    let mut buffer = [0u8; 4];
-                    let encoded = other.encode_utf8(&mut buffer);
-                    out.push_str(encoded);
+        match style {
+            Style::SingleQuoted => {
+                for (index, part) in chunk.split('\'').enumerate() {
+                    if index > 0 {
+                        out.push_str("''");
+                    }
+                    out.push_str(part);
                 }
             }
+            Style::DoubleQuoted => write_escaped(out, chunk),
+            Style::Plain | Style::Literal => out.push_str(chunk),
         }
+        previous_space = !first && chunk.is_empty();
+        first = false;
     }
-    out.push_byte(b'"');
+    if let Some(quote) = quote {
+        out.push_byte(quote);
+    }
 }
 
-fn write_hex4(out: &mut ScratchBuf, value: u32) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    for shift in [12u32, 8u32, 4u32, 0u32] {
-        let nibble = usize::try_from((value >> shift) & 0x0f).unwrap_or(0);
+/// Whether the line that starts at `line_start` has more than [`FOLD_COLUMN`] characters.
+fn column_past_limit(out: &ScratchBuf, line_start: usize) -> bool {
+    let line = out.as_slice().get(line_start..).unwrap_or(&[]);
+    // Continuation bytes do not start a character.
+    line.len() > FOLD_COLUMN
+        && line.iter().filter(|&&byte| byte & 0xc0 != 0x80).count() > FOLD_COLUMN
+}
+
+fn write_escaped(out: &mut ScratchBuf, value: &str) {
+    for ch in value.chars() {
+        let short = match ch {
+            '\0' => '0',
+            '\u{7}' => 'a',
+            '\u{8}' => 'b',
+            '\t' => 't',
+            '\n' => 'n',
+            '\u{b}' => 'v',
+            '\u{c}' => 'f',
+            '\r' => 'r',
+            '\u{1b}' => 'e',
+            '"' => '"',
+            '\\' => '\\',
+            '\u{85}' => 'N',
+            '\u{2028}' => 'L',
+            '\u{2029}' => 'P',
+            '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' | '\u{feff}' | '\u{10000}'.. => {
+                let code = u32::from(ch);
+                let (marker, digits) = match code {
+                    0..=0xff => (b'x', 2),
+                    0x100..=0xffff => (b'u', 4),
+                    _ => (b'U', 8),
+                };
+                out.push_byte(b'\\');
+                out.push_byte(marker);
+                write_hex(out, code, digits);
+                continue;
+            }
+            _ => {
+                out.push_str(ch.encode_utf8(&mut [0u8; 4]));
+                continue;
+            }
+        };
+        out.push_byte(b'\\');
+        out.push_str(short.encode_utf8(&mut [0u8; 4]));
+    }
+}
+
+fn write_hex(out: &mut ScratchBuf, value: u32, digits: u32) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for position in (0..digits).rev() {
+        let nibble = usize::try_from((value >> (position * 4)) & 0x0f).unwrap_or(0);
         if let Some(&byte) = HEX.get(nibble) {
             out.push_byte(byte);
         }
     }
-}
-
-fn needs_block_literal(value: &str) -> bool {
-    if !value.contains('\n') {
-        return false;
-    }
-    let mut has_non_whitespace = false;
-    for line in value.split('\n') {
-        if line.is_empty() {
-            continue;
-        }
-        if line.trim_matches([' ', '\t']).is_empty() {
-            return false;
-        }
-        has_non_whitespace = true;
-    }
-    if !has_non_whitespace {
-        return false;
-    }
-    !value
-        .bytes()
-        .any(|byte| (byte < 0x20 && byte != b'\n' && byte != b'\t') || byte == 0x7f)
 }
 
 fn count_trailing_newlines(value: &str) -> usize {
@@ -693,24 +866,14 @@ fn count_trailing_newlines(value: &str) -> usize {
         .count()
 }
 
-fn first_nonempty_line_indented(value: &str) -> bool {
-    for line in value.split('\n') {
-        if line.is_empty() {
-            continue;
-        }
-        return line.starts_with(' ') || line.starts_with('\t');
-    }
-    false
-}
-
 fn write_block_header(out: &mut ScratchBuf, value: &str) {
     out.push_byte(b'|');
-    if first_nonempty_line_indented(value) {
+    if value.starts_with([' ', '\n']) {
         out.push_byte(b'2');
     }
     match count_trailing_newlines(value) {
         0 => out.push_byte(b'-'),
-        1 => {}
+        1 if value.len() > 1 => {}
         _ => out.push_byte(b'+'),
     }
 }

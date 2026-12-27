@@ -836,7 +836,7 @@ fn compare_entries(strings: &str, left: &ScratchEntry, right: &ScratchEntry) -> 
 /// # Errors
 /// Returns a cold boxed [`Error`] for invalid arena IDs, spans, or non-finite floats.
 pub fn encode_json(doc: &DynDoc, out: &mut ScratchBuf) -> Result<(), Error> {
-    with_encode_stack(|tasks| encode_impl(doc, doc.root(), out, tasks, false))
+    with_encode_stack(|tasks| encode_impl(doc, doc.root(), out, tasks, JsonStyle::COMPACT))
 }
 
 /// Encodes the document root as canonical JSON with two-space indentation.
@@ -846,7 +846,16 @@ pub fn encode_json(doc: &DynDoc, out: &mut ScratchBuf) -> Result<(), Error> {
 /// # Errors
 /// Returns a cold boxed [`Error`] for invalid arena IDs, spans, or non-finite floats.
 pub fn encode_json_pretty(doc: &DynDoc, out: &mut ScratchBuf) -> Result<(), Error> {
-    with_encode_stack(|tasks| encode_impl(doc, doc.root(), out, tasks, true))
+    with_encode_stack(|tasks| encode_impl(doc, doc.root(), out, tasks, JsonStyle::PRETTY))
+}
+
+/// Encodes a document exactly as `kubectl -o json` prints it: four-space indentation, Go's HTML-safe
+/// string escapes, and Go's number formatting. No trailing newline is written.
+///
+/// # Errors
+/// Returns an error for non-finite floats or corrupt documents.
+pub fn encode_json_kubectl(doc: &DynDoc, out: &mut ScratchBuf) -> Result<(), Error> {
+    with_encode_stack(|stack| encode_impl(doc, doc.root(), out, stack, JsonStyle::KUBECTL))
 }
 
 /// Encodes one node as compact canonical JSON (sorted object keys).
@@ -856,7 +865,7 @@ pub fn encode_json_pretty(doc: &DynDoc, out: &mut ScratchBuf) -> Result<(), Erro
 /// # Errors
 /// Returns a cold boxed [`Error`] for invalid arena IDs, spans, or non-finite floats.
 pub fn encode_node_json(doc: &DynDoc, id: NodeId, out: &mut ScratchBuf) -> Result<(), Error> {
-    with_encode_stack(|tasks| encode_impl(doc, id, out, tasks, false))
+    with_encode_stack(|tasks| encode_impl(doc, id, out, tasks, JsonStyle::COMPACT))
 }
 
 /// Encodes the document root as compact canonical JSON using explicit scratch stacks.
@@ -868,7 +877,13 @@ pub fn encode_json_with_scratch(
     out: &mut ScratchBuf,
     scratch: &mut ParseScratch,
 ) -> Result<(), Error> {
-    encode_impl(doc, doc.root(), out, &mut scratch.encode_tasks, false)
+    encode_impl(
+        doc,
+        doc.root(),
+        out,
+        &mut scratch.encode_tasks,
+        JsonStyle::COMPACT,
+    )
 }
 
 /// Encodes the document root as pretty canonical JSON using explicit scratch stacks.
@@ -880,7 +895,13 @@ pub fn encode_json_pretty_with_scratch(
     out: &mut ScratchBuf,
     scratch: &mut ParseScratch,
 ) -> Result<(), Error> {
-    encode_impl(doc, doc.root(), out, &mut scratch.encode_tasks, true)
+    encode_impl(
+        doc,
+        doc.root(),
+        out,
+        &mut scratch.encode_tasks,
+        JsonStyle::PRETTY,
+    )
 }
 
 /// Encodes one node as compact canonical JSON using explicit scratch stacks.
@@ -893,7 +914,7 @@ pub fn encode_node_json_with_scratch(
     out: &mut ScratchBuf,
     scratch: &mut ParseScratch,
 ) -> Result<(), Error> {
-    encode_impl(doc, id, out, &mut scratch.encode_tasks, false)
+    encode_impl(doc, id, out, &mut scratch.encode_tasks, JsonStyle::COMPACT)
 }
 
 fn with_encode_stack(
@@ -907,32 +928,56 @@ fn with_encode_stack(
     })
 }
 
+/// How encoded JSON is laid out.
+#[derive(Clone, Copy)]
+struct JsonStyle {
+    /// Spaces per nesting level; `0` writes everything on one line.
+    indent: u32,
+    /// Escape and format scalars the way Go's `encoding/json` does.
+    go_text: bool,
+}
+
+impl JsonStyle {
+    const COMPACT: Self = Self {
+        indent: 0,
+        go_text: false,
+    };
+    const PRETTY: Self = Self {
+        indent: 2,
+        go_text: false,
+    };
+    const KUBECTL: Self = Self {
+        indent: 4,
+        go_text: true,
+    };
+}
+
 fn encode_impl(
     doc: &DynDoc,
     root: NodeId,
     out: &mut ScratchBuf,
     tasks: &mut Vec<EncodeTask>,
-    pretty: bool,
+    style: JsonStyle,
 ) -> Result<(), Error> {
     reset_vec(tasks);
     tasks.push(EncodeTask::Value { id: root, depth: 0 });
     while let Some(task) = tasks.pop() {
         match task {
             EncodeTask::Value { id, depth } => {
-                encode_value(doc, id, out, tasks, depth)?;
+                encode_value(doc, id, out, tasks, style, depth)?;
             }
             EncodeTask::Array {
                 start,
                 len,
                 index,
                 depth,
-            } => encode_array_task(doc, out, tasks, pretty, start, len, index, depth)?,
+            } => encode_array_task(doc, out, tasks, style, start, len, index, depth)?,
             EncodeTask::Object {
                 start,
                 len,
                 index,
                 depth,
-            } => encode_object_task(doc, out, tasks, pretty, start, len, index, depth)?,
+            } => encode_object_task(doc, out, tasks, style, start, len, index, depth)?,
         }
     }
     reset_vec(tasks);
@@ -944,6 +989,7 @@ fn encode_value(
     id: NodeId,
     out: &mut ScratchBuf,
     tasks: &mut Vec<EncodeTask>,
+    style: JsonStyle,
     depth: u32,
 ) -> Result<(), Error> {
     let Some(node) = doc.node(id).copied() else {
@@ -969,8 +1015,12 @@ fn encode_value(
                 ));
             }
             let mut writer = FmtBuf { out };
-            write!(writer, "{value:?}")
-                .map_err(|_err| err_cold(ErrorKind::State, 0, "float formatting failed"))?;
+            if style.go_text {
+                write_go_f64(&mut writer, value)
+            } else {
+                write!(writer, "{value:?}")
+            }
+            .map_err(|_err| err_cold(ErrorKind::State, 0, "float formatting failed"))?;
         }
         DynNode::Str(span) => {
             let Some(value) = doc.try_str_span(span) else {
@@ -980,7 +1030,7 @@ fn encode_value(
                     "string span out of bounds",
                 ));
             };
-            write_json_string(out, value);
+            write_json_string(out, value, style.go_text);
         }
         DynNode::Array { start, len } => {
             let start_usize = usize::try_from(start)
@@ -1045,16 +1095,16 @@ fn encode_array_task(
     doc: &DynDoc,
     out: &mut ScratchBuf,
     tasks: &mut Vec<EncodeTask>,
-    pretty: bool,
+    style: JsonStyle,
     start: u32,
     len: u32,
     index: u32,
     depth: u32,
 ) -> Result<(), Error> {
     if index == len {
-        if pretty {
+        if style.indent != 0 {
             out.push_byte(b'\n');
-            write_indent(out, depth);
+            write_indent(out, style.indent, depth);
         }
         out.push_byte(b']');
         return Ok(());
@@ -1062,9 +1112,9 @@ fn encode_array_task(
     if index != 0 {
         out.push_byte(b',');
     }
-    if pretty {
+    if style.indent != 0 {
         out.push_byte(b'\n');
-        write_indent(out, depth.saturating_add(1));
+        write_indent(out, style.indent, depth.saturating_add(1));
     }
     let start_usize = usize::try_from(start)
         .map_err(|_err| err_cold(ErrorKind::InvalidNode, 0, "array start overflow"))?;
@@ -1104,16 +1154,16 @@ fn encode_object_task(
     doc: &DynDoc,
     out: &mut ScratchBuf,
     tasks: &mut Vec<EncodeTask>,
-    pretty: bool,
+    style: JsonStyle,
     start: u32,
     len: u32,
     index: u32,
     depth: u32,
 ) -> Result<(), Error> {
     if index == len {
-        if pretty {
+        if style.indent != 0 {
             out.push_byte(b'\n');
-            write_indent(out, depth);
+            write_indent(out, style.indent, depth);
         }
         out.push_byte(b'}');
         return Ok(());
@@ -1121,9 +1171,9 @@ fn encode_object_task(
     if index != 0 {
         out.push_byte(b',');
     }
-    if pretty {
+    if style.indent != 0 {
         out.push_byte(b'\n');
-        write_indent(out, depth.saturating_add(1));
+        write_indent(out, style.indent, depth.saturating_add(1));
     }
     let start_usize = usize::try_from(start)
         .map_err(|_err| err_cold(ErrorKind::InvalidNode, 0, "object start overflow"))?;
@@ -1146,9 +1196,9 @@ fn encode_object_task(
             "object key span out of bounds",
         ));
     };
-    write_json_string(out, key);
+    write_json_string(out, key, style.go_text);
     out.push_byte(b':');
-    if pretty {
+    if style.indent != 0 {
         out.push_byte(b' ');
     }
     let next = index
@@ -1170,9 +1220,26 @@ fn encode_object_task(
     Ok(())
 }
 
-fn write_indent(out: &mut ScratchBuf, depth: u32) {
-    for _ in 0..depth {
-        out.push_str("  ");
+fn write_indent(out: &mut ScratchBuf, width: u32, depth: u32) {
+    const SPACES: &str = "                                                                ";
+    let mut left = usize::try_from(width.saturating_mul(depth)).unwrap_or(0);
+    while left > 0 {
+        let run = left.min(SPACES.len());
+        out.push_str(SPACES.get(..run).unwrap_or(SPACES));
+        left -= run;
+    }
+}
+
+/// Formats a finite float the way Go's `encoding/json` does.
+fn write_go_f64(out: &mut impl fmt::Write, value: f64) -> fmt::Result {
+    let magnitude = value.abs();
+    if magnitude == 0.0 || (1e-6..1e21).contains(&magnitude) {
+        write!(out, "{value}")
+    } else if magnitude < 1.0 {
+        write!(out, "{value:e}")
+    } else {
+        let text = format!("{value:e}");
+        out.write_str(&text.replacen('e', "e+", 1))
     }
 }
 
@@ -1217,9 +1284,19 @@ fn write_i64(out: &mut ScratchBuf, value: i64) {
     }
 }
 
-fn write_json_string(out: &mut ScratchBuf, value: &str) {
+fn write_json_string(out: &mut ScratchBuf, value: &str, html_safe: bool) {
     out.push_byte(b'"');
-    for &byte in value.as_bytes() {
+    let mut rest = value.as_bytes();
+    while let Some(at) = rest.iter().position(|&byte| {
+        byte < 0x20
+            || matches!(byte, b'"' | b'\\')
+            || (html_safe && matches!(byte, b'<' | b'>' | b'&' | 0xe2))
+    }) {
+        let (plain, tail) = rest.split_at(at);
+        out.push_bytes(plain);
+        let Some((&byte, mut after)) = tail.split_first() else {
+            break;
+        };
         match byte {
             b'"' => out.push_bytes(b"\\\""),
             b'\\' => out.push_bytes(b"\\\\"),
@@ -1228,14 +1305,24 @@ fn write_json_string(out: &mut ScratchBuf, value: &str) {
             b'\n' => out.push_bytes(b"\\n"),
             b'\r' => out.push_bytes(b"\\r"),
             b'\t' => out.push_bytes(b"\\t"),
-            0..=0x1f => {
+            // U+2028 and U+2029 start with 0xe2; other characters that do are plain text.
+            0xe2 => match after {
+                [0x80, last @ (0xa8 | 0xa9), more @ ..] => {
+                    out.push_bytes(b"\\u202");
+                    out.push_byte(hex_nibble(*last));
+                    after = more;
+                }
+                _ => out.push_byte(byte),
+            },
+            _ => {
                 out.push_bytes(b"\\u00");
                 out.push_byte(hex_nibble(byte >> 4));
                 out.push_byte(hex_nibble(byte));
             }
-            _ => out.push_byte(byte),
         }
+        rest = after;
     }
+    out.push_bytes(rest);
     out.push_byte(b'"');
 }
 

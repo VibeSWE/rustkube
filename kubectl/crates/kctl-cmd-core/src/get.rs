@@ -60,9 +60,6 @@ pub struct GetArgs {
     pub raw: Option<String>,
     /// Skip objects that are not found instead of returning an error.
     pub ignore_not_found: bool,
-    /// Preserve server-returned `metadata.managedFields` when rendering objects
-    /// (`--show-managed-fields`).
-    pub show_managed_fields: bool,
     /// Request server-side `Table` output for human-readable formats (`--server-print`).
     /// When `false`, regular JSON is fetched and tables are rendered client-side.
     pub server_print: bool,
@@ -90,7 +87,6 @@ impl Default for GetArgs {
             output: OutputOptions::default(),
             raw: None,
             ignore_not_found: false,
-            show_managed_fields: false,
             server_print: true,
         }
     }

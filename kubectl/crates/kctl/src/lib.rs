@@ -51,6 +51,9 @@ annotate        Update the annotations on a resource\n  \
 config          "
 );
 
+/// What `kubectl get --help` prints in upstream v1.37.3.
+const HELP_GET: &str = include_str!("help/get.txt");
+
 const HELP_TAIL: &str = "\n  \
 api-resources   Print the supported API resources on the server\n  \
 api-versions    Print the supported API versions on the server\n  \
@@ -609,6 +612,9 @@ fn write_topic_help(
     topic: &'static str,
     locale: Locale,
 ) -> Result<(), KctlError> {
+    if topic == "get" {
+        return write_static(out, HELP_GET);
+    }
     write_static(out, "kubectl ")?;
     write_static(out, topic)?;
     write_static(out, "\n\nUsage:\n  kubectl ")?;

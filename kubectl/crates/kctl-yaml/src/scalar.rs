@@ -376,37 +376,58 @@ fn is_yaml_sexagesimal(s: &str) -> bool {
     saw_colon
 }
 
-/// Returns `true` if `s` looks like a YAML 1.1 ISO-8601 date/timestamp (`YYYY-MM-DD[...]`).
+/// Returns `true` if upstream's YAML library reads `s` as a timestamp: `2026-1-2`,
+/// `2026-1-2 3:4:5[.6]` or `2026-1-2T3:4:5[.6](Z|+07:00)`.
 fn is_yaml_timestamp(s: &str) -> bool {
-    let bytes = s.as_bytes();
-    if bytes.len() < 8 {
-        return false;
+    /// Takes one or two digits that are at most `max`.
+    fn number(text: &str, max: u32) -> Option<(u32, &str)> {
+        let digits = text.bytes().take(2).take_while(u8::is_ascii_digit).count();
+        let (number, rest) = text.split_at_checked(digits)?;
+        let number = number.parse().ok().filter(|&number| number <= max)?;
+        Some((number, rest))
     }
-    let Some(year) = bytes.get(..4) else {
-        return false;
-    };
-    if !year.iter().all(u8::is_ascii_digit) || bytes.get(4) != Some(&b'-') {
-        return false;
+    fn parse(s: &str) -> Option<bool> {
+        let (year, rest) = s.split_at_checked(4)?;
+        if !year.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let year: u32 = year.parse().ok()?;
+        let (month, rest) = number(rest.strip_prefix('-')?, 12)?;
+        let (day, rest) = number(rest.strip_prefix('-')?, 31)?;
+        let leap =
+            year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400));
+        let last_day = match month {
+            2 => 28 + u32::from(leap),
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        if month == 0 || day == 0 || day > last_day {
+            return None;
+        }
+        if rest.is_empty() {
+            return Some(true);
+        }
+        let zoned = rest.starts_with(['T', 't']);
+        let (_, rest) = number(rest.strip_prefix(['T', 't', ' '])?, 23)?;
+        let (_, rest) = number(rest.strip_prefix(':')?, 59)?;
+        let (_, mut rest) = number(rest.strip_prefix(':')?, 59)?;
+        if let Some(fraction) = rest.strip_prefix(['.', ',']) {
+            rest = fraction.trim_start_matches(|ch: char| ch.is_ascii_digit());
+            if rest.len() == fraction.len() {
+                return None;
+            }
+        }
+        if !zoned {
+            return Some(rest.is_empty());
+        }
+        if rest == "Z" {
+            return Some(true);
+        }
+        let zone = rest.strip_prefix(['+', '-'])?.as_bytes();
+        Some(matches!(zone, [a, b, b':', c, d]
+            if [a, b, c, d].iter().all(|digit| digit.is_ascii_digit())))
     }
-    let mut idx = 5usize;
-    let mut month_digits = 0usize;
-    while bytes.get(idx).is_some_and(u8::is_ascii_digit) && month_digits < 2 {
-        month_digits += 1;
-        idx += 1;
-    }
-    if month_digits == 0 || bytes.get(idx) != Some(&b'-') {
-        return false;
-    }
-    idx += 1;
-    let mut day_digits = 0usize;
-    while bytes.get(idx).is_some_and(u8::is_ascii_digit) && day_digits < 2 {
-        day_digits += 1;
-        idx += 1;
-    }
-    if day_digits == 0 {
-        return false;
-    }
-    matches!(bytes.get(idx), None | Some(b'T' | b't' | b' '))
+    parse(s).unwrap_or(false)
 }
 
 /// Returns `true` if `value` is a string that would classify as a non-string plain scalar
@@ -418,5 +439,5 @@ pub(crate) fn string_needs_quotes(s: &str) -> bool {
     if !classify_plain_scalar(s).is_str() || is_digits_only_with_sign(s) {
         return true;
     }
-    matches!(s, "<<" | "=" | "---" | "...") || is_yaml_sexagesimal(s) || is_yaml_timestamp(s)
+    is_yaml_sexagesimal(s) || is_yaml_timestamp(s)
 }

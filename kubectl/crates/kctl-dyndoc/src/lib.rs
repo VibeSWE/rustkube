@@ -19,7 +19,8 @@ mod scratch;
 pub use doc::{DocBuilder, DynDoc, DynNode, NodeId, ObjectEntry, PathSegment, StrSpan};
 pub use error::{Error, ErrorKind};
 pub use json::{
-    encode_json, encode_json_pretty, encode_json_pretty_with_scratch, encode_json_with_scratch,
-    encode_node_json, encode_node_json_with_scratch, parse_json, parse_json_into,
+    encode_json, encode_json_kubectl, encode_json_pretty, encode_json_pretty_with_scratch,
+    encode_json_with_scratch, encode_node_json, encode_node_json_with_scratch, parse_json,
+    parse_json_into,
 };
 pub use scratch::{ParseLimits, ParseScratch, SCRATCH_MAX_RETAIN_BYTES, ScratchBuf};

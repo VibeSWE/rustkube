@@ -880,7 +880,7 @@ async fn describe_pod_deployment_service_secret_node_and_events() {
         "Containers:",
         "Image:",
         "nginx:1.25",
-        "Ports:",
+        "Port:",
         "80/TCP",
         "Limits:",
         "Requests:",

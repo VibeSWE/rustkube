@@ -475,10 +475,10 @@ fn emitter_quotes_ambiguous_strings_and_roundtrips_multiline() {
         "offv: \"off\"",
         "octal: \"0123\"",
         "number: \"42\"",
-        "colon: \"a: b\"",
-        "hash: \"a # b\"",
-        "space: \" padded \"",
-        "hash_only: \"#tag\"",
+        "colon: 'a: b'",
+        "hash: 'a # b'",
+        "space: ' padded '",
+        "hash_only: '#tag'",
         "empty: \"\"",
         "multi: |",
         "multi_strip: |-",
@@ -529,18 +529,91 @@ markers:\n\
     encode_yaml(&doc, &mut out).expect("encode yaml 1.1 strings");
     let text = out.as_str();
     for needle in [
-        "doc_start: \"---\"",
-        "doc_end: \"...\"",
-        "value_key: \"=\"",
+        "doc_start: '---'",
+        "doc_end: '...'",
+        "value_key: =\n",
         "sexa_hm: \"1:20\"",
         "sexa_hms: \"12:34:56.5\"",
         "date_only: \"2026-01-01\"",
         "timestamp: \"2026-01-01T00:00:00Z\"",
-        "line_sep: \"a\\u2028b\"",
+        "line_sep: \"a\\Lb\"",
         "safe_image: nginx:1.27.0",
     ] {
         assert!(text.contains(needle), "missing `{needle}` in:\n{text}");
     }
     let reparsed = parse_ok(text);
     assert!(doc.doc_eq(&reparsed));
+}
+
+/// Expected text is what kubectl v1.37.3 prints for a ConfigMap with these values.
+#[test]
+fn emitter_matches_upstream_styles_folding_and_key_order() {
+    let words = "word ".repeat(18);
+    let quotes = "it's ".repeat(17);
+    let cases: &[(&str, &str)] = &[
+        ("'x", "'''x'"),
+        ("it's", "it's"),
+        ("\"q\"", "'\"q\"'"),
+        ("trail ", "'trail '"),
+        ("x:", "'x:'"),
+        ("a:b", "a:b"),
+        ("x#y", "x#y"),
+        ("-x", "-x"),
+        ("-", "'-'"),
+        ("<<", "<<"),
+        ("08", "\"08\""),
+        ("1e3", "\"1e3\""),
+        ("y", "\"y\""),
+        ("", "\"\""),
+        ("tab\tin", "\"tab\\tin\""),
+        ("emoji 😀", "\"emoji \\U0001F600\""),
+        ("é ü 日本", "é ü 日本"),
+        ("\u{1}\u{1b}\u{85}", "\"\\x01\\e\\N\""),
+        ("2026-01-01 it broke", "2026-01-01 it broke"),
+        ("2026-02-30", "2026-02-30"),
+        ("2026-1-2 3:4:5", "\"2026-1-2 3:4:5\""),
+        ("2026-1-2T3:4:5", "2026-1-2T3:4:5"),
+        ("2026-1-2T3:4:5+07:00", "\"2026-1-2T3:4:5+07:00\""),
+        ("a\nb", "|-\n    a\n    b"),
+        ("a\r\nb", "\"a\\r\\nb\""),
+        ("a \nb", "\"a \\nb\""),
+        ("a\n  b\n", "|\n    a\n      b"),
+        ("  a\nb", "|2-\n      a\n    b"),
+        ("\n", "|2+\n"),
+        (
+            words.trim_end(),
+            "word word word word word word word word word word word word word word word\n    word word word",
+        ),
+        (
+            &quotes,
+            "'it''s it''s it''s it''s it''s it''s it''s it''s it''s it''s it''s it''s it''s\n    it''s it''s it''s it''s '",
+        ),
+    ];
+    for (value, expected) in cases {
+        let mut doc = DynDoc::new_null();
+        {
+            let mut builder = doc.builder();
+            let text = builder.push_str(value);
+            let data = builder.push_object(&[("k001", text)]).expect("data");
+            let root = builder.push_object(&[("data", data)]).expect("root");
+            builder.set_root(root);
+        }
+        let mut out = ScratchBuf::new();
+        encode_yaml(&doc, &mut out).expect("encode");
+        assert_eq!(
+            out.as_str(),
+            format!("data:\n  k001: {expected}\n"),
+            "for {value:?}"
+        );
+        let reparsed = parse_ok(out.as_str());
+        assert!(doc.doc_eq(&reparsed), "{value:?} changed on the way back");
+    }
+
+    let doc = parse_ok("{v10: 1.5, v2: 1.0, _: 1e7, aB: 1234567.5, a.b: 0.00001, z: 1e30}");
+    let mut out = ScratchBuf::new();
+    encode_yaml(&doc, &mut out).expect("encode");
+    assert_eq!(
+        out.as_str(),
+        "_: 10000000\na.b: 1e-05\naB: 1.2345675e+06\nv2: 1\nv10: 1.5\nz: 1e+30\n"
+    );
 }

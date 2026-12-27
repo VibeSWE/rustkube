@@ -12,6 +12,7 @@
 
 mod emit;
 mod error;
+mod key_order;
 mod parser;
 mod scalar;
 

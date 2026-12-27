@@ -11,6 +11,7 @@ use kctl_cmd_core::manifest::{
 use kctl_dyndoc::{DynDoc, NodeId};
 use kctl_wire::MIME_JSON;
 
+use crate::describe_pod::{describe_pod, pod_events_uid};
 use crate::util::{
     aggregate_errors, array_nodes, compact_value, doc_kind, doc_name, doc_namespace, doc_uid,
     fetch_events, field, field_bool, field_i64, field_str, format_age, format_probe, get_json,
@@ -233,7 +234,12 @@ async fn describe_live_object(
     }
     *printed += 1;
     let uid = doc_uid(doc).map(str::to_owned);
-    let events = if show_events {
+    let events = if show_events && kind == "Pod" {
+        // Upstream leaves out the kind, and prints no events when it cannot read them.
+        fetch_events(client, namespace, "", name, pod_events_uid(doc), limit)
+            .await
+            .unwrap_or_default()
+    } else if show_events {
         fetch_events(client, namespace, kind, name, uid.as_deref(), limit).await?
     } else {
         Vec::new()
@@ -858,7 +864,10 @@ fn print_description(
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
     match kind {
-        "Pod" => print_pod(doc, extras, out),
+        "Pod" => write_text(
+            out,
+            &describe_pod(doc, extras.show_events.then_some(extras.events.as_slice())),
+        ),
         "Deployment"
         | "ReplicaSet"
         | "ReplicationController"
@@ -886,99 +895,6 @@ fn print_description(
         "Event" => print_event(doc, out),
         _ => print_generic(doc, kind, extras, out),
     }
-}
-
-fn print_pod(doc: &DynDoc, extras: &Extras, out: &mut impl std::io::Write) -> Result<(), CmdError> {
-    print_name(doc, out)?;
-    print_namespace_if_present(doc, out)?;
-    let priority = path_node(doc, &["spec", "priority"])
-        .map_or_else(|| "0".to_owned(), |node| compact_value(doc, node));
-    dline(out, 0, "Priority", &priority)?;
-    dline(
-        out,
-        0,
-        "Node",
-        path_str(doc, &["spec", "nodeName"]).unwrap_or("<none>"),
-    )?;
-    dline(
-        out,
-        0,
-        "Start Time",
-        path_str(doc, &["status", "startTime"]).unwrap_or("<none>"),
-    )?;
-    print_labels_annotations(doc, 0, out)?;
-    dline(
-        out,
-        0,
-        "Status",
-        path_str(doc, &["status", "phase"]).unwrap_or("<none>"),
-    )?;
-    dline(
-        out,
-        0,
-        "IP",
-        path_str(doc, &["status", "podIP"]).unwrap_or("<none>"),
-    )?;
-    let controlled_by = path_node(doc, &["metadata", "ownerReferences"]).map_or_else(
-        || "<none>".to_owned(),
-        |owners| {
-            array_nodes(doc, owners).first().map_or_else(
-                || "<none>".to_owned(),
-                |&owner| {
-                    format!(
-                        "{}/{}",
-                        field_str(doc, owner, "kind").unwrap_or(""),
-                        field_str(doc, owner, "name").unwrap_or("")
-                    )
-                },
-            )
-        },
-    );
-    dline(out, 0, "Controlled By", &controlled_by)?;
-    if let Some(pod_spec) = path_node(doc, &["spec"]) {
-        print_containers(
-            doc,
-            pod_spec,
-            "initContainers",
-            "Init Containers",
-            Some(doc),
-            0,
-            out,
-        )?;
-        print_containers(doc, pod_spec, "containers", "Containers", Some(doc), 0, out)?;
-        print_volumes(doc, pod_spec, 0, out)?;
-        if let Some(tolerations) = field(doc, pod_spec, "tolerations") {
-            let nodes = array_nodes(doc, tolerations);
-            if nodes.is_empty() {
-                dline(out, 2, "Tolerations", "<none>")?;
-            } else {
-                let rows: Vec<Vec<String>> = nodes
-                    .into_iter()
-                    .map(|node| {
-                        vec![
-                            field_str(doc, node, "key").unwrap_or("").to_owned(),
-                            field_str(doc, node, "operator")
-                                .unwrap_or("Equal")
-                                .to_owned(),
-                            field_str(doc, node, "effect").unwrap_or("").to_owned(),
-                            field_str(doc, node, "value").unwrap_or("").to_owned(),
-                        ]
-                    })
-                    .collect();
-                section(out, 2, "Tolerations:")?;
-                write_table(out, &["Key", "Operator", "Effect", "Value"], &rows, 4)?;
-            }
-        }
-    }
-    let conditions = path_node(doc, &["status", "conditions"]);
-    print_conditions(doc, conditions, 0, out)?;
-    dline(
-        out,
-        0,
-        "QoS Class",
-        path_str(doc, &["status", "qosClass"]).unwrap_or("<none>"),
-    )?;
-    event_section(extras, out)
 }
 
 #[allow(clippy::too_many_lines)]
