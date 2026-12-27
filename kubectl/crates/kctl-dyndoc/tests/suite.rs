@@ -2,7 +2,8 @@
 
 use kctl_dyndoc::{
     DocBuilder, DynDoc, DynNode, ErrorKind, NodeId, ParseLimits, ParseScratch, PathSegment,
-    ScratchBuf, encode_json, encode_json_pretty, encode_node_json, parse_json, parse_json_into,
+    ScratchBuf, encode_json, encode_json_kubectl, encode_json_pretty, encode_node_json, parse_json,
+    parse_json_into,
 };
 
 #[allow(clippy::expect_used)]
@@ -508,5 +509,29 @@ fn whitespace_and_raw_utf8_parse() {
             .get_field(unicode.root(), "ключ")
             .and_then(|id| unicode.as_str(id)),
         Some("значение")
+    );
+}
+
+#[test]
+fn kubectl_json_is_indented_escaped_and_numbered_like_go() {
+    let doc = parse_json(
+        br#"{"a":[],"b":{},"c":[1,{"d":"<x>&\u2028\u2029\u20ac\u0001\"\\\n\u007f"}],"f":[1.0,2.5,1e30,1e20,1e-6,-2.5e-7,-0.0]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse");
+    let mut out = ScratchBuf::new();
+    encode_json_kubectl(&doc, &mut out).expect("encode");
+    assert_eq!(
+        out.as_str(),
+        concat!(
+            r#"{
+    "a": [],
+    "b": {},
+    "c": [
+        1,
+        {
+            "d": "\u003cx\u003e\u0026\u2028\u2029€\u0001\"\\\n"#,
+            "\u{7f}\"\n        }\n    ],\n    \"f\": [\n        1,\n        2.5,\n        1e+30,\n        100000000000000000000,\n        0.000001,\n        -2.5e-7,\n        -0\n    ]\n}"
+        )
     );
 }

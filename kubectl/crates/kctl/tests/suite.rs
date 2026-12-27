@@ -2935,3 +2935,14 @@ finally:
         guard.resizes
     );
 }
+
+#[test]
+fn get_help_is_upstreams_text() {
+    let expected = include_str!("../src/help/get.txt");
+    assert_eq!(expected.lines().count(), 125);
+    for flag in ["--help", "-h"] {
+        let output = run_cli(&["get", flag], &std::env::temp_dir(), None);
+        assert!(output.status.success());
+        assert_eq!(stdout_of(&output), expected);
+    }
+}

@@ -4,7 +4,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use kctl_dyndoc::{
-    DynDoc, ParseLimits, ScratchBuf, encode_json, encode_json_pretty, encode_node_json, parse_json,
+    DocBuilder, DynDoc, NodeId, ParseLimits, ScratchBuf, encode_json, encode_json_kubectl,
+    encode_node_json, parse_json,
 };
 use kctl_gotemplate::{EvalOptions, GoTemplate, TemplateErrorKind};
 use kctl_query::{CustomColumns, JsonPath, QueryScratch, sort_list_indices};
@@ -108,6 +109,8 @@ pub struct OutputOptions {
     pub sort_by: Option<String>,
     /// Allow missing keys to render as `<no value>` in go-template output.
     pub allow_missing_template_keys: bool,
+    /// Keep `metadata.managedFields` in JSON and YAML output.
+    pub show_managed_fields: bool,
 }
 
 impl Default for OutputOptions {
@@ -120,6 +123,7 @@ impl Default for OutputOptions {
             kind_prefix: None,
             sort_by: None,
             allow_missing_template_keys: true,
+            show_managed_fields: false,
         }
     }
 }
@@ -199,7 +203,7 @@ pub fn render_output_list(
         OutputFormat::Json => {
             let combined = combined_for(docs, as_list || options.sort_by.is_some(), options)?;
             let mut buffer = ScratchBuf::new();
-            encode_json_pretty(&combined, &mut buffer)?;
+            encode_json_kubectl(&combined, &mut buffer)?;
             buffer.push_byte(b'\n');
             write_all(out, buffer.as_slice())
         }
@@ -399,7 +403,10 @@ fn combined_for(
     as_list: bool,
     options: &OutputOptions,
 ) -> Result<DynDoc, CmdError> {
-    let combined = build_combined_doc(docs, as_list)?;
+    // Like upstream, only JSON and YAML hide the field: queries and templates still see it.
+    let omit_managed_fields = !options.show_managed_fields
+        && matches!(options.format, OutputFormat::Json | OutputFormat::Yaml);
+    let combined = build_combined_doc(docs, as_list, omit_managed_fields)?;
     if let Some(expr) = options.sort_by.as_deref() {
         sort_combined_doc(&combined, expr)
     } else {
@@ -407,19 +414,19 @@ fn combined_for(
     }
 }
 
-fn build_combined_doc(docs: &[DynDoc], as_list: bool) -> Result<DynDoc, CmdError> {
+fn build_combined_doc(
+    docs: &[DynDoc],
+    as_list: bool,
+    omit_managed_fields: bool,
+) -> Result<DynDoc, CmdError> {
     if !as_list && docs.len() == 1 {
         let Some(doc) = docs.first() else {
             return empty_list_doc();
         };
         let mut out = DynDoc::new_null();
-        let id = {
-            let mut builder = out.builder();
-            let id = builder.copy_subtree(doc, doc.root());
-            builder.set_root(id);
-            id
-        };
-        let _ = id;
+        let mut builder = out.builder();
+        let id = copy_object(&mut builder, doc, doc.root(), omit_managed_fields)?;
+        builder.set_root(id);
         return Ok(out);
     }
     let mut out = DynDoc::new_null();
@@ -427,31 +434,85 @@ fn build_combined_doc(docs: &[DynDoc], as_list: bool) -> Result<DynDoc, CmdError
         let mut builder = out.builder();
         let mut items = Vec::with_capacity(docs.len());
         for doc in docs {
-            items.push(builder.copy_subtree(doc, doc.root()));
+            items.push(copy_object(
+                &mut builder,
+                doc,
+                doc.root(),
+                omit_managed_fields,
+            )?);
         }
         let items_array = builder.push_array(&items);
         let api = builder.push_str("v1");
         let kind = builder.push_str("List");
-        let root =
-            builder.push_object(&[("apiVersion", api), ("items", items_array), ("kind", kind)])?;
+        let metadata = push_list_metadata(&mut builder)?;
+        let root = builder.push_object(&[
+            ("apiVersion", api),
+            ("items", items_array),
+            ("kind", kind),
+            ("metadata", metadata),
+        ])?;
         builder.set_root(root);
     }
     Ok(out)
 }
 
+/// The metadata upstream puts on every list it assembles.
+fn push_list_metadata(builder: &mut DocBuilder<'_>) -> Result<NodeId, CmdError> {
+    let version = builder.push_str("");
+    Ok(builder.push_object(&[("resourceVersion", version)])?)
+}
+
+/// Copies an API object, leaving out `metadata.managedFields` when asked to.
+fn copy_object(
+    builder: &mut DocBuilder<'_>,
+    doc: &DynDoc,
+    object: NodeId,
+    omit_managed_fields: bool,
+) -> Result<NodeId, CmdError> {
+    let Some(entries) = doc.object(object).filter(|_| omit_managed_fields) else {
+        return Ok(builder.copy_subtree(doc, object));
+    };
+    let mut pairs = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let key = doc.entry_key(entry);
+        let value = match (key, doc.object(entry.val), doc.array(entry.val)) {
+            ("metadata", Some(fields), _) => {
+                let mut kept = Vec::with_capacity(fields.len());
+                for field in fields {
+                    let name = doc.entry_key(field);
+                    if name != "managedFields" {
+                        kept.push((name, builder.copy_subtree(doc, field.val)));
+                    }
+                }
+                builder.push_object(&kept)?
+            }
+            // The object is itself a list.
+            ("items", _, Some(items)) => {
+                let mut copied = Vec::with_capacity(items.len());
+                for &item in items {
+                    copied.push(copy_object(builder, doc, item, true)?);
+                }
+                builder.push_array(&copied)
+            }
+            _ => builder.copy_subtree(doc, entry.val),
+        };
+        pairs.push((key, value));
+    }
+    Ok(builder.push_object(&pairs)?)
+}
+
 fn empty_list_doc() -> Result<DynDoc, CmdError> {
-    build_combined_doc(&[], true)
+    build_combined_doc(&[], true, false)
 }
 
 fn sort_combined_doc(doc: &DynDoc, expr: &str) -> Result<DynDoc, CmdError> {
     let root = doc.root();
     let order = sort_list_indices(doc, root, expr)?;
-    let source_items: Vec<kctl_dyndoc::NodeId> =
-        if let Some(items_id) = doc.get_field(root, "items") {
-            doc.array(items_id).map(<[_]>::to_vec).unwrap_or_default()
-        } else {
-            doc.array(root).map(<[_]>::to_vec).unwrap_or_default()
-        };
+    let source_items: Vec<NodeId> = if let Some(items_id) = doc.get_field(root, "items") {
+        doc.array(items_id).map(<[_]>::to_vec).unwrap_or_default()
+    } else {
+        doc.array(root).map(<[_]>::to_vec).unwrap_or_default()
+    };
     let api = doc
         .get_field(root, "apiVersion")
         .and_then(|id| doc.as_str(id))
@@ -474,10 +535,12 @@ fn sort_combined_doc(doc: &DynDoc, expr: &str) -> Result<DynDoc, CmdError> {
         let items_array = builder.push_array(&new_items);
         let api_id = builder.push_str(&api);
         let kind_id = builder.push_str(&kind);
+        let metadata = push_list_metadata(&mut builder)?;
         let root_id = builder.push_object(&[
             ("apiVersion", api_id),
             ("items", items_array),
             ("kind", kind_id),
+            ("metadata", metadata),
         ])?;
         builder.set_root(root_id);
     }

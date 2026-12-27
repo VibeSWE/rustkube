@@ -10,13 +10,16 @@
 
 pub mod admin;
 pub mod describe;
+mod describe_pod;
 pub mod edit;
 pub mod explain;
 pub mod generators;
+mod localtime;
 pub mod node_ops;
 pub mod observability;
 pub mod rollout;
 pub mod scale;
+mod tabwriter;
 mod util;
 
 pub use admin::{

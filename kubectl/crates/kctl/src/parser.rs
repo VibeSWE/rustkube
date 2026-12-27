@@ -1401,7 +1401,7 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             continue;
         }
         if let Some(inline) = match_long(arg, "--show-managed-fields") {
-            args.show_managed_fields = take_bool(&mut idx, inline, "--show-managed-fields")?;
+            args.output.show_managed_fields = take_bool(&mut idx, inline, "--show-managed-fields")?;
             continue;
         }
         if arg.starts_with('-') {

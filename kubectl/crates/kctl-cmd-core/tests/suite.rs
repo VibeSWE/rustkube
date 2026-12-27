@@ -2070,8 +2070,8 @@ async fn get_show_managed_fields_preserves_managed_fields() {
         &env.ctx,
         &GetArgs {
             resources: vec!["pods".to_owned()],
-            show_managed_fields: true,
             output: OutputOptions {
+                show_managed_fields: true,
                 format: OutputFormat::JsonPath(
                     "{.items[0].metadata.managedFields[*].manager}".to_owned(),
                 ),
@@ -2084,6 +2084,88 @@ async fn get_show_managed_fields_preserves_managed_fields() {
     .await
     .expect("get with show-managed-fields");
     assert_eq!(text_of(&out), "kctl-test");
+}
+
+/// Runs `get pods [name]` on two pods that carry managed fields.
+async fn get_managed_pods(name: Option<&str>, output: OutputOptions) -> String {
+    let env = setup_env().await;
+    for name in ["a", "b"] {
+        env.server.seed_object(
+            "",
+            "v1",
+            "pods",
+            Some("default"),
+            name,
+            &format!(
+                r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"annotations":{{"n":"<a>&b"}},"managedFields":[{{"manager":"kctl-test","operation":"Update"}}],"name":"{name}","namespace":"default"}},"spec":{{"managedFields":1}}}}"#
+            ),
+        );
+    }
+    let mut out = Vec::new();
+    run_get(
+        &env.ctx,
+        &GetArgs {
+            resources: vec!["pods".to_owned()],
+            names: name.map(str::to_owned).into_iter().collect(),
+            output,
+            ..GetArgs::default()
+        },
+        &mut out,
+    )
+    .await
+    .expect("get pods");
+    text_of(&out)
+}
+
+#[tokio::test]
+async fn get_json_and_yaml_print_like_upstream_and_hide_managed_fields() {
+    let output = |format, show_managed_fields| OutputOptions {
+        format,
+        show_managed_fields,
+        ..OutputOptions::default()
+    };
+    // The resource version is whatever the test server assigned.
+    let without_version = |text: String| -> String {
+        text.split_inclusive('\n')
+            .filter(|line| !line.contains("resourceVersion") || line.contains("\"\""))
+            .collect()
+    };
+
+    let yaml = get_managed_pods(Some("a"), output(OutputFormat::Yaml, false)).await;
+    assert_eq!(
+        without_version(yaml),
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    \"n\": <a>&b\n  name: a\n  namespace: default\nspec:\n  managedFields: 1\n"
+    );
+
+    let json = get_managed_pods(None, output(OutputFormat::Json, false)).await;
+    let mut expected = "{\n    \"apiVersion\": \"v1\",\n    \"items\": [\n".to_owned();
+    for (name, end) in [("a", "        },\n"), ("b", "        }\n")] {
+        expected.push_str("        {\n            \"apiVersion\": \"v1\",\n            \"kind\": \"Pod\",\n            \"metadata\": {\n                \"annotations\": {\n                    \"n\": \"\\u003ca\\u003e\\u0026b\"\n                },\n");
+        expected.push_str("                \"name\": \"");
+        expected.push_str(name);
+        expected.push_str("\",\n                \"namespace\": \"default\"\n            },\n            \"spec\": {\n                \"managedFields\": 1\n            }\n");
+        expected.push_str(end);
+    }
+    expected.push_str("    ],\n    \"kind\": \"List\",\n    \"metadata\": {\n        \"resourceVersion\": \"\"\n    }\n}\n");
+    assert_eq!(without_version(json), expected);
+
+    let list = get_managed_pods(None, output(OutputFormat::Yaml, false)).await;
+    assert!(!list.contains("kctl-test"), "{list}");
+    assert!(
+        list.ends_with("kind: List\nmetadata:\n  resourceVersion: \"\"\n"),
+        "{list}"
+    );
+    for format in [OutputFormat::Json, OutputFormat::Yaml] {
+        for name in [Some("a"), None] {
+            let text = get_managed_pods(name, output(format.clone(), true)).await;
+            assert!(text.contains("kctl-test"), "{text}");
+        }
+    }
+    let sorted = OutputOptions {
+        sort_by: Some(".metadata.name".to_owned()),
+        ..output(OutputFormat::Yaml, false)
+    };
+    assert_eq!(get_managed_pods(None, sorted).await, list);
 }
 
 #[tokio::test]
