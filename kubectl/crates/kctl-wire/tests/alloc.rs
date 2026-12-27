@@ -1,7 +1,7 @@
 //! Zero-allocation steady-state tests (`CountingAlloc` guardrail template).
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use kctl_dyndoc::ScratchBuf;
 use kctl_wire::{
@@ -11,13 +11,16 @@ use kctl_wire::{
 
 struct CountingAlloc;
 
-static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    /// Per thread, so tests running in parallel do not count each other's allocations.
+    static ALLOCS: Cell<usize> = const { Cell::new(0) };
+}
 
-// SAFETY: Delegates directly to `std::alloc::System` while incrementing an atomic counter.
+// SAFETY: Delegates directly to `std::alloc::System` while incrementing a per-thread counter.
 #[allow(unsafe_code)]
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        ALLOCS.with(|count| count.set(count.get() + 1));
         // SAFETY: Forwards `layout` unchanged to `System::alloc`.
         unsafe { System.alloc(layout) }
     }
@@ -32,9 +35,9 @@ unsafe impl GlobalAlloc for CountingAlloc {
 static GLOBAL_ALLOC: CountingAlloc = CountingAlloc;
 
 fn assert_zero_allocs(f: impl FnOnce()) {
-    let before = ALLOCS.load(Ordering::SeqCst);
+    let before = ALLOCS.get();
     f();
-    let after = ALLOCS.load(Ordering::SeqCst);
+    let after = ALLOCS.get();
     assert_eq!(
         after, before,
         "unexpected heap allocations on steady-state path"
