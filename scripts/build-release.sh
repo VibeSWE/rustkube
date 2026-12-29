@@ -38,17 +38,19 @@ if [[ -n "$pgo_use" && ! -s "$pgo_use" ]]; then
     exit 1
 fi
 
+# RUSTKUBE_SYMBOL_ORDER groups the functions an idle server runs, so far fewer
+# executable pages stay resident: `auto` records them from a first build of the
+# same configuration (tools/idle-order), a path reuses an earlier list.
 symbol_order=${RUSTKUBE_SYMBOL_ORDER:-}
 if [[ -n "$symbol_order" ]]; then
-    if [[ ! -s "$symbol_order" ]]; then
-        echo "RUSTKUBE_SYMBOL_ORDER must point to a non-empty list from tools/idle-order: $symbol_order" >&2
+    if [[ "$symbol_order" != auto && ! -s "$symbol_order" ]]; then
+        echo "RUSTKUBE_SYMBOL_ORDER must be auto or a non-empty list from tools/idle-order: $symbol_order" >&2
         exit 1
     fi
     if [[ "$target" != *-linux-gnu || "${RUSTKUBE_USE_LLD:-1}" != "1" ]] || ! command -v ld.lld >/dev/null 2>&1; then
         echo "RUSTKUBE_SYMBOL_ORDER needs lld and a linux-gnu target" >&2
         exit 1
     fi
-    symbol_order=$(realpath "$symbol_order")
 fi
 
 append_rustflag() {
@@ -59,6 +61,25 @@ append_rustflag() {
         export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$1"
     fi
 }
+
+if [[ "$symbol_order" == auto ]]; then
+    symbol_order=$CARGO_TARGET_DIR/idle-order.txt
+    traced_profile=${RELEASE_PROFILE:-release}
+    if [[ -z ${RELEASE_PROFILE:-} && -n "$pgo_generate$pgo_use" ]]; then traced_profile=release-pgo; fi
+    rm -f "$symbol_order"
+    # Keep symbols with a rustc flag: a changed Cargo profile (such as
+    # CARGO_PROFILE_RELEASE_STRIP) renames every symbol, and no name would match.
+    (
+        append_rustflag "-Cstrip=none"
+        RUSTKUBE_SYMBOL_ORDER='' "$repo_root/scripts/build-release.sh" "$@"
+    )
+    python3 -B "$repo_root/tools/idle-order/idle_order.py" \
+        "$CARGO_TARGET_DIR/$target/$traced_profile/rustkube" "$symbol_order"
+    [[ -s "$symbol_order" ]] || { echo "tools/idle-order recorded no functions" >&2; exit 1; }
+fi
+if [[ -n "$symbol_order" ]]; then
+    symbol_order=$(realpath "$symbol_order")
+fi
 
 if [[ -n "$cflag" ]]; then
     append_rustflag "-Ctarget-cpu=$cpu"

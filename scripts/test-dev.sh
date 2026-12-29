@@ -44,6 +44,7 @@ cat > "$home/bin/forge" <<'EOF'
 [[ $CARGO_TARGET_DIR == "${EXPECT_TARGET_DIR:-$PWD/target/forge}" && $FORGE_CARGO == "$HOME/bin/cargo" ]] || exit 6
 [[ $FORGE_BACKEND == "${EXPECT_BACKEND:-$FORGE_HOME/backend/librustc_codegen_forge.so}" ]] || exit 8
 [[ -z ${FORGE_STORE:-}${FORGE_STORE_S3_BUCKET:-}${FORGE_PGO_USE:-} ]] || exit 9
+[[ -z ${FLAGS_LOG:-} ]] || echo "$RUSTFLAGS" >> "$FLAGS_LOG"
 [[ -z ${EXPECT_NO_CARGO_INCREMENTAL:-} || -z ${CARGO_INCREMENTAL+x} ]] || exit 11
 echo "forge $*"
 [[ $1 != test || -z ${EDIT_DURING_TEST:-} ]] || echo '// edited' >> "$EDIT_DURING_TEST"
@@ -70,6 +71,7 @@ cat > "$pybin/python3" <<'EOF'
 if [[ $2 == */forge_pgo.py ]]; then
     [[ $RUSTKUBE_FORGE_VERSION == "${EXPECT_FORGE_VERSION:-v0.2.3-rk4}" ]] || exit 10
 fi
+[[ $2 != */idle_order.py || -n ${NO_ORDER:-} ]] || echo main > "$4"
 echo "python3 $*"
 EOF
 touch "$home/backend/$plugin" "$home/backend/1.99.1/$plugin" "$up_home/backend/$plugin" "$up_home/backend/1.99.1/$plugin"
@@ -292,9 +294,23 @@ expect 'forge bench' CI=true ./dev bench
 expect 'forge bench' RUSTKUBE_RELEASE_PIPELINE=1 ./dev bench
 expect 'cargo publish --dry-run' ./dev publish --dry-run
 [[ $(invoke EXPECT_TARGET_DIR="$PWD/target" ./scripts/build-release.sh) == 'forge build --locked --workspace '*'--profile release' ]]
-# A symbol order list that is missing stops the release build instead of being skipped.
+# RUSTKUBE_SYMBOL_ORDER=auto traces a first build with symbols, then links with the list. Only the
+# rustc flag may differ: another Cargo profile would rename every symbol on the list.
+printf '#!/bin/sh\n' > "$bin/ld.lld"; chmod +x "$bin/ld.lld"
+order=(PATH="$pybin:$bin:/usr/bin:/bin" CARGO_TARGET_DIR="$work/ordered" EXPECT_TARGET_DIR="$work/ordered" FLAGS_LOG="$work/flags")
+mkdir "$work/ordered"
+invoke "${order[@]}" RUSTKUBE_SYMBOL_ORDER=auto ./scripts/build-release.sh --bin rustkube >"$work/out"
+[[ $(cut -d' ' -f1,2 "$work/out") == $'forge build\npython3 -B\nforge build' ]]
+[[ $(sed -n 1p "$work/out") == "$(sed -n 3p "$work/out")" ]]
+grep -Fq "idle_order.py $work/ordered/x86_64-unknown-linux-gnu/release/rustkube $work/ordered/idle-order.txt" "$work/out"
+sed -n 1p "$work/flags" | grep -v symbol-ordering-file | grep -Fq -- '-Cstrip=none'
+sed -n 2p "$work/flags" | grep -v -- '-Cstrip' | grep -Fq -- "--symbol-ordering-file=$work/ordered/idle-order.txt"
+# Without a list the build stops instead of shipping an ungrouped binary.
+if invoke "${order[@]}" NO_ORDER=1 RUSTKUBE_SYMBOL_ORDER=auto ./scripts/build-release.sh >/dev/null 2>"$work/stderr"; then exit 1; fi
+grep -q 'recorded no functions' "$work/stderr"
 if invoke RUSTKUBE_SYMBOL_ORDER="$work/none" ./scripts/build-release.sh >"$work/out" 2>"$work/stderr"; then exit 1; fi
-[[ ! -s $work/out ]] && grep -q 'RUSTKUBE_SYMBOL_ORDER must point to' "$work/stderr"
+[[ ! -s $work/out ]] && grep -q 'RUSTKUBE_SYMBOL_ORDER must be auto or' "$work/stderr"
+rm "$bin/ld.lld"
 
 # Release & load-test binaries: Forge PGO by default (including CI=true), with explicit Cargo control.
 expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge mixed" PATH="$pybin:$bin:/usr/bin:/bin" RUSTKUBE_FORGE_VERSION=v0.2.2 ./dev release mixed

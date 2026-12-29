@@ -5,13 +5,12 @@ An idle server runs about 2 MB of its code, but that code is scattered over the
 whole executable, and every page fault also maps the unused pages around it. Linked
 next to each other, the same functions keep far fewer executable pages resident.
 
-  CARGO_PROFILE_RELEASE_STRIP=none scripts/build-release.sh --bin rustkube
-  tools/idle-order/idle_order.py target/<triple>/release/rustkube target/idle-order.txt
-  RUSTKUBE_SYMBOL_ORDER=target/idle-order.txt scripts/build-release.sh --bin rustkube
+  RUSTKUBE_SYMBOL_ORDER=auto scripts/build-release.sh --bin rustkube
 
-The list holds mangled names, so make it from a build of the same revision, target
-and flags. The linker ignores names it does not know: a stale list only loses part
-of the saving, and never changes what the program does.
+builds with symbols, runs this tool, then builds again with the list. The list holds
+mangled names, so it fits only the same revision, target, toolchain and Cargo
+profile. The linker ignores names it does not know: a stale list only loses the
+saving, and never changes what the program does.
 
 The server runs unprivileged on loopback with --fake-runtime and a temporary data
 directory. Once startup has settled, a breakpoint on every function records its
@@ -55,7 +54,7 @@ def functions(elf):
     names = [text_at(sections[shstrndx][4] + s[0]) for s in sections]
     symtab = next((s for s in sections if s[1] == 2), None)
     if symtab is None:
-        raise ValueError('no symbol table: build with CARGO_PROFILE_RELEASE_STRIP=none')
+        raise ValueError('no symbol table: build with RUSTFLAGS=-Cstrip=none')
     text = names.index('.text')
     addr, size = sections[text][3], sections[text][5]
     strings = sections[symtab[6]][4]

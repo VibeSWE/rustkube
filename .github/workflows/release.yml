@@ -218,12 +218,24 @@ jobs:
           # musl links with its own toolchain.
           RUSTKUBE_USE_LLD: ${{ contains(matrix.target, 'gnu') && '1' || '0' }}
           RUSTKUBE_USE_RELR: "0"
+          # Two builds and a two-minute idle trace halve the idle server's memory (tools/idle-order,
+          # which can only trace x86_64). The list is uploaded below: a rebuild needs the same one.
+          RUSTKUBE_SYMBOL_ORDER: ${{ matrix.target == 'x86_64-unknown-linux-gnu' && 'auto' || '' }}
           CARGO_BUILD_JOBS: "2"
           FORGE_MAX_MEMORY: "12G"
           FORGE_CODEGEN_THREADS: "2"
         # The shipped set (tools/release-candidate SHIPPED_BINARIES): the multicall `rustkube` and the
         # rk-shadow-mirror soak tool. build-release.sh forwards these to `cargo build --workspace ...`.
         run: scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror
+
+      - name: Keep the symbol order list
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: symbol-order-${{ matrix.target }}-${{ github.run_attempt }}
+          path: target/idle-order.txt
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Stage binaries
         run: |
@@ -341,6 +353,7 @@ jobs:
           RC_ID: ${{ steps.ver.outputs.rc_id }}
           RUSTKUBE_USE_LLD: "1"
           RUSTKUBE_USE_RELR: "0"
+          RUSTKUBE_SYMBOL_ORDER: auto
         run: |
           tools/certify/freeze.sh "$RUNNER_TEMP/rk-rc/$RC_ID/manifest.json" dist "${TAG#v}" "$RUNNER_TEMP/tagged" "$TAG"
 
