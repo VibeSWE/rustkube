@@ -292,6 +292,9 @@ expect 'forge bench' CI=true ./dev bench
 expect 'forge bench' RUSTKUBE_RELEASE_PIPELINE=1 ./dev bench
 expect 'cargo publish --dry-run' ./dev publish --dry-run
 [[ $(invoke EXPECT_TARGET_DIR="$PWD/target" ./scripts/build-release.sh) == 'forge build --locked --workspace '*'--profile release' ]]
+# A symbol order list that is missing stops the release build instead of being skipped.
+if invoke RUSTKUBE_SYMBOL_ORDER="$work/none" ./scripts/build-release.sh >"$work/out" 2>"$work/stderr"; then exit 1; fi
+[[ ! -s $work/out ]] && grep -q 'RUSTKUBE_SYMBOL_ORDER must point to' "$work/stderr"
 
 # Release & load-test binaries: Forge PGO by default (including CI=true), with explicit Cargo control.
 expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge mixed" PATH="$pybin:$bin:/usr/bin:/bin" RUSTKUBE_FORGE_VERSION=v0.2.2 ./dev release mixed

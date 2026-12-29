@@ -38,6 +38,19 @@ if [[ -n "$pgo_use" && ! -s "$pgo_use" ]]; then
     exit 1
 fi
 
+symbol_order=${RUSTKUBE_SYMBOL_ORDER:-}
+if [[ -n "$symbol_order" ]]; then
+    if [[ ! -s "$symbol_order" ]]; then
+        echo "RUSTKUBE_SYMBOL_ORDER must point to a non-empty list from tools/idle-order: $symbol_order" >&2
+        exit 1
+    fi
+    if [[ "$target" != *-linux-gnu || "${RUSTKUBE_USE_LLD:-1}" != "1" ]] || ! command -v ld.lld >/dev/null 2>&1; then
+        echo "RUSTKUBE_SYMBOL_ORDER needs lld and a linux-gnu target" >&2
+        exit 1
+    fi
+    symbol_order=$(realpath "$symbol_order")
+fi
+
 append_rustflag() {
     if [[ -n ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
         CARGO_ENCODED_RUSTFLAGS+=${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}
@@ -69,6 +82,11 @@ if [[ "$target" == *-linux-gnu ]]; then
             append_rustflag "-Clink-arg=-Wl,-z,pack-relative-relocs"
         fi
         append_rustflag "-Clink-arg=-Wl,-z,keep-text-section-prefix"
+        # Functions an idle server runs, first and together (tools/idle-order).
+        if [[ -n "$symbol_order" ]]; then
+            append_rustflag "-Clink-arg=-Wl,--symbol-ordering-file=$symbol_order"
+            append_rustflag "-Clink-arg=-Wl,--no-warn-symbol-ordering"
+        fi
     fi
 fi
 
