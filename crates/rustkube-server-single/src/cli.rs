@@ -298,7 +298,7 @@ Options:
   --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
                                and list continues from it never get 410 (default: 75s,
                                capped at --compaction-retention; also `--ha-voter`)
-  --history-soft-mib <N>       MVCC history soft byte cap (default: 64)
+  --history-soft-mib <N>       MVCC history soft byte cap (default: 8)
   --history-soft-events <N>    MVCC history soft revision cap (default: 65536)
   --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
   --history-hard-events <N>    MVCC history hard revision cap, regardless of age
@@ -3552,6 +3552,25 @@ mod tests {
             panic!("expected RunSingleNode");
         };
         assert_eq!(def.history, HistoryBudget::default());
+        assert_eq!((def.history.soft_mib, def.history.hard_mib), (8, 512));
+        let Command::RunHaVoter(def) = voter(&[]).unwrap() else {
+            panic!("expected RunHaVoter");
+        };
+        assert_eq!(def.history, HistoryBudget::default());
+        // The former default stays selectable, alone, on both paths.
+        let former = HistoryBudget {
+            soft_mib: 64,
+            ..HistoryBudget::default()
+        };
+        let Command::RunSingleNode(c) = single(&["--history-soft-mib=64"]).unwrap() else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(c.history, former);
+        assert_eq!(c.history.mvcc(None).ring_max_bytes, 64 << 20);
+        let Command::RunHaVoter(v) = voter(&["--history-soft-mib=64"]).unwrap() else {
+            panic!("expected RunHaVoter");
+        };
+        assert_eq!(v.history, former);
         let custom = [
             "--history-min-age=2m",
             "--history-soft-mib",
