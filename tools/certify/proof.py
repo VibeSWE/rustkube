@@ -172,6 +172,7 @@ def check_run(candidate: Path, commit: str, run: Path) -> dict:
         require(sorted(lines) == sorted(f"{sha}  {name}" for name, sha in expected.items()),
                 f"{role} binary measurements disagree with the release")
     versions = sq.load_json(sq.VERSIONS_FILE)
+    require(versions.get("kubernetes_version") == c.K8S_VERSION, "pinned Kubernetes version mismatch")
     images = sq.image_pins(versions)
     require(prov["images"] == images and prov["commands"]["sonobuoy_run"] == c.sonobuoy_run_argv(images),
             "expected unmodified certified-conformance with pinned images")

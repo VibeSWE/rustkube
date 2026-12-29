@@ -168,8 +168,10 @@ jobs:
           python3 -IB tools/certify/proof.py verify --commit "$COMMIT" "$root"
           ledger="$root/qualification/ledger-proposed.toml"
           cargo xtask ledger-check --ledger "$ledger" --baseline "$root/candidate/ledger.toml"
+          sub=$(python3 -IB -c 'import sys; sys.path.insert(0, "tools/certify"); import proof; print(proof.SUB.as_posix())')
+          [[ "$sub" =~ ^v[0-9]+\.[0-9]+/rustkube$ ]]
           for run in first second; do
-            cargo xtask conformance-ratchet verify --ledger "$ledger" --junit-xml "$root/$run/v1.37/rustkube/junit_01.xml"
+            cargo xtask conformance-ratchet verify --ledger "$ledger" --junit-xml "$root/$run/$sub/junit_01.xml"
           done
           echo "Two serial 467/467 passes for \`$COMMIT\`. The proposed ledger is in the proof artifact." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
