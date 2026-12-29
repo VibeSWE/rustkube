@@ -71,7 +71,7 @@ pub const DEFAULT_MAX_BYTES: u64 = 16 * 1024 * 1024;
 /// Default replay-ring capacity (events).
 pub const DEFAULT_RING_EVENTS: usize = 4096;
 /// Default replay-ring byte budget (encoded frames).
-pub const DEFAULT_RING_BYTES: usize = 4 * 1024 * 1024;
+pub const DEFAULT_RING_BYTES: usize = 1024 * 1024;
 /// Max size of one record body.
 pub const MAX_RECORD: usize = api::MAX_FRAME;
 
@@ -200,6 +200,7 @@ impl State {
                     c.state = ContainerState::Exited;
                     c.exit = Some(*exit);
                     c.as_of = ev.seq;
+                    compact_exited_spec(&mut c.spec);
                 }
             }
             EventKind::ContainerRemoved(id) => {
@@ -243,7 +244,27 @@ impl State {
     fn live_container(&mut self, id: &ContainerId, seq: u64) -> Option<&mut ContainerRec> {
         self.containers.get_mut(id).filter(|c| seq > c.as_of)
     }
+}
 
+/// Drops heap-heavy launch-only fields from an `Exited` container's spec.
+///
+/// An exited container can never be started or exec'd again; only its identity
+/// (`id`, `pod_uid`, `name`), log/stdio metadata (`log_path`, `stdin`,
+/// `stdin_once`, `tty`, `stop_signal`), and scalar flags remain relevant for
+/// `ContainerStatus`, log-drain adoption, and `RemoveContainer`.
+fn compact_exited_spec(spec: &mut ContainerSpec) {
+    spec.argv = Vec::new();
+    spec.env = Vec::new();
+    spec.working_dir = String::new();
+    spec.rootfs = String::new();
+    spec.groups = Vec::new();
+    spec.mounts = Vec::new();
+    spec.devices = Vec::new();
+    spec.apparmor_profile = None;
+    spec.seccomp_profile = crate::api::SeccompProfile::Unconfined;
+}
+
+impl State {
     /// F-293: why `id`'s journal record could not be fully read, if so.
     #[must_use]
     pub fn container_unreadable(&self, id: &ContainerId) -> Option<&'static str> {
@@ -895,6 +916,27 @@ fn push_ring_frame(
             *ring_bytes -= old.frame.len();
         }
     }
+}
+
+fn encode_ring_event_frame(ev: &Event, full_frame: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if let EventKind::ContainerCreated(spec) = &ev.kind {
+        let mut compact = (**spec).clone();
+        compact_exited_spec(&mut compact);
+        let compact_ev = Event {
+            seq: ev.seq,
+            ts_ns: ev.ts_ns,
+            kind: EventKind::ContainerCreated(Box::new(compact)),
+        };
+        let mut buf = Vec::new();
+        if api::encode_event_frame(&mut buf, api::API_VERSION_V1, &compact_ev) {
+            return Some(buf);
+        }
+    }
+    if let Some(frame) = full_frame {
+        return Some(frame);
+    }
+    let mut buf = Vec::new();
+    api::encode_event_frame(&mut buf, api::API_VERSION_V1, ev).then_some(buf)
 }
 
 fn load_record_into(
@@ -1587,7 +1629,8 @@ impl Journal {
         write_res?;
         self.next_seq += 1;
         self.state.apply(&ev);
-        self.push_frame(ev.seq, frame);
+        let ring_frame = encode_ring_event_frame(&ev, Some(frame)).unwrap_or_default();
+        self.push_frame(ev.seq, ring_frame);
         if self.size > self.max_bytes {
             if let Err(e) = self.compact() {
                 rustkube_anchor::emit!("RK rt journal_compaction_failed err={e}");
@@ -2656,6 +2699,9 @@ mod tests {
             2,
         )
         .unwrap();
+        // While Running, the full near-max spec survives compaction byte-exact.
+        j.compact().unwrap();
+        assert_eq!(j.state().containers[&cid("big")].spec, big);
         j.append(
             EventKind::ContainerExited {
                 id: cid("big"),
@@ -2676,7 +2722,20 @@ mod tests {
         lifecycle(&mut j, "small");
         j.compact().unwrap();
         let (state, head) = (j.state().clone(), j.head_seq());
-        assert_eq!(state.containers[&cid("big")].spec, big);
+        let exited_spec = &state.containers[&cid("big")].spec;
+        assert_eq!(exited_spec.id, big.id);
+        assert_eq!(exited_spec.pod_uid, big.pod_uid);
+        assert_eq!(exited_spec.name, big.name);
+        assert_eq!(exited_spec.log_path, big.log_path);
+        assert!(
+            exited_spec.env.is_empty()
+                && exited_spec.argv.is_empty()
+                && exited_spec.mounts.is_empty()
+                && exited_spec.devices.is_empty()
+                && exited_spec.rootfs.is_empty()
+                && exited_spec.working_dir.is_empty(),
+            "exited container must release launch-only spec allocations"
+        );
         drop(j);
         let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
         assert_eq!(r.truncated_bytes, 0);

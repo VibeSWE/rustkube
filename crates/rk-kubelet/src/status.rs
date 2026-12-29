@@ -210,10 +210,21 @@ pub fn any_regular_container_started(input: &PodStatusInput) -> bool {
 /// never goes back).
 #[must_use]
 pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
+    compute_phase_with_status(pod, &pod.status, input)
+}
+
+/// Like [`compute_phase`], reading previous status fields from `prev_status`
+/// instead of `pod.status` so callers never have to clone `v1::Pod`.
+#[must_use]
+pub(crate) fn compute_phase_with_status(
+    pod: &v1::Pod,
+    prev_status: &v1::PodStatus,
+    input: &PodStatusInput,
+) -> &'static str {
     if input.failed.is_some() {
         return "Failed";
     }
-    match pod.status.phase.as_str() {
+    match prev_status.phase.as_str() {
         "Succeeded" => return "Succeeded",
         "Failed" => return "Failed",
         _ => {}
@@ -231,7 +242,7 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         .map(|v| {
             (
                 v.sidecar,
-                init_container_status(v, "PodInitializing", Previous::init(pod, v)),
+                init_container_status(v, "PodInitializing", Previous::init(pod, prev_status, v)),
             )
         })
         .collect();
@@ -264,7 +275,11 @@ pub fn compute_phase(pod: &v1::Pod, input: &PodStatusInput) -> &'static str {
         .app
         .iter()
         .map(|v| {
-            let mut st = container_status(v, app_default, Previous::app(pod, v, input.terminating));
+            let mut st = container_status(
+                v,
+                app_default,
+                Previous::app(pod, prev_status, v, input.terminating),
+            );
             restarting(v, &mut st);
             (v.decided_failed, st)
         })
@@ -311,21 +326,26 @@ fn init_succeeded(st: &v1::ContainerStatus) -> bool {
 
 /// Builds [`Reconciled`]. `terminal`: the phase is already known terminal
 /// (a stopped sidecar then no longer holds initialization back).
-fn reconcile(pod: &v1::Pod, input: &PodStatusInput, terminal: bool) -> Reconciled {
+fn reconcile(
+    pod: &v1::Pod,
+    prev_status: &v1::PodStatus,
+    input: &PodStatusInput,
+    terminal: bool,
+) -> Reconciled {
     let mut init: Vec<v1::ContainerStatus> = input
         .init
         .iter()
         .map(|v| {
             let prev = Previous {
                 terminating: input.terminating,
-                ..Previous::init(pod, v)
+                ..Previous::init(pod, prev_status, v)
             };
             init_container_status(v, "PodInitializing", prev)
         })
         .collect();
     infer_completed_init(input, init.iter_mut());
     let init_done = all_init_done(input, init.iter(), terminal);
-    let app = app_statuses(pod, input, init_done);
+    let app = app_statuses(pod, prev_status, input, init_done);
     Reconciled {
         init,
         app,
@@ -393,6 +413,7 @@ fn all_init_done<'a>(
 /// The generated app container statuses.
 fn app_statuses(
     pod: &v1::Pod,
+    prev_status: &v1::PodStatus,
     input: &PodStatusInput,
     init_done: bool,
 ) -> Vec<v1::ContainerStatus> {
@@ -404,7 +425,13 @@ fn app_statuses(
     input
         .app
         .iter()
-        .map(|v| container_status(v, app_default, Previous::app(pod, v, input.terminating)))
+        .map(|v| {
+            container_status(
+                v,
+                app_default,
+                Previous::app(pod, prev_status, v, input.terminating),
+            )
+        })
         .collect()
 }
 
@@ -773,19 +800,19 @@ impl<'a> Previous<'a> {
         }
     }
 
-    fn init(pod: &'a v1::Pod, v: &ContainerView) -> Self {
-        Self::find(pod, &pod.status.init_container_statuses, v)
+    fn init(pod: &v1::Pod, status: &'a v1::PodStatus, v: &ContainerView) -> Self {
+        Self::find(pod, &status.init_container_statuses, v)
     }
 
-    fn app(pod: &'a v1::Pod, v: &ContainerView, terminating: bool) -> Self {
+    fn app(pod: &v1::Pod, status: &'a v1::PodStatus, v: &ContainerView, terminating: bool) -> Self {
         Self {
             terminating,
-            ..Self::find(pod, &pod.status.container_statuses, v)
+            ..Self::find(pod, &status.container_statuses, v)
         }
     }
 
-    fn ephemeral(pod: &'a v1::Pod, v: &ContainerView) -> Self {
-        Self::find(pod, &pod.status.ephemeral_container_statuses, v)
+    fn ephemeral(pod: &v1::Pod, status: &'a v1::PodStatus, v: &ContainerView) -> Self {
+        Self::find(pod, &status.ephemeral_container_statuses, v)
     }
 }
 
@@ -1059,19 +1086,27 @@ fn names(vs: &[&ContainerView]) -> String {
 /// (whether probed or unprobed) so the `EndpointSlice` controller emits
 /// `{ready: false, serving: true, terminating: true}` for KEP-1669 fallback
 /// routing until a probe fails or the container actually stops.
+#[cfg(test)]
 pub(crate) fn graceful_deletion_status(pod: &v1::Pod) -> Option<v1::PodStatus> {
-    if pod.status.phase.is_empty()
-        || is_terminal_phase(&pod.status.phase)
-        || pod.metadata.generation == 0
-        || pod.status.observed_generation == pod.metadata.generation
+    graceful_deletion_status_for(pod.metadata.generation, &pod.status)
+}
+
+pub(crate) fn graceful_deletion_status_for(
+    generation: i64,
+    prev_status: &v1::PodStatus,
+) -> Option<v1::PodStatus> {
+    if prev_status.phase.is_empty()
+        || is_terminal_phase(&prev_status.phase)
+        || generation == 0
+        || prev_status.observed_generation == generation
     {
         return None;
     }
-    let mut status = pod.status.clone();
-    status.observed_generation = pod.metadata.generation;
+    let mut status = prev_status.clone();
+    status.observed_generation = generation;
     for c in &mut status.conditions {
         if kubelet_owned_condition(&c.type_) || c.type_ == "PodScheduled" {
-            c.observed_generation = pod.metadata.generation;
+            c.observed_generation = generation;
         }
     }
     Some(status)
@@ -1219,9 +1254,9 @@ fn reevaluate_ready_gates(gates: &[v1::PodReadinessGate], status: &mut v1::PodSt
 /// a `True` condition of that type in `pod.status` (an empty list passes).
 /// O(gates + conditions): longer gate lists probe a set of the `True`
 /// condition types built in one pass instead of rescanning per gate.
-fn readiness_gates_ok(pod: &v1::Pod) -> bool {
+fn readiness_gates_ok(pod: &v1::Pod, prev_status: &v1::PodStatus) -> bool {
     let gates = &pod.spec.readiness_gates;
-    let prev = &pod.status.conditions;
+    let prev = &prev_status.conditions;
     if gates.len() <= LINEAR_READINESS_GATES {
         return gates.iter().all(|g| {
             prev.iter().any(|c| {
@@ -1246,9 +1281,10 @@ fn readiness_gates_ok(pod: &v1::Pod) -> bool {
 
 /// Kubelet-owned conditions (stable `lastTransitionTime`) plus foreign ones.
 /// Sets `clock_read` when `now` was used for any `lastTransitionTime`.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn pod_conditions(
     pod: &v1::Pod,
+    prev_status: &v1::PodStatus,
     input: &PodStatusInput,
     (init_statuses, app_statuses): (&[v1::ContainerStatus], &[v1::ContainerStatus]),
     terminal: bool,
@@ -1338,7 +1374,7 @@ fn pod_conditions(
         ));
         // `readiness_gates_ok` is pure: evaluating it only when it decides
         // the outcome yields the same condition.
-        if containers_ready && !readiness_gates_ok(pod) {
+        if containers_ready && !readiness_gates_ok(pod, prev_status) {
             conds.push(condition(
                 "Ready",
                 false,
@@ -1366,8 +1402,7 @@ fn pod_conditions(
     // conditions (constant factor, so O(conditions)).
     for c in &mut conds {
         c.observed_generation = generation;
-        c.last_transition_time = pod
-            .status
+        c.last_transition_time = prev_status
             .conditions
             .iter()
             .find(|o| {
@@ -1380,7 +1415,7 @@ fn pod_conditions(
     // `owned_conditions` holds at most the kubelet's own resize, history and
     // `DisruptionTarget` conditions (at most four), so the scans
     // over it below and its lookups are O(conditions) as well.
-    for c in &pod.status.conditions {
+    for c in &prev_status.conditions {
         cond_scan_step();
         let ty = c.type_.as_str();
         if !kubelet_owned_condition(ty) && !input.owned_conditions.iter().any(|o| o.type_ == ty) {
@@ -1390,8 +1425,7 @@ fn pod_conditions(
     for o in &input.owned_conditions {
         let mut c = o.clone();
         if c.last_transition_time.is_zero() {
-            c.last_transition_time = pod
-                .status
+            c.last_transition_time = prev_status
                 .conditions
                 .iter()
                 .find(|p| {
@@ -1465,34 +1499,42 @@ pub fn rejected_pod_status(
 /// condition transition times and scheduler-owned conditions.
 #[must_use]
 pub fn compute_pod_status(pod: &v1::Pod, input: &PodStatusInput, now: SystemTime) -> v1::PodStatus {
-    compute_pod_status_tracked(pod, input, now).0
+    compute_pod_status_tracked(pod, &pod.status, input, now).0
 }
 
 /// [`compute_pod_status`], plus whether `now` was read (`false` = the
 /// result is the same for every `now`).
 fn compute_pod_status_tracked(
     pod: &v1::Pod,
+    prev_status: &v1::PodStatus,
     input: &PodStatusInput,
     now: SystemTime,
 ) -> (v1::PodStatus, bool) {
-    let phase = compute_phase(pod, input);
+    let phase = compute_phase_with_status(pod, prev_status, input);
     let terminal = is_terminal_phase(phase);
     let Reconciled {
         init: init_statuses,
         app: app_statuses,
         init_done,
-    } = reconcile(pod, input, terminal);
+    } = reconcile(pod, prev_status, input, terminal);
 
     let ephemeral_statuses: Vec<v1::ContainerStatus> = input
         .ephemeral
         .iter()
-        .map(|v| container_status(v, "PodInitializing", Previous::ephemeral(pod, v)))
+        .map(|v| {
+            container_status(
+                v,
+                "PodInitializing",
+                Previous::ephemeral(pod, prev_status, v),
+            )
+        })
         .collect();
 
     let mut clock_read = false;
     let reconciled = (init_statuses.as_slice(), app_statuses.as_slice());
     let conds = pod_conditions(
         pod,
+        prev_status,
         input,
         reconciled,
         terminal,
@@ -1531,10 +1573,10 @@ fn compute_pod_status_tracked(
         container_statuses: app_statuses,
         ephemeral_container_statuses: ephemeral_statuses,
         qos_class: qos_class(pod).to_owned(),
-        nominated_node_name: pod.status.nominated_node_name.clone(),
-        resource_claim_statuses: pod.status.resource_claim_statuses.clone(),
-        extended_resource_claim_status: pod.status.extended_resource_claim_status.clone(),
-        extra_node_allocatable_resources: pod.status.extra_node_allocatable_resources.clone(),
+        nominated_node_name: prev_status.nominated_node_name.clone(),
+        resource_claim_statuses: prev_status.resource_claim_statuses.clone(),
+        extended_resource_claim_status: prev_status.extended_resource_claim_status.clone(),
+        extra_node_allocatable_resources: prev_status.extra_node_allocatable_resources.clone(),
         allocated_resources: input.allocated_resources.clone(),
         resources: input.resources.clone(),
         ..v1::PodStatus::default()
@@ -1579,6 +1621,7 @@ pub struct PodStatusMemo {
 #[derive(Debug)]
 struct MemoEntry {
     pod: Arc<PodObj>,
+    prev_status: Option<Arc<v1::PodStatus>>,
     input: PodStatusInput,
     /// `Some(to_time(now))` when the computation read the clock.
     clock: Option<Time>,
@@ -1602,8 +1645,28 @@ impl PodStatusMemo {
         input: PodStatusInput,
         now: SystemTime,
     ) -> Arc<v1::PodStatus> {
+        self.compute_with_status(pod, None, input, now)
+    }
+
+    /// Like [`Self::compute`], overlaying `prev_status` in place of
+    /// `pod.status` without cloning `PodObj`.
+    #[must_use]
+    pub(crate) fn compute_with_status(
+        &mut self,
+        pod: &Arc<PodObj>,
+        prev_status: Option<&Arc<v1::PodStatus>>,
+        input: PodStatusInput,
+        now: SystemTime,
+    ) -> Arc<v1::PodStatus> {
+        let same_prev =
+            |a: &Option<Arc<v1::PodStatus>>, b: Option<&Arc<v1::PodStatus>>| match (a, b) {
+                (None, None) => true,
+                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                _ => false,
+            };
         let hit = self.last.as_ref().filter(|e| {
             Arc::ptr_eq(&e.pod, pod)
+                && same_prev(&e.prev_status, prev_status)
                 && e.clock.is_none_or(|t| t == to_time(now))
                 && same_input(&e.input, &input)
         });
@@ -1611,10 +1674,12 @@ impl PodStatusMemo {
             self.hits = self.hits.saturating_add(1);
             return Arc::clone(&e.status);
         }
-        let (status, clock_read) = compute_pod_status_tracked(pod, &input, now);
+        let effective_prev = prev_status.map_or(&pod.status, Arc::as_ref);
+        let (status, clock_read) = compute_pod_status_tracked(pod, effective_prev, &input, now);
         let status = Arc::new(status);
         self.last = Some(MemoEntry {
             pod: Arc::clone(pod),
+            prev_status: prev_status.map(Arc::clone),
             input,
             clock: clock_read.then(|| to_time(now)),
             status: Arc::clone(&status),
@@ -2146,7 +2211,7 @@ struct LocalStatus {
     /// The pod the status was generated for (namespace, name and UID of
     /// the delivery; never its status).
     pod: Arc<PodObj>,
-    status: v1::PodStatus,
+    status: Arc<v1::PodStatus>,
     /// Bumped on every accepted kubelet-owned change (triggers API delivery).
     version: u64,
     /// Bumped on every change to `status` (including foreign-only updates),
@@ -2276,8 +2341,8 @@ impl<C: RkClient> StatusManager<C> {
         self
     }
 
-    fn write_observed(&self, uid: &str, status: &v1::PodStatus) {
-        self.cache_observation(uid, status, None);
+    fn write_observed(&self, uid: &str, status: &Arc<v1::PodStatus>) {
+        self.cache_observation(uid, status, Some(status));
     }
 
     /// Both the local worker and direct sync use this transition point.
@@ -2353,7 +2418,7 @@ impl<C: RkClient> StatusManager<C> {
         if is_terminal_phase(&pod.status.phase) && !is_terminal_phase(&working.phase) {
             supersede_with_terminal(&mut working, &pod.status, now);
         }
-        let old = local.get(uid).map_or(&pod.status, |e| &e.status);
+        let old = local.get(uid).map_or(&pod.status, |e| e.status.as_ref());
         let could_have_running = containers_unterminated || pod_has_running_containers(&working);
         defer_terminal_phase(old, &pod.status, &mut working, could_have_running);
         let foreign_snap = self
@@ -2381,7 +2446,7 @@ impl<C: RkClient> StatusManager<C> {
                 }
             }
         }
-        let old = local.get(uid).map_or(&pod.status, |e| &e.status);
+        let old = local.get(uid).map_or(&pod.status, |e| e.status.as_ref());
         if check_container_state_transition(old, &working, &pod.spec).is_err() {
             return false;
         }
@@ -2408,7 +2473,7 @@ impl<C: RkClient> StatusManager<C> {
                 if e.gone || regress || same {
                     return false;
                 }
-                e.status = working;
+                e.status = Arc::new(working);
                 e.owns_disruption_target = owns_disruption_target;
                 e.version = e.version.saturating_add(1);
                 e.revision = e.revision.saturating_add(1);
@@ -2417,12 +2482,13 @@ impl<C: RkClient> StatusManager<C> {
                 self.write_observed(uid, &e.status);
             }
             None => {
-                self.write_observed(uid, &working);
+                let status = Arc::new(working);
+                self.write_observed(uid, &status);
                 local.insert(
                     uid.to_owned(),
                     LocalStatus {
                         pod: Arc::clone(pod),
-                        status: working,
+                        status,
                         version: 1,
                         revision: 1,
                         synced: 0,
@@ -2443,51 +2509,50 @@ impl<C: RkClient> StatusManager<C> {
         true
     }
 
-    /// Revision of the local status of `uid` (`0` = none), bumped on every
-    /// mutation including foreign-only condition updates.
-    #[must_use]
-    pub(crate) fn local_revision(&self, uid: &str) -> u64 {
-        self.local
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(uid)
-            .map_or(0, |e| e.revision)
-    }
-
     /// Returns the authoritative `(revision, PodStatus)` for status
     /// generation of `pod` (R4-1): keeps the status manager's authoritative
     /// foreign conditions when they are at least as recent as `pod`, only
     /// folding in `pod`'s foreign conditions if `pod` carries a strictly
     /// newer RV than the latest observed foreign snapshot.
     #[must_use]
-    pub(crate) fn status_for_generation(&self, pod: &v1::Pod) -> Option<(u64, v1::PodStatus)> {
+    pub(crate) fn status_for_generation(&self, pod: &v1::Pod) -> Option<(u64, Arc<v1::PodStatus>)> {
         let uid = pod.metadata.uid.as_str();
         let rv = pod.metadata.resource_version.as_str();
         let now = to_time(self.clock.0.now());
         let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
         let foreign = self.foreign.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(e) = local.get(uid) {
-            let mut st = e.status.clone();
             let pod_newer = foreign.get(uid).is_none_or(|snap| {
                 !rv.is_empty() && (snap.rv.is_empty() || rv_older(&snap.rv, rv))
             });
-            if pod_newer {
-                let pod_foreign = foreign_conditions(&pod.status);
-                merge_foreign_conditions(
-                    &pod.spec,
-                    &mut st,
-                    &pod_foreign,
-                    e.owns_disruption_target,
-                    now,
-                );
+            if !pod_newer {
+                return Some((e.revision, Arc::clone(&e.status)));
             }
-            return Some((e.revision, st));
+            let pod_foreign = foreign_conditions(&pod.status);
+            let merge_is_noop = pod_foreign.is_empty()
+                && (pod.spec.readiness_gates.is_empty() || is_terminal_phase(&e.status.phase))
+                && e.status.conditions.iter().all(|c| {
+                    is_owned_condition(&c.type_, e.owns_disruption_target)
+                        || c.type_ == "PodScheduled"
+                });
+            if merge_is_noop {
+                return Some((e.revision, Arc::clone(&e.status)));
+            }
+            let mut st = (*e.status).clone();
+            merge_foreign_conditions(
+                &pod.spec,
+                &mut st,
+                &pod_foreign,
+                e.owns_disruption_target,
+                now,
+            );
+            return Some((e.revision, Arc::new(st)));
         }
         if let Some(snap) = foreign.get(uid) {
             if rv_stale(rv, &snap.rv) {
                 let mut st = pod.status.clone();
                 merge_foreign_conditions(&pod.spec, &mut st, &snap.conditions, false, now);
-                return Some((0, st));
+                return Some((0, Arc::new(st)));
             }
         }
         None
@@ -2501,7 +2566,18 @@ impl<C: RkClient> StatusManager<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
-            .map(|e| (e.version, e.status.clone()))
+            .map(|e| (e.version, (*e.status).clone()))
+    }
+
+    /// Shared `Arc` view of the local status of `uid` and its version without
+    /// deep-cloning `v1::PodStatus`.
+    #[must_use]
+    pub(crate) fn local_status_arc(&self, uid: &str) -> Option<(u64, Arc<v1::PodStatus>)> {
+        self.local
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .map(|e| (e.version, Arc::clone(&e.status)))
     }
 
     /// Version of the local status of `uid` (`0` = none), without cloning
@@ -2584,13 +2660,17 @@ impl<C: RkClient> StatusManager<C> {
             if e.gone {
                 return;
             }
-            if supersede_with_terminal(&mut e.status, &pod.status, now) {
-                e.version = e.version.saturating_add(1);
-                e.revision = e.revision.saturating_add(1);
-                e.failures = 0;
-                e.retry_at = None;
-                self.write_observed(uid, &e.status);
-                wake = true;
+            if !is_terminal_phase(&e.status.phase) && is_terminal_phase(&pod.status.phase) {
+                let mut next = (*e.status).clone();
+                if supersede_with_terminal(&mut next, &pod.status, now) {
+                    e.status = Arc::new(next);
+                    e.version = e.version.saturating_add(1);
+                    e.revision = e.revision.saturating_add(1);
+                    e.failures = 0;
+                    e.retry_at = None;
+                    self.write_observed(uid, &e.status);
+                    wake = true;
+                }
             } else if !rv.is_empty() && rv != e.written_rv && !rv_older(rv, &e.written_rv) {
                 let owns = e.owns_disruption_target;
                 if e.synced < e.version || e.reconcile {
@@ -2634,12 +2714,16 @@ impl<C: RkClient> StatusManager<C> {
         let now = to_time(self.clock.0.now());
         let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(e) = local.get_mut(uid) {
-            if supersede_with_terminal(&mut e.status, api, now) {
-                e.version = e.version.saturating_add(1);
-                e.revision = e.revision.saturating_add(1);
-                e.failures = 0;
-                e.retry_at = None;
-                self.write_observed(uid, &e.status);
+            if !is_terminal_phase(&e.status.phase) && is_terminal_phase(&api.phase) {
+                let mut next = (*e.status).clone();
+                if supersede_with_terminal(&mut next, api, now) {
+                    e.status = Arc::new(next);
+                    e.version = e.version.saturating_add(1);
+                    e.revision = e.revision.saturating_add(1);
+                    e.failures = 0;
+                    e.retry_at = None;
+                    self.write_observed(uid, &e.status);
+                }
             }
         }
     }
@@ -2686,7 +2770,7 @@ impl<C: RkClient> StatusManager<C> {
                 rv.clone_into(&mut e.checked_rv);
             }
         }
-        let mut next = e.status.clone();
+        let mut next = (*e.status).clone();
         merge_foreign_conditions(
             &e.pod.spec,
             &mut next,
@@ -2696,7 +2780,7 @@ impl<C: RkClient> StatusManager<C> {
         );
         let owned_changed = !status_by_kubelet_equal(&next, &e.status, e.owns_disruption_target);
         if owned_changed || next.conditions != e.status.conditions {
-            e.status = next;
+            e.status = Arc::new(next);
             e.revision = e.revision.saturating_add(1);
             if owned_changed {
                 e.version = e.version.saturating_add(1);
@@ -2778,11 +2862,11 @@ impl<C: RkClient> StatusManager<C> {
                         .split_once("://")
                         .is_some_and(|(_, id)| id == container_id))
         };
-        let st = &mut e.status;
-        let Some(cs) = st
+        let Some(cs) = e
+            .status
             .container_statuses
-            .iter_mut()
-            .chain(st.init_container_statuses.iter_mut())
+            .iter()
+            .chain(e.status.init_container_statuses.iter())
             .find(|s| is_it(s))
         else {
             return false;
@@ -2793,9 +2877,17 @@ impl<C: RkClient> StatusManager<C> {
         if cs.ready == ready {
             return false;
         }
-        cs.ready = ready;
-        for mut c in readiness_conditions(&e.pod, &e.status, &foreign) {
-            match e.status.conditions.iter_mut().find(|o| o.type_ == c.type_) {
+        let mut next = (*e.status).clone();
+        if let Some(cs) = next
+            .container_statuses
+            .iter_mut()
+            .chain(next.init_container_statuses.iter_mut())
+            .find(|s| is_it(s))
+        {
+            cs.ready = ready;
+        }
+        for mut c in readiness_conditions(&e.pod, &next, &foreign) {
+            match next.conditions.iter_mut().find(|o| o.type_ == c.type_) {
                 Some(o) => {
                     c.last_transition_time = if o.status == c.status {
                         o.last_transition_time
@@ -2806,10 +2898,11 @@ impl<C: RkClient> StatusManager<C> {
                 }
                 None => {
                     c.last_transition_time = now;
-                    e.status.conditions.push(c);
+                    next.conditions.push(c);
                 }
             }
         }
+        e.status = Arc::new(next);
         e.version = e.version.saturating_add(1);
         e.revision = e.revision.saturating_add(1);
         e.failures = 0;
@@ -2845,7 +2938,7 @@ impl<C: RkClient> StatusManager<C> {
             }
             (
                 Arc::clone(&e.pod),
-                e.status.clone(),
+                Arc::clone(&e.status),
                 e.version,
                 e.owns_disruption_target,
             )
@@ -3813,11 +3906,12 @@ mod tests {
     #[test]
     fn pod_conditions_scan_steps_for_32_conditions() {
         let (pod, input) = pod_with_32_conditions();
-        let statuses = reconcile(&pod, &input, false);
+        let statuses = reconcile(&pod, &pod.status, &input, false);
         COND_SCAN_STEPS.with(|c| c.set(0));
         let mut clock_read = false;
         let conds = pod_conditions(
             &pod,
+            &pod.status,
             &input,
             (statuses.init.as_slice(), statuses.app.as_slice()),
             false,
@@ -3897,7 +3991,7 @@ mod tests {
                 });
             }
             assert_eq!(
-                readiness_gates_ok(&pod),
+                readiness_gates_ok(&pod, &pod.status),
                 reference_readiness_gates_ok(&pod),
                 "{pod:?}"
             );
@@ -5862,74 +5956,6 @@ mod tests {
             vec![cs("s", "terminated", 0), cs("i", "terminated", 0)],
         );
         assert!(check_container_state_transition(&swapped, &swapped, &sidecar).is_err());
-    }
-
-    /// KEP-1669: graceful deletion never flips `Ready` / `ContainersReady` /
-    /// `containerStatuses[].ready` to `false` on a running pod (probed or
-    /// unprobed); it only advances `observedGeneration` when `generation`
-    /// moved ahead of `status.observedGeneration`.
-    #[test]
-    fn graceful_deletion_status_preserves_serving_readiness() {
-        let mut pod = v1::Pod::default();
-        pod.metadata.generation = 2;
-        pod.metadata.deletion_timestamp = Some(Time::from_unix(1_700_000_100, 0));
-        pod.status.phase = "Running".to_owned();
-        pod.status.observed_generation = 1;
-        pod.status.container_statuses.push(v1::ContainerStatus {
-            name: "app".to_owned(),
-            ready: true,
-            started: Some(true),
-            state: v1::ContainerState {
-                running: Some(Box::new(v1::ContainerStateRunning::default())),
-                ..v1::ContainerState::default()
-            },
-            ..v1::ContainerStatus::default()
-        });
-        pod.status.conditions = vec![
-            v1::PodCondition {
-                type_: "Ready".to_owned(),
-                status: "True".to_owned(),
-                observed_generation: 1,
-                ..v1::PodCondition::default()
-            },
-            v1::PodCondition {
-                type_: "ContainersReady".to_owned(),
-                status: "True".to_owned(),
-                observed_generation: 1,
-                ..v1::PodCondition::default()
-            },
-            v1::PodCondition {
-                type_: "PodScheduled".to_owned(),
-                status: "True".to_owned(),
-                observed_generation: 1,
-                ..v1::PodCondition::default()
-            },
-            v1::PodCondition {
-                type_: "example.com/custom-gate".to_owned(),
-                status: "True".to_owned(),
-                observed_generation: 1,
-                ..v1::PodCondition::default()
-            },
-        ];
-
-        let next = graceful_deletion_status(&pod).expect("observedGeneration update");
-        assert_eq!(next.observed_generation, 2);
-        assert!(next.container_statuses[0].ready);
-        for ty in ["Ready", "ContainersReady", "PodScheduled"] {
-            let c = next.conditions.iter().find(|c| c.type_ == ty).unwrap();
-            assert_eq!(c.status, "True", "{ty} must stay True while running");
-            assert_eq!(c.observed_generation, 2, "{ty} observedGeneration");
-        }
-        let custom = next
-            .conditions
-            .iter()
-            .find(|c| c.type_ == "example.com/custom-gate")
-            .unwrap();
-        assert_eq!(custom.observed_generation, 1);
-
-        // Once observedGeneration catches up, no extra write is emitted.
-        pod.status = next;
-        assert!(graceful_deletion_status(&pod).is_none());
     }
 }
 

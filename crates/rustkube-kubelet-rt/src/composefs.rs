@@ -1659,6 +1659,13 @@ pub fn gc_unused_artifacts(state_dir: &Path) -> io::Result<usize> {
     if let Some(objects) = objs {
         removed += sweep_unused_objects(&state_dir.join("objects"), &objects);
     }
+    if removed > 0 {
+        let mut memo = image_memo();
+        memo.retain(|k, p| k.state_dir != state_dir || p.is_file());
+        if memo.is_empty() && memo.capacity() > 0 {
+            *memo = HashMap::new();
+        }
+    }
     Ok(removed)
 }
 
@@ -3102,6 +3109,29 @@ mod tests {
         let root = scratch("composefs-unmounted-legacy");
         std::fs::create_dir_all(root.join("erofs")).unwrap();
         assert_eq!(legacy_mounted_image(&root), None);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn gc_unused_artifacts_evicts_reclaimed_images_from_memo() {
+        let root = scratch("composefs-gc-memo");
+        let state = root.join("state");
+        let layer = root.join("layer");
+        std::fs::create_dir_all(&layer).unwrap();
+        std::fs::write(layer.join("hello"), b"hi").unwrap();
+
+        let img = build_image_cached(&state, std::slice::from_ref(&layer)).unwrap();
+        let key = image_memo_key(&state, std::slice::from_ref(&layer)).unwrap();
+        assert!(image_memo().contains_key(&key));
+        assert!(img.is_file());
+
+        // No live containers pin `img`: GC removes it and evicts its memo entry.
+        assert!(gc_unused_artifacts(&state).unwrap() > 0);
+        assert!(!img.exists());
+        assert!(
+            !image_memo().contains_key(&key),
+            "GC must evict reclaimed images from the process-global composefs memo"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }
