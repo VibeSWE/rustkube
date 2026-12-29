@@ -1,9 +1,10 @@
 //! What upstream v1.38's node e2e spec "Summary API when querying
 //! /stats/summary should report resource usage through the stats api"
 //! requires beyond CPU, memory and logs: system containers, `containerFs`,
-//! writable-layer usage, the pod's available memory and the volume rule.
+//! writable-layer usage, the pod's available memory, the volume rule and the
+//! node's default network interface.
 
-use super::tests::{Fixture, ONLY, cgroup, ctx, ctx_with, fixture, write};
+use super::tests::{Fixture, NET_DEV, ONLY, cgroup, ctx, ctx_with, fixture, write};
 use super::*;
 
 const NOW: i64 = 1_800_000_000;
@@ -320,4 +321,64 @@ fn only_metered_volumes_are_reported() {
     let volumes = &s.pods.first().unwrap().volume;
     let got: Vec<&str> = volumes.iter().map(|v| v.name.as_str()).collect();
     assert_eq!(got, ["cache", "kube-api-access-x2x4z"]);
+}
+
+/// Upstream fills the node's inline interface only for `eth0`. The Summary
+/// API e2e test accepts an empty name or `eth0`, never the real uplink.
+#[test]
+fn node_without_eth0_has_an_empty_default_interface() {
+    let fx = fixture();
+    let dev = format!(
+        "{}  wlan0: 11 1 2 0 0 0 0 0 13 1 3 0 0 0 0 0\n",
+        NET_DEV.replace("eth0", "enp39s0")
+    );
+    write(&fx.paths.proc_root.join("net"), "dev", &dev);
+    write(&fx.paths.proc_root.join("4242/net"), "dev", &dev);
+    let s = SummaryCollector::new(fx.paths.clone())
+        .collect_at("n1", &fx.pods, &ctx(), 1_800_000_002, Instant::now())
+        .unwrap();
+
+    let net = s.node.network.as_ref().unwrap();
+    assert_eq!(net.default, InterfaceStats::default());
+    let iface = |name: &str, rx, rx_err, tx, tx_err| InterfaceStats {
+        name: name.into(),
+        rx_bytes: Some(rx),
+        rx_errors: Some(rx_err),
+        tx_bytes: Some(tx),
+        tx_errors: Some(tx_err),
+    };
+    assert_eq!(
+        net.interfaces,
+        [
+            iface("enp39s0", 5000, 1, 7000, 2),
+            iface("wlan0", 11, 2, 13, 3)
+        ],
+        "every interface keeps its counters"
+    );
+
+    let mut out = String::new();
+    encode_summary(&s, SummaryOptions::default(), &mut out).unwrap();
+    let (node, _pods) = out.split_once("\"pods\":").unwrap();
+    let want = "\"network\":{\"time\":\"2027-01-15T08:00:02Z\",\"name\":\"\",\"interfaces\":[{\"name\":\"enp39s0\",\"rxBytes\":5000,";
+    assert!(node.contains(want), "missing {want} in {node}");
+
+    // Pods keep the busiest-interface fallback.
+    let pod = s.pods.first().unwrap().network.as_ref().unwrap();
+    assert_eq!(pod.default.name, "enp39s0");
+}
+
+#[test]
+fn node_with_eth0_reports_it_even_when_another_interface_is_busier() {
+    let mut ifaces = parse_net_dev(NET_DEV);
+    ifaces.retain(|i| i.name == "eth0");
+    let eth0 = ifaces.first().unwrap().clone();
+    ifaces.push(InterfaceStats {
+        name: "enp39s0".into(),
+        rx_bytes: Some(1_000_000),
+        ..InterfaceStats::default()
+    });
+    let net = node_network_stats(ifaces, 5).unwrap();
+    assert_eq!(net.default, eth0);
+    assert_eq!(net.interfaces.len(), 2);
+    assert!(node_network_stats(Vec::new(), 5).is_none());
 }
