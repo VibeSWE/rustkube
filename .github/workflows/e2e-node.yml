@@ -49,6 +49,10 @@ on:
         description: "Also run the same shards on upstream v1.38.0 (kubelet + containerd) and diff"
         type: boolean
         default: true
+      fail_on_gap:
+        description: "Require the upstream comparison and fail on any gap, as in the scheduled run"
+        type: boolean
+        default: false
       profile:
         description: "Cargo profile for the rustkube binary"
         type: choice
@@ -295,7 +299,7 @@ jobs:
   upstream:
     name: Upstream ${{ matrix.shard }}
     needs: resolve
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || inputs.upstream)
+    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap)
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     strategy:
@@ -370,14 +374,14 @@ jobs:
 
       - name: Diff
         env:
-          FAIL_ON_GAP: ${{ github.event_name == 'schedule' && '--fail-on-gap' || '' }}
+          FAIL_ON_GAP: ${{ (github.event_name == 'schedule' || inputs.fail_on_gap) && '--fail-on-gap' || '' }}
           NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
         run: |
           set -euo pipefail
           mkdir -p rk up
           for d in dl/e2e-node-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
           for d in dl/e2e-node-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
-          rc=0  # an unmatched spec name, or a gap in a scheduled run, fails the job after the report is shown
+          rc=0  # Preserve the report even when the comparison fails.
           python3 -I tools/e2e-extended/compare.py --plan dl/e2e-node-plan/plan.json --rk rk --up up \
             --title "Node e2e [NodeConformance]: RustKube vs upstream v1.38.0" \
             --up-label "Upstream (kubelet + containerd)" --note "$NOTE" --out report ${FAIL_ON_GAP:+"$FAIL_ON_GAP"} || rc=$?
