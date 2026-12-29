@@ -919,6 +919,27 @@ fn push_ring_frame(
     }
 }
 
+fn encode_ring_event_frame(ev: &Event, full_frame: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    if let EventKind::ContainerCreated(spec) = &ev.kind {
+        let mut compact = (**spec).clone();
+        compact_exited_spec(&mut compact);
+        let compact_ev = Event {
+            seq: ev.seq,
+            ts_ns: ev.ts_ns,
+            kind: EventKind::ContainerCreated(Box::new(compact)),
+        };
+        let mut buf = Vec::new();
+        if api::encode_event_frame(&mut buf, api::API_VERSION_V1, &compact_ev) {
+            return Some(buf);
+        }
+    }
+    if let Some(frame) = full_frame {
+        return Some(frame);
+    }
+    let mut buf = Vec::new();
+    api::encode_event_frame(&mut buf, api::API_VERSION_V1, ev).then_some(buf)
+}
+
 fn load_record_into(
     rec: Record,
     next_seq: &mut u64,
@@ -1609,7 +1630,8 @@ impl Journal {
         write_res?;
         self.next_seq += 1;
         self.state.apply(&ev);
-        self.push_frame(ev.seq, frame);
+        let ring_frame = encode_ring_event_frame(&ev, Some(frame)).unwrap_or_default();
+        self.push_frame(ev.seq, ring_frame);
         if self.size > self.max_bytes {
             if let Err(e) = self.compact() {
                 rustkube_anchor::emit!("RK rt journal_compaction_failed err={e}");

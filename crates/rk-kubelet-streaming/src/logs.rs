@@ -2132,6 +2132,13 @@ impl LogFollower {
         };
 
         let meta_before = self.cur.file.metadata()?;
+        if !self.opts.follow && self.cutoff.is_none() && self.cur.pos == 0 {
+            self.cur.pos = crate::tail_budget::find_reverse_tail_start(
+                &self.cur.file,
+                meta_before.len(),
+                keep,
+            )?;
+        }
         let mut read_buf = [0u8; 8192];
         let mut parsed = Vec::new();
         let timestamps = self.opts.timestamps;
@@ -3206,7 +3213,7 @@ pub(crate) async fn prepare_log_stream(
     max_tail_bytes: usize,
     poll_interval: Duration,
     mut shutdown: watch::Receiver<bool>,
-    permit: Option<OwnedSemaphorePermit>,
+    permits: (Option<OwnedSemaphorePermit>, Option<OwnedSemaphorePermit>),
 ) -> Result<
     (
         mpsc::Receiver<io::Result<Bytes>>,
@@ -3223,8 +3230,9 @@ pub(crate) async fn prepare_log_stream(
     // keep a known-complete batch without waiting for another filesystem poll.
     let (first, complete) = oneshot::channel();
     let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
+    let (stream_permit, tail_permit) = permits;
     let driver: Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(async move {
-        let _permit = permit;
+        let _permit = stream_permit;
         let mut first = if initial_chunks.is_empty() && !follower.done {
             Some(first)
         } else {
@@ -3234,6 +3242,7 @@ pub(crate) async fn prepare_log_stream(
         if !send_chunks(&tx, initial_chunks).await {
             return;
         }
+        drop(tail_permit);
         let mut follower = follower;
         if follower.done {
             return;
@@ -3400,7 +3409,7 @@ pub async fn stream_logs(
         DEFAULT_MAX_TAIL_BYTES,
         poll_interval,
         shutdown,
-        permit,
+        (permit, None),
     )
     .await?;
     tokio::spawn(driver);

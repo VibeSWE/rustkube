@@ -109,6 +109,7 @@ impl MemoryProfile {
                 max_connections: 128,
                 max_concurrent_streams: 32,
                 max_tail_bytes: 1024 * 1024,
+                max_total_tail_bytes: 4 * 1024 * 1024,
                 ..base
             },
         }
@@ -239,8 +240,10 @@ mod tests {
         assert_eq!(low.max_connections, 128);
         assert_eq!(low.max_concurrent_streams, 32);
         assert_eq!(low.max_tail_bytes, 1024 * 1024);
+        assert_eq!(low.max_total_tail_bytes, 4 * 1024 * 1024);
         assert!(low.max_connections < def.max_connections);
         assert!(low.max_concurrent_streams < def.max_concurrent_streams);
         assert!(low.max_tail_bytes < def.max_tail_bytes);
+        assert!(low.max_total_tail_bytes < def.max_total_tail_bytes);
     }
 }

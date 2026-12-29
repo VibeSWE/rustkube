@@ -807,6 +807,15 @@ pub const STOP_SLACK: Duration = Duration::from_secs(30);
 pub const EXEC_OUTPUT_CAP: u64 = 10 * 1024;
 /// Idle connections kept in the request pool.
 pub const POOL_MAX: usize = 8;
+/// Keeps one warm LIFO connection and drops oversized (> 8 KiB) buffers on burst peers.
+fn pool_return<T>(pool: &Mutex<Vec<T>>, mut item: T, release: fn(&mut T)) {
+    let mut g = lock(pool);
+    if g.is_empty() { g.push(item); } else if g.len() < POOL_MAX {
+        release(&mut item);
+        let top = g.len() - 1;
+        g.push(item); g.swap(top, top + 1);
+    }
+}
 /// Event-thread receive timeout (bounds shutdown latency).
 const EVENT_POLL: Duration = Duration::from_secs(1);
 /// Delay between event-stream reconnect attempts.
@@ -2963,11 +2972,9 @@ impl Inner {
             };
         }
         if !matches!(&res, Err(e) if is_transport(e)) {
-            rustkube_rt::client::release_idle_buf_pair(&mut conn.buf, &mut conn.scratch);
-            let mut pool = lock(&self.async_pool);
-            if pool.len() < POOL_MAX {
-                pool.push(conn);
-            }
+            pool_return(&self.async_pool, conn, |c| {
+                rustkube_rt::client::release_idle_buf_pair(&mut c.buf, &mut c.scratch);
+            });
         }
         res
     }
@@ -3001,11 +3008,7 @@ impl Inner {
         let reusable = !matches!(&r, Err(e) if is_transport(e));
         let reset = timeout == REQUEST_TIMEOUT || client.set_timeout(Some(REQUEST_TIMEOUT)).is_ok();
         if reusable && reset {
-            client.release_idle_buffers();
-            let mut pool = lock(&self.pool);
-            if pool.len() < POOL_MAX {
-                pool.push(client);
-            }
+            pool_return(&self.pool, client, Client::release_idle_buffers);
         }
         r
     }
@@ -4145,7 +4148,7 @@ impl Inner {
                     "event window lost",
                 ));
             }
-            let Some(ev) = ev else { continue };
+            let Some(ev) = ev else { c.release_idle_buffers(); continue; };
             if let Some(out) = map_event(&ev.kind, owners) {
                 if tx.blocking_send(out).is_err() {
                     return Ok(());

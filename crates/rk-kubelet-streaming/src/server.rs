@@ -294,6 +294,8 @@ pub struct ServerLimits {
     pub max_ws_message: usize,
     /// Server-side byte budget for historical `tailLines` collection.
     pub max_tail_bytes: usize,
+    /// Node-wide byte budget shared across all concurrent `tailLines` collections.
+    pub max_total_tail_bytes: usize,
     /// Poll interval at EOF for `follow=true` log streams.
     pub log_poll_interval: Duration,
     /// Graceful shutdown drain window before aborting remaining connections/tunnels.
@@ -309,6 +311,7 @@ impl Default for ServerLimits {
             header_read_timeout: Duration::from_secs(30),
             max_ws_message: 1024 * 1024,
             max_tail_bytes: DEFAULT_MAX_TAIL_BYTES,
+            max_total_tail_bytes: crate::tail_budget::DEFAULT_MAX_TOTAL_TAIL_BYTES,
             log_poll_interval: DEFAULT_FOLLOW_POLL,
             drain_timeout: Duration::from_secs(2),
         }
@@ -452,6 +455,7 @@ struct SharedState {
     websockets_enabled: bool,
     upgrade_observer: Option<UpgradeObserver>,
     stream_permits: Arc<Semaphore>,
+    tail_budget: crate::tail_budget::TailBudget,
     shutdown: watch::Receiver<bool>,
     tasks: Arc<TaskTracker>,
 }
@@ -669,6 +673,7 @@ impl KubeletServer {
             websockets_enabled: self.websockets_enabled,
             upgrade_observer: self.upgrade_observer,
             stream_permits: Arc::new(Semaphore::new(self.limits.max_concurrent_streams.max(1))),
+            tail_budget: crate::tail_budget::TailBudget::new(self.limits.max_total_tail_bytes),
             shutdown: stop_rx.clone(),
             tasks: Arc::new(TaskTracker::new()),
         });
@@ -1339,19 +1344,18 @@ async fn handle_container_logs(
         }
         compress::Negotiation::Identity | compress::Negotiation::Compress { .. } => {}
     }
-    let follow = opts.follow;
-    let tasks = Arc::clone(&state.tasks);
+    let Some((tail_permit, effective_tail)) = state
+        .tail_budget
+        .acquire_for_opts(&opts, state.limits.max_tail_bytes, &state.shutdown)
+        .await
+    else {
+        return body::text(StatusCode::SERVICE_UNAVAILABLE, "kubelet shutting down\n");
+    };
+    let (follow, tasks) = (opts.follow, Arc::clone(&state.tasks));
     match logs::prepare_log_stream(
-        Arc::clone(&state.backend),
-        target,
-        opts,
-        state.limits.max_tail_bytes,
-        state.limits.log_poll_interval,
-        state.shutdown.clone(),
-        permit,
-    )
-    .await
-    {
+        Arc::clone(&state.backend), target, opts, effective_tail,
+        state.limits.log_poll_interval, state.shutdown.clone(), (permit, tail_permit),
+    ).await {
         Ok((rx, complete, driver)) => {
             tasks.spawn(driver);
             if !follow {
