@@ -52,6 +52,12 @@ use crate::wire::{self, Msg, Op};
 pub const MAX_ATTACH: usize = 8;
 /// Exit code journaled for a container whose start failed (CRI `StartError`).
 pub const START_FAILED_EXIT: i32 = 128;
+/// Pipe read buffer size for active container log pumping (matches Linux's
+/// default 64 KiB pipe capacity; allocated lazily on first container output).
+const PIPE_READ_LEN: usize = 64 * 1024;
+/// Capacity ceiling (4 KiB) above which `Rt::buf` is released when the last
+/// live container exits so an idle supervisor returns its pipe read buffer.
+const IDLE_BUF_RETAIN_LIMIT: usize = 4 * 1024;
 
 /// Whether a rolled-back launch may have run its payload (F340-R3-4).
 ///
@@ -870,6 +876,9 @@ impl Rt {
         let (Some(Some(fd)), Some(sp)) = (l.streams.get(k), l.splitters.get_mut(k)) else {
             return;
         };
+        if self.buf.len() < PIPE_READ_LEN {
+            self.buf.resize(PIPE_READ_LEN, 0);
+        }
         let n = match rustix::io::read(fd, &mut self.buf[..]) {
             Ok(n) => n,
             Err(rustix::io::Errno::AGAIN | rustix::io::Errno::INTR) => return,
@@ -1083,10 +1092,19 @@ impl Rt {
             self.slots.pop();
             self.slot_gen.pop();
         }
-        let cap = self.slots.capacity();
-        if cap > 64 && self.slots.len().saturating_mul(4) < cap {
-            self.slots.shrink_to_fit();
-            self.slot_gen.shrink_to_fit();
+        if self.slots.is_empty() {
+            self.slots = Vec::new();
+            self.slot_gen = Vec::new();
+            self.logbuf = Vec::new();
+            if self.buf.capacity() > IDLE_BUF_RETAIN_LIMIT {
+                self.buf = Vec::new();
+            }
+        } else {
+            let cap = self.slots.capacity();
+            if cap > 64 && self.slots.len().saturating_mul(4) < cap {
+                self.slots.shrink_to_fit();
+                self.slot_gen.shrink_to_fit();
+            }
         }
         // Only our own mapping: never a newer slot for a reused id.
         if self.by_id.get(&l.id) == Some(&i) {
@@ -3499,5 +3517,64 @@ mod tests {
         }
         let rt_src = include_str!("rt.rs");
         assert!(rt_src.contains("self.retry_leaf_cleanup(i);"));
+    }
+
+    #[test]
+    fn pipe_ready_grows_buf_lazily_and_finalize_releases_when_empty() {
+        let (mut rt, _anchor_peer, dir) = rt::testkit::rt("pipe-lazy");
+        assert_eq!(rt.buf.capacity(), 0);
+        assert_eq!(rt.logbuf.capacity(), 0);
+
+        let pod = PodUid::new("pod-lazy").unwrap();
+        let id = ContainerId::new("c-lazy").unwrap();
+        let log_path = dir.join("logs").join("pod-lazy").join("c-lazy.log");
+        let spec = ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod),
+            name: "app".into(),
+            argv: vec!["/bin/true".into()],
+            log_path: log_path.to_string_lossy().into_owned(),
+            ..ContainerSpec::default()
+        };
+        rt.append(EventKind::ContainerCreated(Box::new(spec)))
+            .unwrap();
+        rt.append(EventKind::ContainerStarted { id, pid: 100 })
+            .unwrap();
+
+        let (out_r, out_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let (err_r, err_w) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).unwrap();
+        let pidfd = rustix::process::pidfd_open(
+            rustix::process::getpid(),
+            rustix::process::PidfdFlags::empty(),
+        )
+        .unwrap();
+        let slot_idx = rt
+            .adopt(id, 100, [pidfd, out_r, err_r], None, None, false, false)
+            .unwrap();
+        // Adoption alone does not allocate `buf` or `logbuf`.
+        assert_eq!(rt.buf.capacity(), 0);
+        assert_eq!(rt.logbuf.capacity(), 0);
+
+        // First pipe read grows `buf` lazily to PIPE_READ_LEN and writes the CRI log line.
+        assert_eq!(rustix::io::write(&out_w, b"hello lazy\n").unwrap(), 11);
+        rt.pipe_ready(slot_idx, 0);
+        assert!(rt.buf.len() >= PIPE_READ_LEN);
+        assert!(rt.logbuf.capacity() > 0);
+        let written = std::fs::read_to_string(&log_path).unwrap();
+        assert!(written.contains("stdout F hello lazy\n"), "{written:?}");
+
+        // Close both pipes and finalize the sole container -> buffers & slot vecs are released.
+        drop((out_w, err_w));
+        rt.pipe_ready(slot_idx, 0);
+        rt.pipe_ready(slot_idx, 1);
+        rt.mark_exit_done(slot_idx);
+        rt.maybe_finalize(slot_idx);
+        assert!(rt.slots.is_empty());
+        assert_eq!(rt.slots.capacity(), 0);
+        assert_eq!(rt.slot_gen.capacity(), 0);
+        assert_eq!(rt.logbuf.capacity(), 0);
+        assert_eq!(rt.buf.capacity(), 0);
+        drop(rt);
+        drop(std::fs::remove_dir_all(&dir));
     }
 }
