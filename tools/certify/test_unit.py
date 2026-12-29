@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import tomllib
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
@@ -334,6 +335,14 @@ class ProofTests(unittest.TestCase):
                                         env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
                 self.assertEqual(output.read_text(), f"verdict={verdict or 'FAIL'}\n")
+
+    def test_standalone_build_prerequisites(self):
+        workflow = (REPO / ".github/workflows/conformance-proof.yml").read_text()
+        before_build = workflow.split("tools/certify/build.sh source", 1)[0]
+        channel = tomllib.loads((REPO / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        self.assertIn(f"uses: dtolnay/rust-toolchain@{channel}\n", before_build)
+        self.assertIn("sudo apt-get install -y --no-install-recommends lld", before_build)
+        self.assertIn("ld.lld --version", before_build)
 
     def test_workflow_verify_replays_pinned_junit_paths(self):
         # Exercise the verify job's actual replay shell against the real proof.py and pinned layout.

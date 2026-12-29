@@ -64,13 +64,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
+      # Use the same Forge-compatible compiler and GNU linker as release.yml.
+      - uses: dtolnay/rust-toolchain@1.100.1
         if: inputs.candidate
+      - name: Install the standalone candidate linker
+        if: inputs.candidate
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
+          ld.lld --version
       - name: Build the standalone Linux amd64 candidate once
         if: inputs.candidate
         env:
           REF: ${{ inputs.candidate }}
           CARGO_BUILD_JOBS: "2"
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+          FORGE_MAX_MEMORY: "12G"
+          FORGE_CODEGEN_THREADS: "2"
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
           tools/certify/build.sh source "$REF" "$RUNNER_TEMP/candidate"
