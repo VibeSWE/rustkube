@@ -19,8 +19,11 @@ use crate::launch::{self, Isolation, LaunchSpec};
 use crate::rt::{PinCheck, Rt};
 use crate::supervise::{ApiErr, WaitFor, Waiter, api_err};
 
-/// Items per list frame before size-based splitting.
-const LIST_CHUNK: usize = 64;
+#[path = "snapshot_stream.rs"]
+mod snapshot_stream;
+use snapshot_stream::{SnapshotStream, stream_snapshot_frames};
+pub use snapshot_stream::{chunk_frames, chunk_frames_version};
+
 /// How long `RemoveContainer` drains a still-draining exited container in-line before
 /// refusing with a retryable `FailedPrecondition`.
 const REMOVE_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(2);
@@ -567,56 +570,6 @@ pub fn validate_sandbox_spec(s: &SandboxSpec) -> Result<(), ApiErr> {
     Ok(())
 }
 
-/// Splits `items` into frames that each encode within `MAX_FRAME` at [`api::API_VERSION`];
-/// `mk(chunk, last)`.
-pub fn chunk_frames<T: Clone>(
-    req_id: u32,
-    items: &[T],
-    mk: &dyn Fn(Vec<T>, bool) -> Response,
-    out: &mut Vec<Vec<u8>>,
-) {
-    chunk_frames_version(api::API_VERSION, req_id, items, mk, out);
-}
-
-/// Splits `items` into frames that each encode within `MAX_FRAME` at protocol `version`;
-/// `mk(chunk, last)`.
-pub fn chunk_frames_version<T: Clone>(
-    version: u8,
-    req_id: u32,
-    items: &[T],
-    mk: &dyn Fn(Vec<T>, bool) -> Response,
-    out: &mut Vec<Vec<u8>>,
-) {
-    let mut scratch = Vec::new();
-    let mut rest = items;
-    if rest.is_empty() {
-        api::encode_frame_version(
-            &mut scratch,
-            version,
-            &Frame::Response {
-                req_id,
-                resp: mk(Vec::new(), true),
-            },
-        );
-        out.push(scratch);
-        return;
-    }
-    while !rest.is_empty() {
-        let mut n = rest.len().min(LIST_CHUNK);
-        loop {
-            let (head, tail) = rest.split_at(n);
-            let resp = mk(head.to_vec(), tail.is_empty());
-            api::encode_frame_version(&mut scratch, version, &Frame::Response { req_id, resp });
-            if scratch.len() <= api::MAX_FRAME || n == 1 {
-                out.push(std::mem::take(&mut scratch));
-                rest = tail;
-                break;
-            }
-            n /= 2;
-        }
-    }
-}
-
 /// Maps a refused journal append to the API error (`InvalidInput` = does not fit).
 #[cold]
 #[inline(never)]
@@ -728,13 +681,20 @@ impl Rt {
         self.after_flow(i, flow);
     }
 
+    fn send_raw_frame(&mut self, i: usize, bytes: &[u8]) -> bool {
+        let flow = match self.conns.get_mut(i) {
+            Some(c) => c.send_raw_slice(bytes, Vec::new()),
+            None => return false,
+        };
+        self.after_flow(i, flow);
+        flow != crate::server::Flow::Drop
+    }
+
     fn reply_raw(&mut self, i: usize, frames: Vec<Vec<u8>>) {
         for f in frames {
-            let flow = match self.conns.get_mut(i) {
-                Some(c) => c.send_raw_slice(&f, Vec::new()),
-                None => return,
-            };
-            self.after_flow(i, flow);
+            if !self.send_raw_frame(i, &f) {
+                return;
+            }
         }
     }
 
@@ -1068,68 +1028,17 @@ impl Rt {
             Err(e) => return self.reply_result(i, req_id, Err(e)),
         };
         let cs = self.container_statuses(None);
-        let ver = self.conn_proto(i);
-        let mut frames = Vec::new();
-        if v2 {
-            chunk_frames_version(
-                ver,
-                req_id,
-                &sb,
-                &|sandboxes, _| Response::SnapshotChunkV2 {
-                    sandboxes,
-                    containers: Vec::new(),
-                },
-                &mut frames,
-            );
-            if !cs.is_empty() {
-                chunk_frames_version(
-                    ver,
-                    req_id,
-                    &cs,
-                    &|containers, _| Response::SnapshotChunkV2 {
-                        sandboxes: Vec::new(),
-                        containers,
-                    },
-                    &mut frames,
-                );
-            }
-        } else {
-            chunk_frames_version(
-                ver,
-                req_id,
-                &sb,
-                &|sandboxes, _| Response::SnapshotChunk {
-                    sandboxes,
-                    containers: Vec::new(),
-                },
-                &mut frames,
-            );
-            if !cs.is_empty() {
-                chunk_frames_version(
-                    ver,
-                    req_id,
-                    &cs,
-                    &|containers, _| Response::SnapshotChunk {
-                        sandboxes: Vec::new(),
-                        containers,
-                    },
-                    &mut frames,
-                );
-            }
-        }
-        let mut end = Vec::new();
-        api::encode_frame_version(
-            &mut end,
-            ver,
-            &Frame::Response {
-                req_id,
-                resp: Response::SnapshotEnd {
-                    head_seq: self.journal.head_seq(),
-                },
-            },
-        );
-        frames.push(end);
-        self.reply_raw(i, frames);
+        let meta = SnapshotStream {
+            version: self.conn_proto(i),
+            req_id,
+            v2,
+            head_seq: self.journal.head_seq(),
+        };
+        let mut scratch = std::mem::take(&mut self.scratch);
+        let _ = stream_snapshot_frames(meta, &sb, &cs, &mut scratch, |buf| {
+            self.send_raw_frame(i, buf)
+        });
+        self.scratch = scratch;
     }
 
     /// Astra R1 P1-2: a journaled-Ready `shareProcessNamespace` sandbox is

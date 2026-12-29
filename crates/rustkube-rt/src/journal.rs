@@ -130,6 +130,26 @@ pub struct ContainerRec {
     pub as_of: u64,
 }
 
+impl ContainerRec {
+    /// Releases heap-allocated fields of `spec` that are only consulted while a
+    /// container is `Created` (launch) or `Running` (exec). Once a container is
+    /// terminal [`ContainerState::Exited`], it can never be started or exec'd
+    /// again; status reporting, recovery drain (`adopt`), isolation-ledger
+    /// lookup, and cleanup only need `id`, `pod_uid`, `name`, `log_path`,
+    /// inline scalar flags, and the lifecycle metadata.
+    fn release_launch_only_fields(&mut self) {
+        self.spec.argv = Vec::new();
+        self.spec.env = Vec::new();
+        self.spec.working_dir = String::new();
+        self.spec.rootfs = String::new();
+        self.spec.groups = Vec::new();
+        self.spec.mounts = Vec::new();
+        self.spec.devices = Vec::new();
+        self.spec.seccomp_profile = api::SeccompProfile::Unconfined;
+        self.spec.apparmor_profile = None;
+    }
+}
+
 /// Durable state rebuilt from the journal.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct State {
@@ -200,6 +220,7 @@ impl State {
                     c.state = ContainerState::Exited;
                     c.exit = Some(*exit);
                     c.as_of = ev.seq;
+                    c.release_launch_only_fields();
                 }
             }
             EventKind::ContainerRemoved(id) => {
@@ -928,9 +949,12 @@ fn load_record_into(
             *next_seq = (*next_seq).max(s.as_of.saturating_add(1));
             state.sandboxes.insert(s.spec.pod_uid.clone(), *s);
         }
-        Record::Container(c) => {
+        Record::Container(mut c) => {
             *next_seq = (*next_seq).max(c.as_of.saturating_add(1));
             if let Some(id) = c.spec.id {
+                if c.state == ContainerState::Exited {
+                    c.release_launch_only_fields();
+                }
                 state.containers.insert(id, *c);
             }
         }
@@ -951,7 +975,7 @@ fn load_unreadable_into(
 ) {
     let why = u.why.0;
     let (seq, object) = match u.what {
-        Partial::Container(c) => {
+        Partial::Container(mut c) => {
             let seq = c.as_of;
             let id = c.spec.id;
             let pod = c.spec.pod_uid.clone();
@@ -961,6 +985,9 @@ fn load_unreadable_into(
                     .and_then(|i| state.containers.get(i))
                     .is_none_or(|old| seq > old.as_of);
             if let (Some(i), true) = (id, fresh) {
+                if c.state == ContainerState::Exited {
+                    c.release_launch_only_fields();
+                }
                 state.containers.insert(i, *c);
                 state.unreadable_containers.insert(i, why);
             }
@@ -1819,6 +1846,10 @@ mod f293_tests;
 mod compact_tests;
 
 #[cfg(test)]
+#[path = "journal_exited_trim_tests.rs"]
+mod exited_trim_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api::strategies;
@@ -1827,7 +1858,7 @@ mod tests {
     use std::path::PathBuf;
 
     /// F-300: two resolved device mappings (as rt journals them).
-    fn test_devices() -> Vec<api::DeviceSpec> {
+    pub(super) fn test_devices() -> Vec<api::DeviceSpec> {
         vec![
             api::DeviceSpec {
                 container_path: "/dev/fake0".into(),
@@ -2148,23 +2179,16 @@ mod tests {
             s.mounts = v127_mounts(N);
             s
         };
-        // `127db85`'s own create-time bound (`container_fits`): the worst-case
-        // snapshot (Exited + exit info + `log_incomplete`) fills one record
-        // exactly; that is the largest container it could ever journal.
+        // `127db85`'s own create-time bound (`container_fits`): a `Running`
+        // snapshot with 40 path-only mounts fills one record exactly; a tagged
+        // re-encode would add `1 + 6 * 40` bytes and overflow `MAX_RECORD`.
         let mk_snap = |pad: usize| ContainerRec {
             spec: pad_spec("c1", pad),
-            state: ContainerState::Exited,
+            state: ContainerState::Running,
             pid: 4242,
             created_ns: 11,
             started_ns: 22,
-            exit: Some(ExitInfo {
-                code: 143,
-                signal: 15,
-                reason: api::ExitReason::Error,
-                via: api::ExitVia::PidfdInfoExit,
-                oom_kills: 0,
-                finished_ns: 33,
-            }),
+            exit: None,
             log_incomplete: true,
             as_of: 9,
         };
@@ -2338,7 +2362,7 @@ mod tests {
         }
     }
 
-    fn exit(code: i32) -> ExitInfo {
+    pub(super) fn exit(code: i32) -> ExitInfo {
         ExitInfo {
             code,
             signal: 0,
@@ -2595,7 +2619,7 @@ mod tests {
     }
 
     /// `cspec(id)` padded with 1 KiB env entries plus a `pad % 1024` tail.
-    fn padded(id: &str, pad: usize) -> ContainerSpec {
+    pub(super) fn padded(id: &str, pad: usize) -> ContainerSpec {
         let mut s = cspec(id);
         s.env = (0..pad / 1024)
             .map(|k| format!("P{k:03}={}", "x".repeat(1018)))
@@ -2656,6 +2680,22 @@ mod tests {
             2,
         )
         .unwrap();
+        j.append(EventKind::ContainerLogIncomplete(cid("big")), 4)
+            .unwrap();
+        // While Running, the near-max spec survives compaction and reopen byte-exact.
+        j.compact().unwrap();
+        let (running_state, running_head) = (j.state().clone(), j.head_seq());
+        assert_eq!(running_state.containers[&cid("big")].spec, big);
+        drop(j);
+        let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(r.truncated_bytes, 0);
+        assert_eq!(
+            j.state(),
+            &running_state,
+            "running container survives byte-exact"
+        );
+        assert_eq!(j.head_seq(), running_head);
+
         j.append(
             EventKind::ContainerExited {
                 id: cid("big"),
@@ -2668,24 +2708,25 @@ mod tests {
                     finished_ns: u64::MAX,
                 },
             },
-            3,
+            5,
         )
         .unwrap();
-        j.append(EventKind::ContainerLogIncomplete(cid("big")), 4)
-            .unwrap();
         lifecycle(&mut j, "small");
         j.compact().unwrap();
         let (state, head) = (j.state().clone(), j.head_seq());
-        assert_eq!(state.containers[&cid("big")].spec, big);
+        assert!(state.containers[&cid("big")].spec.env.is_empty());
+        assert!(state.containers[&cid("big")].spec.argv.is_empty());
         drop(j);
         let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
         assert_eq!(r.truncated_bytes, 0);
-        assert_eq!(j.state(), &state, "every container survives byte-exact");
+        assert_eq!(j.state(), &state, "exited container survives compaction");
         assert_eq!(j.head_seq(), head);
         let c = &j.state().containers[&cid("big")];
         assert!(c.log_incomplete && c.state == ContainerState::Exited);
+        assert_eq!(c.spec.name, big.name);
+        assert_eq!(c.spec.log_path, big.log_path);
         let ev = j
-            .append(EventKind::ContainerRemoved(cid("big")), 5)
+            .append(EventKind::ContainerRemoved(cid("big")), 6)
             .unwrap();
         assert_eq!(ev.seq, head + 1, "seq continues exactly after compaction");
         drop(std::fs::remove_dir_all(&dir));
@@ -2891,15 +2932,17 @@ mod tests {
                 .write_all(&file)
                 .unwrap();
         }
+        let mut want = rec;
+        want.release_launch_only_fields();
         let (mut j, r) = Journal::open(&dir, JournalLimits::default()).unwrap();
         assert_eq!((r.records, r.events, r.truncated_bytes), (2, 1, 0));
-        assert_eq!(j.state().containers[&cid("old")], rec);
+        assert_eq!(j.state().containers[&cid("old")], want);
         assert_eq!(j.head_seq(), 7);
-        // Re-compacting upgrades it to the current layout losslessly.
+        // Re-compacting upgrades it to the current layout cleanly.
         j.compact().unwrap();
         drop(j);
         let (j, _) = Journal::open(&dir, JournalLimits::default()).unwrap();
-        assert_eq!(j.state().containers[&cid("old")], rec);
+        assert_eq!(j.state().containers[&cid("old")], want);
         assert_eq!(j.head_seq(), 7);
         drop(std::fs::remove_dir_all(&dir));
     }

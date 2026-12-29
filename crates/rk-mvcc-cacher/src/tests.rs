@@ -729,6 +729,35 @@ fn f075_min_age_keeps_a_fresh_rv_watchable_until_it_ages() {
     assert!(HOOKED.load(Ordering::SeqCst) >= forced);
 }
 
+/// The unmodified shipped budget: ~12 MiB of overwrites within the minimum age
+/// stay retained past the 8 MiB soft cap; once they are old, one write brings
+/// the ring back under it, with no forced eviction.
+#[test]
+fn production_budget_keeps_young_history_then_reclaims_to_the_soft_cap() {
+    let cfg = MvccConfig::production();
+    assert_eq!(cfg.ring_max_bytes, 8 << 20);
+    assert_eq!(cfg.ring_hard_max_bytes, 512 << 20);
+    assert_eq!(cfg.ring_min_age_ns, 75 * 1_000_000_000);
+    let (s, clock) = manual_store(cfg);
+    let big = "x".repeat(1 << 20);
+    let rv = put(&s, "/registry/configmaps/default/watched", "v0");
+    for i in 0..13 {
+        put(&s, "/registry/crds/big", &format!("{i}{big}"));
+    }
+    // One nanosecond short of the minimum age nothing may go.
+    clock.0.fetch_add(75_000_000_000 - 1, Ordering::SeqCst);
+    put(&s, "/other", "x");
+    assert!(s.stats().ring_bytes > cfg.ring_max_bytes);
+    assert!(s.subscribe(b"/", rv).is_ok());
+    clock.0.fetch_add(1, Ordering::SeqCst);
+    put(&s, "/other", "y");
+    let st = s.stats();
+    assert!(st.ring_bytes <= cfg.ring_max_bytes, "{st:?}");
+    assert!(st.ring_bytes > 0, "only the excess is reclaimed: {st:?}");
+    assert_eq!(st.ring_forced_evictions, 0);
+    assert!(s.subscribe(b"/", rv).is_err());
+}
+
 #[test]
 fn latest_reads_never_410_after_compaction() {
     let s = MvccCacher::with_config(MvccConfig {

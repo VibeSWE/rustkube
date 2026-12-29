@@ -1181,6 +1181,9 @@ struct PodState {
     /// [`Worker::status_pod`] cache: (pod it was derived from, local status
     /// version, derived pod).
     status_pod: Option<(Arc<PodObj>, u64, Arc<PodObj>)>,
+    /// [`Worker::finish`] was entered: [`Self::status_pod`] stays empty, so a
+    /// completed pod retained until its deletion never pins a full copy.
+    finishing: bool,
     failed: Option<(String, String)>,
     terminal: bool,
     /// The API already recorded a terminal phase when this worker started:
@@ -1346,6 +1349,8 @@ impl PodState {
     fn clear_for_finish(&mut self) {
         self.clear_for_cleanup();
         self.status_memo = PodStatusMemo::default();
+        self.status_pod = None;
+        self.finishing = true;
         self.runtime_handler = None;
         self.pod_ips = Vec::new();
         self.term_messages = HashMap::new();
@@ -8817,7 +8822,8 @@ impl<E: KubeletEnv> Worker<E> {
     /// local status and authoritative foreign conditions from the status
     /// manager when there is one — never an API snapshot or echo that may lag
     /// behind it (F330-R4-1). Cached per `(pod, local revision)`, so an
-    /// unchanged pod keeps hitting the status memo.
+    /// unchanged pod keeps hitting the status memo; not cached any more once
+    /// the worker is finishing.
     fn status_pod(&mut self) -> Arc<PodObj> {
         let rev = self.sh.status.local_revision(&self.uid);
         if rev > 0 {
@@ -8833,7 +8839,7 @@ impl<E: KubeletEnv> Worker<E> {
         let mut pod = (*self.pod).clone();
         pod.0.status = status;
         let derived = Arc::new(pod);
-        if r > 0 {
+        if r > 0 && !self.st.finishing {
             self.st.status_pod = Some((Arc::clone(&self.pod), r, Arc::clone(&derived)));
         }
         derived

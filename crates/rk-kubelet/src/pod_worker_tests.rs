@@ -713,3 +713,96 @@ fn remove_pod_logs_dir_removes_only_target_and_refuses_root_symlink() {
 
     std::fs::remove_dir_all(&base).ok();
 }
+
+/// A completed pod's worker lives until the pod is deleted: once it is
+/// finishing, neither the derived status pod nor the pod it was derived from
+/// stays pinned, and later status reads do not pin them again.
+#[tokio::test(start_paused = true)]
+async fn finish_releases_the_derived_status_pod() {
+    use crate::fake::{FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+    let clock: crate::clock::SharedClock = Arc::new(crate::clock::TokioClock::new(
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+    ));
+    let deps = crate::Deps::<crate::fake::FakeEnv> {
+        client: Arc::new(FakeApiServer::new(Arc::clone(&clock))),
+        runtime: Arc::new(FakeRuntime::new(Arc::clone(&clock))),
+        images: Arc::new(FakeImages::default()),
+        volumes: Arc::new(FakeVolumes::default()),
+        network: Arc::new(FakeNetwork::default()),
+        clock,
+    };
+    let kubelet = crate::Kubelet::new(deps, crate::KubeletConfig::new("node-1")).expect("kubelet");
+    let sh = Arc::clone(kubelet.shared());
+    let new_pod = |rv: &str| {
+        let mut p = v1::Pod::default();
+        p.metadata.name = "job".to_owned();
+        p.metadata.namespace = "default".to_owned();
+        p.metadata.uid = "uid-1".to_owned();
+        p.metadata.resource_version = rv.to_owned();
+        Arc::new(crate::api::Typed(p))
+    };
+    let base = new_pod("1");
+    let update = |pod: &Arc<PodObj>| PodUpdate {
+        pod: Arc::clone(pod),
+        removed: false,
+        source: crate::eviction::PodSource::Api,
+    };
+    let (tx, rx) = watch::channel(update(&base));
+    let mut w = Worker {
+        shutdown: sh.shutdown.clone(),
+        sh,
+        uid: "uid-1".to_owned(),
+        rx,
+        wake: Arc::new(Notify::new()),
+        pod: Arc::clone(&base),
+        api_pod: Arc::clone(&base),
+        removed: false,
+        st: PodState::default(),
+        source: crate::eviction::PodSource::Api,
+    };
+    let status = v1::PodStatus {
+        phase: "Succeeded".to_owned(),
+        ..v1::PodStatus::default()
+    };
+    w.sh.status.set_pod_status(&base, &status, false);
+    // Other owners (the channel, the status manager) keep theirs.
+    let set = Arc::strong_count(&base);
+    let derived = w.status_pod();
+    assert_eq!(derived.status.phase, "Succeeded");
+    assert!(Arc::ptr_eq(&derived, &w.status_pod()), "cached while live");
+    assert_eq!(Arc::strong_count(&base), set + 1, "the cache pins the base");
+    let derived = {
+        let weak = Arc::downgrade(&derived);
+        drop(derived);
+        weak
+    };
+    assert!(derived.upgrade().is_some());
+
+    // The status is never delivered (no publisher runs), so the worker stays
+    // in `finish`, retrying, as a retained completed pod's does.
+    let finish = tokio::time::timeout(Duration::from_secs(60), w.finish()).await;
+    assert!(finish.is_err(), "still waiting for the delivery");
+    assert!(derived.upgrade().is_none(), "derived pod released");
+    assert_eq!(Arc::strong_count(&base), set, "base pod released");
+
+    // A status read during a retried cleanup is right but caches nothing.
+    let again = w.status_pod();
+    assert_eq!(again.status.phase, "Succeeded");
+    let again = {
+        let weak = Arc::downgrade(&again);
+        drop(again);
+        weak
+    };
+    assert!(again.upgrade().is_none(), "not pinned again");
+    assert_eq!(Arc::strong_count(&base), set);
+
+    // An update that arrives meanwhile replaces the worker's pod as before.
+    let next = new_pod("2");
+    tx.send(update(&next)).expect("send");
+    let finish = tokio::time::timeout(Duration::from_secs(60), w.finish()).await;
+    assert!(finish.is_err());
+    assert!(Arc::ptr_eq(&w.pod, &next));
+    assert_eq!(w.status_pod().status.phase, "Succeeded");
+    assert!(w.st.status_pod.is_none());
+    assert!(!w.sh.status.delivered("uid-1"), "delivery still owed");
+}

@@ -29,7 +29,7 @@ pub struct HistoryBudget {
     /// History younger than this is kept past the soft caps (`--history-min-age`,
     /// default `75s`; capped at `--compaction-retention` while compaction runs).
     pub min_age: Duration,
-    /// Soft byte cap in MiB (`--history-soft-mib`, default `64`).
+    /// Soft byte cap in MiB (`--history-soft-mib`, default `8`).
     pub soft_mib: usize,
     /// Soft revision cap (`--history-soft-events`, default `65536`).
     pub soft_events: usize,
@@ -250,7 +250,8 @@ mod tests {
         b.validate().unwrap();
         assert_eq!(b.mvcc(None), MvccConfig::production());
         assert_eq!(b.min_age, Duration::from_secs(75));
-        assert_eq!((b.soft_mib, b.hard_mib), (64, 512));
+        assert_eq!((b.soft_mib, b.hard_mib), (8, 512));
+        assert_eq!((b.soft_events, b.hard_events), (65_536, 1 << 20));
         // Compaction retention caps the minimum age.
         let short = b.mvcc(Some(Duration::from_millis(400)));
         assert_eq!(short.ring_min_age_ns, 400_000_000);

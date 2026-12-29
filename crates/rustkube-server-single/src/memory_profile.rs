@@ -10,7 +10,7 @@ use crate::history::HistoryBudget;
 /// Memory-footprint tuning preset (`--memory-profile <default|low>`).
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
 pub enum MemoryProfile {
-    /// Standard production sizing (2–4 Tokio workers, 64/512 MiB MVCC ring,
+    /// Standard production sizing (2–4 Tokio workers, 8/512 MiB MVCC ring,
     /// 8 MiB watch-frame cache, 32/64 MiB HA Raft log/checkpoint windows,
     /// 4 concurrent OCI layers).
     #[default]

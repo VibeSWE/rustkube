@@ -153,6 +153,7 @@ impl MvccConfig {
     /// only evicted past the hard budget (512 MiB / 1 Mi events, metered), so a
     /// watch, historical read or `continue` from a revision committed within the
     /// last 75 s never gets `410` while memory stays bounded; 256 `continue` leases.
+    /// Older deltas are kept only up to the soft budget (8 MiB / 65,536 events).
     /// F-106: history kept alive past the ring by pinned snapshots and queued
     /// watch events are each bounded at 256 MiB, WatchList initial streams at
     /// 4096 concurrent cursors.
@@ -160,7 +161,7 @@ impl MvccConfig {
     pub const fn production() -> Self {
         MvccConfig {
             ring_max_events: 65_536,
-            ring_max_bytes: 64 << 20,
+            ring_max_bytes: 8 << 20,
             watch_queue_capacity: 1024,
             pin_capacity: 256,
             pin_ttl_ns: 300 * 1_000_000_000,
