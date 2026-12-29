@@ -7,9 +7,11 @@
 
 use std::time::Instant;
 
+use bytes::Bytes;
 use rk_apiserver::ApiPipeline;
 use rk_apiserver::aggregated::AGGREGATED_JSON;
 use rk_apiserver::rest::RestReply;
+use rk_dst::block_on;
 use rk_mvcc_cacher::MvccCacher;
 use rk_store_api::KvStore;
 use rk_wire::Method;
@@ -539,6 +541,56 @@ fn custom_resource_crud_validation_and_defaults() {
     assert_eq!(code, 200, "{dc}");
     let (_, l) = get_json(&api, WIDGETS, "application/json");
     assert!(l["items"].as_array().unwrap().is_empty());
+}
+
+/// The stored bytes of the only custom resource.
+fn stored_widget(api: &ApiPipeline<MvccCacher>) -> Bytes {
+    let page = block_on(api.store().list_page(b"/registry/", None, 0, None)).unwrap();
+    let mut found = page
+        .entries
+        .into_iter()
+        .filter(|e| e.key.windows(9).any(|w| w == b"/widgets/"));
+    let value = found.next().expect("a stored widget").value;
+    assert!(found.next().is_none(), "exactly one widget");
+    value
+}
+
+/// The store keeps the written buffer for the life of the object, so it must
+/// not carry the encoder's `Vec` growth slack (up to the object's own size).
+#[test]
+fn stored_custom_resources_carry_no_spare_capacity() {
+    for n in [10_usize, 300, 1_000, 2_500, 9_000] {
+        let api = api();
+        create_crd(&api);
+        let one = format!("{WIDGETS}/w");
+        let mut stored = Vec::new();
+        let mut write = |method: Method, url: &str, body: &Value| {
+            let (code, b) = json_of(call(&api, method, url, body));
+            assert!(code == 200 || code == 201, "{method:?} {url}: {code} {b}");
+            stored.push((format!("{method:?} {url}"), stored_widget(&api)));
+            b
+        };
+
+        let mut w = widget("w", 3);
+        w["metadata"]["finalizers"] = json!(["example.com/hold"]);
+        w["spec"]["color"] = json!("b".repeat(n));
+        let mut cur = write(Method::Post, WIDGETS, &w);
+        cur["spec"]["size"] = json!(4);
+        let mut cur = write(Method::Put, &one, &cur);
+        cur["status"] = json!({"phase": "Ready"});
+        write(Method::Put, &format!("{one}/status"), &cur);
+        // The finalizer turns this into a metadata-only write.
+        write(Method::Delete, &one, &Value::Null);
+
+        // Only a sole owner can see the backing buffer's capacity.
+        drop(api);
+        assert_eq!(stored.len(), 4);
+        for (op, value) in stored {
+            let len = value.len();
+            let buf = value.try_into_mut().expect("the store is gone");
+            assert_eq!(buf.capacity(), len, "{op} with a {n} byte field");
+        }
+    }
 }
 
 #[test]
