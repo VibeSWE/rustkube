@@ -27,18 +27,25 @@
   "crash-powerloss": {
    "title": "Crash durability, weekly",
    "passed": true,
-   "date": "2026-12-22T22:43:04Z",
-   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141357085",
+   "date": "2026-12-29T17:24:56Z",
+   "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791",
    "profile": "gate",
    "facts": [
-    "1,500 SIGKILLs, 1,015 of them with writes in flight",
-    "1,128,458 acknowledged writes, 0 lost"
+    "30 SIGKILLs, 21 of them with writes in flight",
+    "33,091 acknowledged writes, 0 lost"
    ],
    "limits": [
+    "short run: the 1000-crash target needs a manual dispatch",
     "simulated pods: container re-adoption and network clean-up are not covered here"
    ],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-29T17:24:56Z",
+     "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791"
+    },
     {
      "passed": true,
      "date": "2026-12-22T22:43:04Z",
@@ -56,15 +63,21 @@
   "raft-crash-rig": {
    "title": "Kill at every durable syscall, power loss at every flush",
    "passed": true,
-   "date": "2026-12-22T19:17:32Z",
-   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "date": "2026-12-29T17:24:56Z",
+   "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791",
    "profile": "gate",
    "facts": [
     "4 of 4 crash tests passed on ext4, xfs (Linux 7.0.0-1024-azure)"
    ],
    "limits": [],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-29T17:24:56Z",
+     "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791"
+    },
     {
      "passed": true,
      "date": "2026-12-22T19:17:32Z",
@@ -75,18 +88,25 @@
   },
   "etcd-robustness": {
    "title": "etcd robustness suite, three voters",
-   "passed": false,
-   "date": "2026-12-22T19:17:32Z",
-   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "passed": true,
+   "date": "2026-12-29T17:24:56Z",
+   "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791",
    "profile": "gate",
    "facts": [
-    "99 of 100 seeded cluster runs passed etcd's linearizability, watch and serializable checks",
+    "100 of 100 seeded cluster runs passed etcd's linearizability, watch and serializable checks",
     "100 faults injected (BlackholePeerNetwork, BlackholeUntilSnapshot, DelayPeerNetwork, DropPeerNetwork, Kill, NetworkPartitionLeader, SlowDiskFsync)",
-    "164,397 key-value operations, 1,690,022 watch events"
+    "262,814 key-value operations, 3,266,824 watch events",
+    "0 slow tries repeated (etcd needs 100 requests/s before the fault to trust a run)"
    ],
    "limits": [],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-29T17:24:56Z",
+     "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791"
+    },
     {
      "passed": false,
      "date": "2026-12-22T19:17:32Z",
@@ -98,17 +118,23 @@
   "raft-dst": {
    "title": "Deterministic simulation of Raft",
    "passed": true,
-   "date": "2026-12-22T19:17:32Z",
-   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "date": "2026-12-29T17:24:56Z",
+   "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791",
    "profile": "gate",
    "facts": [
-    "51,303 fresh seeds, 307,818 simulated seconds, 0 failed",
-    "81,855,029 acknowledged operations, 2,775,277 elections, 2,179,687 faults",
+    "38,471 fresh seeds, 230,826 simulated seconds, 0 failed",
+    "61,331,941 acknowledged operations, 2,073,096 elections, 1,634,401 faults",
     "planted bugs caught: 4 (LyingDisk, DoubleVote, StaleLogVote, UnfencedLease)"
    ],
    "limits": [],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-29T17:24:56Z",
+     "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791"
+    },
     {
      "passed": true,
      "date": "2026-12-22T19:17:32Z",
@@ -120,18 +146,24 @@
   "linearizability": {
    "title": "API linearizability and watch order",
    "passed": true,
-   "date": "2026-12-22T19:17:32Z",
-   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "date": "2026-12-29T17:24:56Z",
+   "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791",
    "profile": "gate",
    "facts": [
     "10 of 10 rounds passed (30 histories: JSON, protobuf, mixed)",
-    "12,060 operations and 10,992 watch events checked"
+    "12,060 operations and 10,356 watch events checked"
    ],
    "limits": [
     "single server: the multi-voter histories are etcd-robustness and raft-dst"
    ],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-29T17:24:56Z",
+     "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791"
+    },
     {
      "passed": true,
      "date": "2026-12-22T19:17:32Z",
@@ -143,17 +175,23 @@
   "ha-chaos": {
    "title": "Three-voter chaos",
    "passed": true,
-   "date": "2026-12-22T19:17:32Z",
-   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "date": "2026-12-29T17:24:56Z",
+   "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791",
    "profile": "gate",
    "facts": [
     "faults: leader-kill, process-stall, leader-stall, disk-stall, partition, lease-fencing",
-    "17,039 acknowledged writes, 0 lost",
+    "26,967 acknowledged writes, 0 lost",
     "terms with two leaders: 0"
    ],
    "limits": [],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-29T17:24:56Z",
+     "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791"
+    },
     {
      "passed": true,
      "date": "2026-12-22T19:17:32Z",
@@ -165,17 +203,23 @@
   "three-node-ha": {
    "title": "Three-voter upgrade and failover",
    "passed": true,
-   "date": "2026-12-22T19:17:32Z",
-   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "date": "2026-12-29T17:24:56Z",
+   "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791",
    "profile": "gate",
    "facts": [
-    "leader killed: new leader after 2.59 s",
-    "434 acknowledged writes, identical on all voters: True",
-    "rolling restart and kill: 782 API calls succeeded, 0 failed, 1 needed a retry"
+    "leader killed: new leader after 3.05 s",
+    "284 acknowledged writes, identical on all voters: True",
+    "rolling restart and kill: 489 API calls succeeded, 1 failed, 3 needed a retry"
    ],
    "limits": [],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-29T17:24:56Z",
+     "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791"
+    },
     {
      "passed": true,
      "date": "2026-12-22T19:17:32Z",
@@ -187,16 +231,22 @@
   "leader-kills": {
    "title": "20 leader kills",
    "passed": true,
-   "date": "2026-12-22T19:17:32Z",
-   "commit": "ea83bccfa530e79a4a1a717277c2002c3fb239fd",
-   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/51141324214",
+   "date": "2026-12-29T17:24:56Z",
+   "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+   "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791",
    "profile": "gate",
    "facts": [
-    "20 leader kills: failover p50 2.425 s, slowest 3.528 s (budget 5.0 s)",
-    "2,326 API calls succeeded, 0 failed, 26 needed a retry"
+    "20 leader kills: failover p50 2.277 s, slowest 3.083 s (budget 5.0 s)",
+    "2,454 API calls succeeded, 0 failed, 20 needed a retry"
    ],
    "limits": [],
    "history": [
+    {
+     "passed": true,
+     "date": "2026-12-29T17:24:56Z",
+     "commit": "b167daf3251a6ab2fa47b36d2213a0a40d0b6819",
+     "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/52569468791"
+    },
     {
      "passed": true,
      "date": "2026-12-22T19:17:32Z",
@@ -206,5 +256,5 @@
    ]
   }
  },
- "updated": "2026-12-22T22:43:04Z"
+ "updated": "2026-12-29T17:24:56Z"
 }

@@ -8,71 +8,71 @@
   },
   "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
   "checks": {
-    "acked_writes": 434,
+    "acked_writes": 284,
     "agent_joined_via": {
       "follower": true,
-      "voter": 2
+      "voter": 1
     },
     "ambiguous_writes": 0,
     "baseline": {
       "failed": 0,
       "failures": [],
-      "max_gap_s": 0.119,
-      "ok": 136
+      "max_gap_s": 0.361,
+      "ok": 90
     },
     "discovery_and_agent_on_all_voters": true,
-    "initial_leader": 1,
+    "initial_leader": 3,
     "integrity": {
       "identical_on_all_voters": true,
-      "objects_per_voter": 434
+      "objects_per_voter": 284
     },
     "lease_holders": {
       "kube-controller-manager": "node-3-cp-3",
       "kube-scheduler": "node-3-cp-3"
     },
-    "raft_samples": 812,
+    "raft_samples": 875,
     "rolling": {
       "api": {
         "failed": 0,
         "failures": [],
-        "max_gap_s": 0.136,
-        "ok": 304
+        "max_gap_s": 0.319,
+        "ok": 194
       },
       "kubectl": {
         "failed": 0,
         "failures": [],
-        "max_gap_s": 0.451,
-        "ok": 36
+        "max_gap_s": 0.717,
+        "ok": 32
       },
       "voters": [
         {
           "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
           "binary_before": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
           "exit_code": 0,
-          "ready_s": 0.203,
+          "ready_s": 0.303,
           "rejoined": {
-            "applied": 372,
-            "commit": 372,
+            "applied": 339,
+            "commit": 339,
             "role": "follower",
             "term": 1
           },
-          "stop_s": 0.032,
-          "voter": 2,
+          "stop_s": 0.114,
+          "voter": 1,
           "was_leader": false
         },
         {
           "binary": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
           "binary_before": "/home/runner/work/_temp/rk/bin/rustkube-server-single",
           "exit_code": 0,
-          "ready_s": 0.204,
+          "ready_s": 0.203,
           "rejoined": {
-            "applied": 437,
-            "commit": 437,
+            "applied": 383,
+            "commit": 383,
             "role": "follower",
             "term": 1
           },
-          "stop_s": 0.032,
-          "voter": 3,
+          "stop_s": 0.063,
+          "voter": 2,
           "was_leader": false
         },
         {
@@ -82,19 +82,19 @@
           "handoff": {
             "graceful_transfer_expected": true,
             "graceful_transfer_logged": true,
-            "new_leader": 2,
-            "seconds": 0.034,
+            "new_leader": 1,
+            "seconds": 0.049,
             "term": 2
           },
-          "ready_s": 0.203,
+          "ready_s": 0.403,
           "rejoined": {
-            "applied": 511,
-            "commit": 511,
+            "applied": 441,
+            "commit": 441,
             "role": "follower",
             "term": 2
           },
-          "stop_s": 0.248,
-          "voter": 1,
+          "stop_s": 0.263,
+          "voter": 3,
           "was_leader": true
         }
       ]
@@ -103,46 +103,46 @@
       "api": {
         "failed": 0,
         "failures": [],
-        "max_gap_s": 2.621,
-        "ok": 256
+        "max_gap_s": 3.067,
+        "ok": 162
       },
-      "failover_s": 2.59,
-      "killed": 2,
+      "failover_s": 3.05,
+      "killed": 1,
       "kubectl": {
         "failed": 0,
         "failures": [],
-        "max_gap_s": 3.436,
+        "max_gap_s": 4.042,
         "ok": 26
       },
       "new_leader": 3,
-      "rejoin_ready_s": 0.204,
+      "rejoin_ready_s": 0.404,
       "term": 3
     },
     "totals": {
       "api": {
-        "failed": 0,
-        "failures": [],
-        "max_gap_s": 281.974,
-        "ok": 782,
-        "retries": 1
-      },
-      "kubectl": {
         "failed": 1,
         "failures": [
           {
-            "detail": "probe-kubectl-00043: ",
-            "kind": "kubectl-read",
-            "t": 300.63
+            "detail": "probe-api-000245: ",
+            "kind": "api-read",
+            "t": 60.467
           }
         ],
-        "max_gap_s": 282.232,
-        "ok": 85,
+        "max_gap_s": 40.735,
+        "ok": 489,
+        "retries": 3
+      },
+      "kubectl": {
+        "failed": 0,
+        "failures": [],
+        "max_gap_s": 40.97,
+        "ok": 78,
         "retries": 1
       }
     }
   },
   "gate": "three-node-ha",
-  "kubectl": "/home/runner/.cache/rustkube/kubectl-skew-harness/kubectl/v1.37.3/kubectl",
+  "kubectl": "/home/runner/.cache/rustkube/kubectl-skew-harness/kubectl/v1.37.4/kubectl",
   "ok": true,
   "shutdown": {
     "1": {
