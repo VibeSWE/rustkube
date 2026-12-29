@@ -170,8 +170,9 @@ impl<E: KubeletEnv> Worker<E> {
         if self.is_deleting() || self.st.terminal || self.st.starts_blocked {
             return Ok(false);
         }
+        let eff_status = self.effective_status();
         let active = self.st.restarting_all
-            || condition_active(&self.status_pod().status)
+            || condition_active(eff_status.as_deref().unwrap_or(&self.pod.status))
             || has_trigger(&self.pod, groups, |name| {
                 self.st.journal.get(name).is_some_and(|e| e.decided)
             });

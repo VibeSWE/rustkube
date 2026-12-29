@@ -343,6 +343,10 @@ fn attach_from_fds(has_stdin: bool, tty: bool, fds: Vec<OwnedFd>) -> io::Result<
     })
 }
 
+/// Capacity threshold above which idle pooled client frame/scratch buffers are
+/// released back to the allocator ([`Client::release_idle_buffers`]).
+const IDLE_BUF_CAP: usize = 8 * 1024;
+
 impl Client {
     /// Connects to `<run_dir>/rt.sock` within [`transport::CONNECT_TIMEOUT`]
     /// (10 s default receive timeout, 10 s send timeout).
@@ -398,6 +402,30 @@ impl Client {
     pub const fn proto_version(&self) -> u8 {
         self.proto
     }
+
+    /// Drops oversized receive/scratch buffers before parking this connection
+    /// in an idle pool so idle UDS connections do not pin 128 KiB+ of zero-filled
+    /// `MAX_FRAME` pages in resident RSS.
+    pub fn release_idle_buffers(&mut self) {
+        release_idle_buf_pair(&mut self.buf, &mut self.scratch);
+    }
+}
+
+/// Clears `buf` and `scratch`, releasing their backing allocations whenever
+/// capacity exceeds `8 KiB` so parked UDS connections do not retain 128 KiB+
+/// frame buffers while idle.
+pub fn release_idle_buf_pair(buf: &mut Vec<u8>, scratch: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > IDLE_BUF_CAP {
+        *buf = Vec::new();
+    }
+    scratch.clear();
+    if scratch.capacity() > IDLE_BUF_CAP {
+        *scratch = Vec::new();
+    }
+}
+
+impl Client {
 
     fn reconnect(&mut self) -> io::Result<()> {
         let Some(path) = self.path.as_deref() else {
@@ -2698,6 +2726,31 @@ mod tests {
         let mut client = Client::connect(&sock).unwrap();
         client.probe_exec_owned().unwrap();
         assert!(client.legacy_exec);
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    #[test]
+    fn release_idle_buffers_drops_oversized_frame_buffers() {
+        let (sock, srv) = scripted_rt("idle-bufs", vec![(1, 100)], |_, req| serve_lists(req));
+        let mut client = Client::connect(&sock).unwrap();
+        // Calling a normal RPC grows `buf` to `MAX_FRAME` (128 KiB).
+        let _ = client.list_sandboxes().unwrap();
+        assert!(client.buf.capacity() > IDLE_BUF_CAP);
+        client.scratch.resize(64 * 1024, 0);
+        assert!(client.scratch.capacity() > IDLE_BUF_CAP);
+
+        client.release_idle_buffers();
+        assert_eq!(client.buf.capacity(), 0);
+        assert_eq!(client.scratch.capacity(), 0);
+
+        // Small reusable buffers (<= IDLE_BUF_CAP) are cleared without dropping.
+        client.buf.reserve(1024);
+        client.buf.extend_from_slice(&[1, 2, 3]);
+        client.release_idle_buffers();
+        assert!(client.buf.is_empty());
+        assert!(client.buf.capacity() >= 1024);
+
         drop(client);
         srv.join().unwrap();
     }

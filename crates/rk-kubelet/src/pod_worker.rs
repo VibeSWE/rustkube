@@ -493,8 +493,11 @@ fn published_last_state(
 /// `lastState.terminated` of container `name`, now running as `id`, taken
 /// from its previous status — that status's own termination when it named
 /// another container, else its `lastState`.
-fn carried_last_state(pod: &v1::Pod, name: &str, id: &str) -> Option<v1::ContainerStateTerminated> {
-    let s = &pod.status;
+fn carried_last_state(
+    s: &v1::PodStatus,
+    name: &str,
+    id: &str,
+) -> Option<v1::ContainerStateTerminated> {
     let ps = s
         .init_container_statuses
         .iter()
@@ -1178,9 +1181,6 @@ struct PodState {
     /// F-330 r3: the eviction checkpoint is released once the terminal
     /// status is delivered ([`Worker::finish`]).
     eviction_ckpt_deferred: bool,
-    /// [`Worker::status_pod`] cache: (pod it was derived from, local status
-    /// version, derived pod).
-    status_pod: Option<(Arc<PodObj>, u64, Arc<PodObj>)>,
     failed: Option<(String, String)>,
     terminal: bool,
     /// The API already recorded a terminal phase when this worker started:
@@ -1345,6 +1345,13 @@ impl PodState {
     /// `recorded_terminal`) that `finish()` still needs.
     fn clear_for_finish(&mut self) {
         self.clear_for_cleanup();
+        self.journal = BTreeMap::new();
+        self.held_reported = HashSet::new();
+        self.wiped = HashSet::new();
+        self.container_retry = HashMap::new();
+        self.confinement_pending = HashSet::new();
+        self.confinement_failed = HashMap::new();
+        self.confinement_tries = HashMap::new();
         self.status_memo = PodStatusMemo::default();
         self.runtime_handler = None;
         self.pod_ips = Vec::new();
@@ -1992,6 +1999,28 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Waits purely for an informer update, explicit wake, or kubelet shutdown
+    /// (no periodic timer — used by settled `Retained` completed pods).
+    async fn wait_event(&mut self) -> bool {
+        if self.shutting_down() {
+            return false;
+        }
+        let woke = tokio::select! {
+            r = self.rx.changed() => Some(r.is_err()),
+            () = self.wake.notified() => Some(false),
+            _ = self.shutdown.changed() => None,
+        };
+        match woke {
+            None => false,
+            Some(closed) => {
+                if closed {
+                    self.removed = true;
+                }
+                !self.shutting_down()
+            }
+        }
+    }
+
     /// Waits while the orphan sweep is tearing down state of this UID.
     async fn wait_not_reaping(&mut self) -> bool {
         loop {
@@ -2126,8 +2155,11 @@ impl<E: KubeletEnv> Worker<E> {
         // Readiness delivery must not delay the kill or its shutdown
         // budget. The status manager already has the last observation.
         if self.is_deleting() && self.st.failed.is_none() {
-            let pod = self.status_pod();
-            if let Some(status) = crate::status::graceful_deletion_status(&pod) {
+            let eff = self.effective_status();
+            let prev_st = eff.as_deref().unwrap_or(&self.pod.status);
+            if let Some(status) =
+                crate::status::graceful_deletion_status_for(self.pod.metadata.generation, prev_st)
+            {
                 self.record_status(&status, false);
             }
         }
@@ -8306,8 +8338,9 @@ impl<E: KubeletEnv> Worker<E> {
             && !self.st.wiped.contains(&c.name)
         {
             if let Some(cur) = inc.current.as_ref() {
-                let pod = self.status_pod();
-                last_state_carried = carried_last_state(&pod, &c.name, &cur.id);
+                let eff = self.effective_status();
+                let prev_st = eff.as_deref().unwrap_or(&self.pod.status);
+                last_state_carried = carried_last_state(prev_st, &c.name, &cur.id);
             }
         }
         (last_state_carried, quiet_previous)
@@ -8818,25 +8851,14 @@ impl<E: KubeletEnv> Worker<E> {
     /// manager when there is one — never an API snapshot or echo that may lag
     /// behind it (F330-R4-1). Cached per `(pod, local revision)`, so an
     /// unchanged pod keeps hitting the status memo.
-    fn status_pod(&mut self) -> Arc<PodObj> {
-        let rev = self.sh.status.local_revision(&self.uid);
-        if rev > 0 {
-            if let Some((base, r, derived)) = &self.st.status_pod {
-                if Arc::ptr_eq(base, &self.pod) && *r == rev {
-                    return Arc::clone(derived);
-                }
-            }
-        }
-        let Some((r, status)) = self.sh.status.status_for_generation(&self.pod.0) else {
-            return Arc::clone(&self.pod);
-        };
-        let mut pod = (*self.pod).clone();
-        pod.0.status = status;
-        let derived = Arc::new(pod);
-        if r > 0 {
-            self.st.status_pod = Some((Arc::clone(&self.pod), r, Arc::clone(&derived)));
-        }
-        derived
+    /// Latest authoritative `PodStatus` for status generation (local status
+    /// manager overlay when present, `None` when `self.pod.status` is already
+    /// authoritative), without cloning `PodObj`.
+    pub(super) fn effective_status(&self) -> Option<Arc<v1::PodStatus>> {
+        self.sh
+            .status
+            .status_for_generation(&self.pod.0)
+            .map(|(_, status)| status)
     }
 
     /// F-330 r3 (R2-4): the sandbox readiness and pod IPs a status reports.
@@ -8904,15 +8926,17 @@ impl<E: KubeletEnv> Worker<E> {
         if self.st.final_recorded {
             // The recorded final outcome stands (R3-2): never regenerated
             // from what teardown left behind.
-            if let Some((_, status)) = self.sh.status.local_status(&self.uid) {
-                return Ok(Arc::new(status));
+            if let Some((_, status)) = self.sh.status.local_status_arc(&self.uid) {
+                return Ok(status);
             }
         }
         if !self.st.adopted {
             self.capture_evidence(groups);
         }
-        let pod = self.status_pod();
-        let (sandbox_ready, pod_ips) = self.status_network(&pod.status, terminating).await;
+        let pod = Arc::clone(&self.pod);
+        let eff_status = self.effective_status();
+        let prev_status = eff_status.as_deref().unwrap_or(&pod.status);
+        let (sandbox_ready, pod_ips) = self.status_network(prev_status, terminating).await;
         let mut input = PodStatusInput {
             sandbox_ready,
             host_ip: self.sh.config.host_ip().to_owned(),
@@ -8969,7 +8993,7 @@ impl<E: KubeletEnv> Worker<E> {
             .extend(resize.into_iter().flatten().cloned());
         input.owned_conditions.extend(self.history_condition());
         if crate::status::all_containers_could_restart(&pod.spec) {
-            let phase = crate::status::compute_phase(&pod, &input);
+            let phase = crate::status::compute_phase_with_status(&pod, prev_status, &input);
             input
                 .owned_conditions
                 .push(restart_all::condition(phase, self.st.restarting_all));
@@ -8988,12 +9012,17 @@ impl<E: KubeletEnv> Worker<E> {
         if self.st.alloc.is_some() {
             input.allocated_resources = pod_requests_list(&pod);
             if pod.spec.resources.is_some() {
-                let running = crate::status::compute_phase(&pod, &input) == "Running";
+                let running =
+                    crate::status::compute_phase_with_status(&pod, prev_status, &input)
+                        == "Running";
                 input.resources = self.pod_status_resources(&pod, running);
             }
         }
         let now = self.sh.deps.clock.now();
-        let status = self.st.status_memo.compute(&pod, input, now);
+        let status = self
+            .st
+            .status_memo
+            .compute_with_status(&pod, eff_status.as_ref(), input, now);
         if is_terminal_phase(&status.phase) {
             self.st.starts_blocked = true;
         }
@@ -9681,8 +9710,10 @@ impl<E: KubeletEnv> Worker<E> {
                             .await;
                     }
                 }
-            }
-            if !self.wait(self.sh.config.pod_resync).await {
+                if !self.wait(self.sh.config.pod_resync).await {
+                    return;
+                }
+            } else if !self.wait_event().await {
                 return;
             }
         }

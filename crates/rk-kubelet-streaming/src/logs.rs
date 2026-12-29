@@ -41,7 +41,10 @@ pub const DEFAULT_MAX_TAIL_BYTES: usize = 4 * 1024 * 1024;
 /// probes.
 pub const BATCH_BYTES: usize = 64 * 1024;
 /// Bounded channel capacity between the log reader and the HTTP response body.
-const STREAM_CHANNEL_CAP: usize = 32;
+/// Keeps per-stream in-flight backlog bounded to `8 * BATCH_BYTES = 512 KiB`
+/// instead of `2 MiB` under slow log followers.
+const STREAM_CHANNEL_CAP: usize = 8;
+const _: () = assert!(STREAM_CHANNEL_CAP * BATCH_BYTES <= 512 * 1024);
 /// Length of the head/tail byte fingerprints used to detect same-length/longer in-place
 /// copytruncate overwrites on an unchanged inode.
 const FINGERPRINT_LEN: usize = 64;

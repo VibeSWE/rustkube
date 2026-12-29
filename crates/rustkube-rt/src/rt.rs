@@ -140,7 +140,7 @@ pub struct RtConfig {
     pub allow_uids: Vec<u32>,
     /// CRI log rotation (`--max-log-size`, `--max-log-files`).
     pub rotation: RotationPolicy,
-    /// Journal limits (`--journal-max-bytes`, `--ring-events`).
+    /// Journal limits (`--journal-max-bytes`, `--ring-events`, `--ring-bytes`).
     pub journal: JournalLimits,
     /// Force the `< 6.15` path (`--exit-info fallback`).
     pub force_fallback: bool,
@@ -253,6 +253,10 @@ impl RtConfig {
             "--ring-events" => {
                 self.journal.ring_events =
                     usize::try_from(n("bad --ring-events")?).map_err(|_err| bad("ring"))?;
+            }
+            "--ring-bytes" => {
+                self.journal.ring_bytes =
+                    usize::try_from(n("bad --ring-bytes")?).map_err(|_err| bad("ring-bytes"))?;
             }
             "--exit-info" => {
                 self.force_fallback = match s.as_str() {

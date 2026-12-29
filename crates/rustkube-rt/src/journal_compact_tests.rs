@@ -227,3 +227,29 @@ fn compact_poisoned_pre_and_post_rename_errors() {
     drop(reopened);
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn parse_accepts_ring_bytes_override() {
+    let cfg = crate::rt::RtConfig::parse(
+        [
+            "--anchor",
+            "a1",
+            "--run-dir",
+            "/run/rk-test",
+            "--ring-events",
+            "1024",
+            "--ring-bytes",
+            "524288",
+            "--journal-max-bytes",
+            "4194304",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(cfg.journal.ring_events, 1024);
+    assert_eq!(cfg.journal.ring_bytes, 524_288);
+    assert_eq!(cfg.journal.max_bytes, 4_194_304);
+}

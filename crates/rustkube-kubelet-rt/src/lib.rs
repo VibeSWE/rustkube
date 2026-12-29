@@ -2963,6 +2963,7 @@ impl Inner {
             };
         }
         if !matches!(&res, Err(e) if is_transport(e)) {
+            rustkube_rt::client::release_idle_buf_pair(&mut conn.buf, &mut conn.scratch);
             let mut pool = lock(&self.async_pool);
             if pool.len() < POOL_MAX {
                 pool.push(conn);
@@ -3000,6 +3001,7 @@ impl Inner {
         let reusable = !matches!(&r, Err(e) if is_transport(e));
         let reset = timeout == REQUEST_TIMEOUT || client.set_timeout(Some(REQUEST_TIMEOUT)).is_ok();
         if reusable && reset {
+            client.release_idle_buffers();
             let mut pool = lock(&self.pool);
             if pool.len() < POOL_MAX {
                 pool.push(client);
