@@ -9012,9 +9012,8 @@ impl<E: KubeletEnv> Worker<E> {
         if self.st.alloc.is_some() {
             input.allocated_resources = pod_requests_list(&pod);
             if pod.spec.resources.is_some() {
-                let running =
-                    crate::status::compute_phase_with_status(&pod, prev_status, &input)
-                        == "Running";
+                let running = crate::status::compute_phase_with_status(&pod, prev_status, &input)
+                    == "Running";
                 input.resources = self.pod_status_resources(&pod, running);
             }
         }

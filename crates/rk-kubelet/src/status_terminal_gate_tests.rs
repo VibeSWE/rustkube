@@ -311,8 +311,10 @@ fn local_and_observed_share_single_pod_status_arc() {
     p.metadata.namespace = "default".to_owned();
     p.metadata.name = "p1".to_owned();
     let pod = Arc::new(crate::api::Typed(p));
-    let mut st = v1::PodStatus::default();
-    st.phase = "Running".to_owned();
+    let st = v1::PodStatus {
+        phase: "Running".to_owned(),
+        ..Default::default()
+    };
     assert!(sm.set_pod_status(&pod, &st, false));
 
     let (_, local_arc) = sm.local_status_arc("uid-shared").expect("local arc");

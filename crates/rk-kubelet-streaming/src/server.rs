@@ -1344,18 +1344,23 @@ async fn handle_container_logs(
         }
         compress::Negotiation::Identity | compress::Negotiation::Compress { .. } => {}
     }
-    let Some((tail_permit, effective_tail)) = state
-        .tail_budget
-        .acquire_for_opts(&opts, state.limits.max_tail_bytes, &state.shutdown)
-        .await
+    let (tb, max) = (&state.tail_budget, state.limits.max_tail_bytes);
+    let Some((tail_permit, max_tail)) = tb.acquire_for_opts(&opts, max, &state.shutdown).await
     else {
         return body::text(StatusCode::SERVICE_UNAVAILABLE, "kubelet shutting down\n");
     };
     let (follow, tasks) = (opts.follow, Arc::clone(&state.tasks));
     match logs::prepare_log_stream(
-        Arc::clone(&state.backend), target, opts, effective_tail,
-        state.limits.log_poll_interval, state.shutdown.clone(), (permit, tail_permit),
-    ).await {
+        Arc::clone(&state.backend),
+        target,
+        opts,
+        max_tail,
+        state.limits.log_poll_interval,
+        state.shutdown.clone(),
+        (permit, tail_permit),
+    )
+    .await
+    {
         Ok((rx, complete, driver)) => {
             tasks.spawn(driver);
             if !follow {

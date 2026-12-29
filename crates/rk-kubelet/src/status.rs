@@ -804,12 +804,7 @@ impl<'a> Previous<'a> {
         Self::find(pod, &status.init_container_statuses, v)
     }
 
-    fn app(
-        pod: &v1::Pod,
-        status: &'a v1::PodStatus,
-        v: &ContainerView,
-        terminating: bool,
-    ) -> Self {
+    fn app(pod: &v1::Pod, status: &'a v1::PodStatus, v: &ContainerView, terminating: bool) -> Self {
         Self {
             terminating,
             ..Self::find(pod, &status.container_statuses, v)
@@ -1526,7 +1521,13 @@ fn compute_pod_status_tracked(
     let ephemeral_statuses: Vec<v1::ContainerStatus> = input
         .ephemeral
         .iter()
-        .map(|v| container_status(v, "PodInitializing", Previous::ephemeral(pod, prev_status, v)))
+        .map(|v| {
+            container_status(
+                v,
+                "PodInitializing",
+                Previous::ephemeral(pod, prev_status, v),
+            )
+        })
         .collect();
 
     let mut clock_read = false;
@@ -1657,12 +1658,12 @@ impl PodStatusMemo {
         input: PodStatusInput,
         now: SystemTime,
     ) -> Arc<v1::PodStatus> {
-        let same_prev = |a: &Option<Arc<v1::PodStatus>>, b: Option<&Arc<v1::PodStatus>>| match (a, b)
-        {
-            (None, None) => true,
-            (Some(x), Some(y)) => Arc::ptr_eq(x, y),
-            _ => false,
-        };
+        let same_prev =
+            |a: &Option<Arc<v1::PodStatus>>, b: Option<&Arc<v1::PodStatus>>| match (a, b) {
+                (None, None) => true,
+                (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                _ => false,
+            };
         let hit = self.last.as_ref().filter(|e| {
             Arc::ptr_eq(&e.pod, pod)
                 && same_prev(&e.prev_status, prev_status)

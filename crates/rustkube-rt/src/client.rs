@@ -426,7 +426,6 @@ pub fn release_idle_buf_pair(buf: &mut Vec<u8>, scratch: &mut Vec<u8>) {
 }
 
 impl Client {
-
     fn reconnect(&mut self) -> io::Result<()> {
         let Some(path) = self.path.as_deref() else {
             return Err(io::Error::new(

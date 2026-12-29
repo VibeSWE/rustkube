@@ -109,8 +109,8 @@ pub(crate) fn find_reverse_tail_start(file: &File, file_len: u64, keep: usize) -
     let mut f_seen: usize = 0;
 
     while cursor > 0 {
-        let to_read = usize::try_from(cursor.min(REVERSE_CHUNK_BYTES as u64))
-            .unwrap_or(REVERSE_CHUNK_BYTES);
+        let to_read =
+            usize::try_from(cursor.min(REVERSE_CHUNK_BYTES as u64)).unwrap_or(REVERSE_CHUNK_BYTES);
         let chunk_start = cursor.saturating_sub(to_read as u64);
         let Some(dst) = buf.get_mut(..to_read) else {
             return Ok(0);
@@ -240,7 +240,10 @@ mod tests {
             budget.acquire_for_opts(&opts, 1024 * 1024, &rx),
         )
         .await;
-        assert!(blocked.is_err(), "third concurrent tail must wait on budget");
+        assert!(
+            blocked.is_err(),
+            "third concurrent tail must wait on budget"
+        );
 
         drop(p1);
         let (p3, eff3) = budget
@@ -289,7 +292,9 @@ mod tests {
             "reverse seek should skip the >128 KiB prefix (got start={start}, len={file_len})"
         );
 
-        let target = ConfinedLogTarget::new(dir.path().to_path_buf(), Vec::new(), "0.log".to_owned()).unwrap();
+        let target =
+            ConfinedLogTarget::new(dir.path().to_path_buf(), Vec::new(), "0.log".to_owned())
+                .unwrap();
         let opts = LogOptions {
             tail_lines: Some(2),
             ..LogOptions::default()
@@ -313,7 +318,11 @@ mod tests {
         let plain = dir.path().join("plain.log");
         let mut f = File::create(&plain).unwrap();
         for i in 0..3000u32 {
-            writeln!(f, "plain non-cri log line number {i:05} padding padding padding").unwrap();
+            writeln!(
+                f,
+                "plain non-cri log line number {i:05} padding padding padding"
+            )
+            .unwrap();
         }
         f.flush().unwrap();
         let rd = File::open(&plain).unwrap();

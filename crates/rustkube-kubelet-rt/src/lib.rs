@@ -807,15 +807,8 @@ pub const STOP_SLACK: Duration = Duration::from_secs(30);
 pub const EXEC_OUTPUT_CAP: u64 = 10 * 1024;
 /// Idle connections kept in the request pool.
 pub const POOL_MAX: usize = 8;
-/// Keeps one warm LIFO connection and drops oversized (> 8 KiB) buffers on burst peers.
-fn pool_return<T>(pool: &Mutex<Vec<T>>, mut item: T, release: fn(&mut T)) {
-    let mut g = lock(pool);
-    if g.is_empty() { g.push(item); } else if g.len() < POOL_MAX {
-        release(&mut item);
-        let top = g.len() - 1;
-        g.push(item); g.swap(top, top + 1);
-    }
-}
+mod pool;
+use pool::pool_return;
 /// Event-thread receive timeout (bounds shutdown latency).
 const EVENT_POLL: Duration = Duration::from_secs(1);
 /// Delay between event-stream reconnect attempts.
@@ -4148,7 +4141,10 @@ impl Inner {
                     "event window lost",
                 ));
             }
-            let Some(ev) = ev else { c.release_idle_buffers(); continue; };
+            let Some(ev) = ev else {
+                c.release_idle_buffers();
+                continue;
+            };
             if let Some(out) = map_event(&ev.kind, owners) {
                 if tx.blocking_send(out).is_err() {
                     return Ok(());

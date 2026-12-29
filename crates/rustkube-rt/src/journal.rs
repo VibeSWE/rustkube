@@ -265,7 +265,6 @@ fn compact_exited_spec(spec: &mut ContainerSpec) {
 }
 
 impl State {
-
     /// F-293: why `id`'s journal record could not be fully read, if so.
     #[must_use]
     pub fn container_unreadable(&self, id: &ContainerId) -> Option<&'static str> {
