@@ -5,15 +5,20 @@
 //!   its purge delay (1 s) elapses on subsequent allocator activity or on
 //!   [`trim_heap`] (`mi_collect(true)`). Because `mimalloc` does not spawn a
 //!   background purge thread, [`spawn_periodic_heap_trim`] runs a lightweight
-//!   adaptive RSS-gated check every [`PERIODIC_TRIM_INTERVAL`] (15 s) that
-//!   invokes `mi_collect(true)` only after a transient burst has settled,
-//!   reclaiming idle RSS without interrupting active request bursts.
+//!   adaptive check every [`PERIODIC_TRIM_INTERVAL`] (15 s) that invokes
+//!   `mi_collect(true)` once when startup has settled and afterwards only when a
+//!   transient burst has settled, reclaiming idle RSS without interrupting
+//!   active request bursts.
 //! * **System-allocator fallback (`--no-default-features` on Linux/glibc):**
 //!   GNU `glibc`'s `ptmalloc2` retains freed small/medium allocations inside
 //!   per-arena bins unless `malloc_trim(0)` is called. The same adaptive
-//!   RSS-gated state machine replaces blind 5 s arena-lock sweeps so
-//!   `malloc_trim(0)` runs only when RSS grew materially above the settled
+//!   state machine replaces blind 5 s arena-lock sweeps so `malloc_trim(0)`
+//!   runs only after startup and when memory grew materially above the settled
 //!   baseline and stabilized (or crossed the high-water force threshold).
+//!
+//! The gate samples anonymous memory only. Executable pages refault right after
+//! [`trim_exe_pages`]; counting them would read as heap growth that no heap trim
+//! can reclaim.
 
 use std::time::Duration;
 
@@ -22,96 +27,110 @@ use std::time::Duration;
 /// historical 5 s blind `malloc_trim(0)` loop).
 pub const PERIODIC_TRIM_INTERVAL: Duration = Duration::from_secs(15);
 
-/// Periodic tick index at which F-096 clean executable page release first runs
+/// Periodic tick index at which startup counts as settled: the one-time startup
+/// heap trim and the first F-096 clean executable page release run here
 /// (`2 * 15s = 30s`, matching `rustkube_anchor::trim::FIRST`).
-#[cfg(target_os = "linux")]
-const EXE_TRIM_FIRST_TICK: u64 = 2;
+#[cfg(any(test, target_os = "linux"))]
+const STARTUP_SETTLED_TICK: u64 = 2;
 
 /// Periodic tick interval between subsequent F-096 clean executable page
 /// releases (`40 * 15s = 600s`, matching `rustkube_anchor::trim::EVERY`).
 #[cfg(target_os = "linux")]
 const EXE_TRIM_EVERY_TICKS: u64 = 40;
 
-/// Minimum RSS growth above the settled baseline before adaptive trimming
-/// considers calling [`trim_heap`] (4 MiB).
+/// Minimum anonymous-memory growth above the settled baseline before adaptive
+/// trimming considers calling [`trim_heap`] (4 MiB).
 #[cfg(any(test, target_os = "linux"))]
-const TRIM_RSS_DELTA_BYTES: u64 = 4 * 1024 * 1024;
+const TRIM_ANON_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 
-/// RSS growth above the settled baseline that forces a trim even if RSS was
-/// still rising on the previous tick (32 MiB).
+/// Anonymous-memory growth above the settled baseline that forces a trim even if
+/// it was still rising on the previous tick (32 MiB).
 #[cfg(any(test, target_os = "linux"))]
 const TRIM_FORCE_DELTA_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Adaptive RSS-gated decision state for periodic heap trimming.
+/// Adaptive decision state for periodic heap trimming, fed with anonymous
+/// resident bytes.
 ///
-/// Skips trimming while the process is idle/steady or mid-burst, firing once
-/// RSS stabilizes above the settled baseline (or exceeds the force cap).
+/// Fires once at [`STARTUP_SETTLED_TICK`]: the first sample is taken while memory
+/// freed by startup is still resident, so without that trim the baseline would
+/// hide it for good. Afterwards skips trimming while the process is idle/steady
+/// or mid-burst, firing once memory stabilizes above the settled baseline (or
+/// exceeds the force cap).
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 struct AdaptiveTrimState {
-    settled_rss: u64,
-    prev_rss: u64,
+    settled_anon: u64,
+    prev_anon: u64,
 }
 
 #[cfg(any(test, target_os = "linux"))]
 impl AdaptiveTrimState {
-    /// Records an observed RSS sample (in bytes) and returns `true` when
-    /// [`trim_heap`] should run on this tick.
-    fn should_trim(&mut self, rss_bytes: u64) -> bool {
-        if rss_bytes == 0 {
+    /// Records the anonymous-memory sample of periodic tick `tick` and returns
+    /// `true` when [`trim_heap`] should run on it.
+    fn due(&mut self, tick: u64, anon_bytes: u64) -> bool {
+        self.grew_and_settled(anon_bytes) || tick == STARTUP_SETTLED_TICK
+    }
+
+    /// Records a sample (in bytes) and returns `true` when it holds steady well
+    /// above the settled baseline or crossed the force cap.
+    fn grew_and_settled(&mut self, anon_bytes: u64) -> bool {
+        if anon_bytes == 0 {
             return false;
         }
-        if self.settled_rss == 0 || rss_bytes < self.settled_rss {
-            self.settled_rss = rss_bytes;
-            self.prev_rss = rss_bytes;
+        if self.settled_anon == 0 || anon_bytes < self.settled_anon {
+            self.settled_anon = anon_bytes;
+            self.prev_anon = anon_bytes;
             return false;
         }
-        let growth = rss_bytes.saturating_sub(self.settled_rss);
-        let prev = self.prev_rss;
-        self.prev_rss = rss_bytes;
-        if growth < TRIM_RSS_DELTA_BYTES {
+        let growth = anon_bytes.saturating_sub(self.settled_anon);
+        let prev = self.prev_anon;
+        self.prev_anon = anon_bytes;
+        if growth < TRIM_ANON_DELTA_BYTES {
             return false;
         }
-        // Defer trimming while RSS is actively surging unless growth crossed
+        // Defer trimming while memory is actively surging unless growth crossed
         // the high-water force threshold.
-        let actively_growing = rss_bytes > prev.saturating_add(TRIM_RSS_DELTA_BYTES);
+        let actively_growing = anon_bytes > prev.saturating_add(TRIM_ANON_DELTA_BYTES);
         !actively_growing || growth >= TRIM_FORCE_DELTA_BYTES
     }
 
     /// Updates the settled baseline immediately after [`trim_heap`].
-    fn record_post_trim(&mut self, rss_bytes: u64) {
-        if rss_bytes > 0 {
-            self.settled_rss = rss_bytes;
-            self.prev_rss = rss_bytes;
+    fn record_post_trim(&mut self, anon_bytes: u64) {
+        if anon_bytes > 0 {
+            self.settled_anon = anon_bytes;
+            self.prev_anon = anon_bytes;
         }
     }
 }
 
-/// Reads current process resident set size (bytes) from `/proc/self/statm`.
-#[cfg(target_os = "linux")]
-fn read_process_rss_bytes() -> u64 {
-    let Ok(raw) = std::fs::read_to_string("/proc/self/statm") else {
-        return 0;
-    };
-    let Some(res_pages) = raw
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u64>().ok())
-    else {
-        return 0;
-    };
-    let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
-    res_pages.saturating_mul(page_size)
+/// Anonymous resident pages in a `/proc/<pid>/statm` document: `resident` minus
+/// `shared` (file-backed and shmem) pages.
+#[cfg(any(test, target_os = "linux"))]
+fn anon_pages(statm: &str) -> Option<u64> {
+    let mut fields = statm.split_whitespace().skip(1);
+    let resident: u64 = fields.next()?.parse().ok()?;
+    let shared: u64 = fields.next()?.parse().ok()?;
+    Some(resident.saturating_sub(shared))
 }
 
-/// Evaluates [`AdaptiveTrimState`] against `/proc/self/statm` and invokes
+/// Reads this process's anonymous resident bytes (0 when unavailable).
+#[cfg(target_os = "linux")]
+fn read_process_anon_bytes() -> u64 {
+    let pages = std::fs::read_to_string("/proc/self/statm")
+        .ok()
+        .and_then(|raw| anon_pages(&raw))
+        .unwrap_or(0);
+    let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
+    pages.saturating_mul(page_size)
+}
+
+/// Evaluates [`AdaptiveTrimState`] for periodic tick `tick` and invokes
 /// [`trim_heap`] only when warranted.
 #[cfg(target_os = "linux")]
-fn maybe_trim_heap_adaptive(state: &mut AdaptiveTrimState) {
-    let rss = read_process_rss_bytes();
-    if state.should_trim(rss) {
+fn maybe_trim_heap_adaptive(state: &mut AdaptiveTrimState, tick: u64) {
+    if state.due(tick, read_process_anon_bytes()) {
         trim_heap();
-        state.record_post_trim(read_process_rss_bytes());
+        state.record_post_trim(read_process_anon_bytes());
     }
 }
 
@@ -184,10 +203,10 @@ impl Drop for PeriodicTrimGuard {
     }
 }
 
-/// Spawns an adaptive background task that checks RSS every
-/// [`PERIODIC_TRIM_INTERVAL`] and calls [`trim_heap`] only once a burst has
-/// raised RSS above the settled baseline and stabilized (or crossed the force
-/// cap). Dropping the returned guard aborts the task.
+/// Spawns an adaptive background task that checks anonymous memory every
+/// [`PERIODIC_TRIM_INTERVAL`] and calls [`trim_heap`] once after startup, then
+/// only when a burst has raised it above the settled baseline and stabilized (or
+/// crossed the force cap). Dropping the returned guard aborts the task.
 #[must_use]
 pub fn spawn_periodic_heap_trim() -> PeriodicTrimGuard {
     #[cfg(any(
@@ -205,13 +224,13 @@ pub fn spawn_periodic_heap_trim() -> PeriodicTrimGuard {
             loop {
                 tick.tick().await;
                 ticks = ticks.saturating_add(1);
-                if ticks == EXE_TRIM_FIRST_TICK
-                    || (ticks > EXE_TRIM_FIRST_TICK
-                        && (ticks - EXE_TRIM_FIRST_TICK).is_multiple_of(EXE_TRIM_EVERY_TICKS))
+                if ticks == STARTUP_SETTLED_TICK
+                    || (ticks > STARTUP_SETTLED_TICK
+                        && (ticks - STARTUP_SETTLED_TICK).is_multiple_of(EXE_TRIM_EVERY_TICKS))
                 {
                     trim_exe_pages();
                 }
-                maybe_trim_heap_adaptive(&mut state);
+                maybe_trim_heap_adaptive(&mut state, ticks);
             }
         });
         PeriodicTrimGuard {
@@ -245,17 +264,45 @@ mod tests {
         let mut st = AdaptiveTrimState::default();
 
         // First observation establishes baseline without trimming.
-        assert!(!st.should_trim(20 * mib));
+        assert!(!st.grew_and_settled(20 * mib));
         // Small noise below 4 MiB threshold does not trim.
-        assert!(!st.should_trim(22 * mib));
+        assert!(!st.grew_and_settled(22 * mib));
         // Active surge (+10 MiB in one tick, < 32 MiB force cap) defers trimming.
-        assert!(!st.should_trim(32 * mib));
-        // Once the burst stabilizes (RSS holds steady or recedes slightly), trim fires.
-        assert!(st.should_trim(30 * mib));
+        assert!(!st.grew_and_settled(32 * mib));
+        // Once the burst stabilizes (memory holds steady or recedes slightly), trim fires.
+        assert!(st.grew_and_settled(30 * mib));
         st.record_post_trim(21 * mib);
         // Steady after trim does not re-trim.
-        assert!(!st.should_trim(22 * mib));
+        assert!(!st.grew_and_settled(22 * mib));
         // Extreme jump (>= 32 MiB above baseline) forces trim immediately.
-        assert!(st.should_trim(60 * mib));
+        assert!(st.grew_and_settled(60 * mib));
+    }
+
+    #[test]
+    fn startup_garbage_is_trimmed_once_and_not_kept_as_the_baseline() {
+        let mib = 1024 * 1024;
+        let mut st = AdaptiveTrimState::default();
+        // 15 s: freed startup memory is still resident and becomes the baseline.
+        assert!(!st.due(1, 20 * mib));
+        // 30 s: nothing grew, yet the startup trim runs.
+        assert!(st.due(STARTUP_SETTLED_TICK, 20 * mib));
+        st.record_post_trim(14 * mib);
+        // A steady idle process is never trimmed again.
+        for tick in STARTUP_SETTLED_TICK + 1..1000 {
+            assert!(!st.due(tick, 15 * mib), "tick {tick}");
+        }
+        // Later growth is measured from the trimmed baseline, not the peak.
+        assert!(st.due(1000, 19 * mib));
+    }
+
+    #[test]
+    fn refaulted_executable_pages_do_not_count_as_heap() {
+        // size resident shared text lib data dt
+        let trimmed = "90000 5000 1200 14000 0 30000 0\n";
+        let refaulted = "90000 12500 8700 14000 0 30000 0\n";
+        assert_eq!(anon_pages(trimmed), Some(3800));
+        assert_eq!(anon_pages(refaulted), anon_pages(trimmed));
+        assert_eq!(anon_pages(""), None);
+        assert_eq!(anon_pages("90000 5000"), None);
     }
 }
