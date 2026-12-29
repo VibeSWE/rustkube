@@ -1428,75 +1428,86 @@ impl Journal {
         // (announced, seen) snapshot records of the current snapshot header.
         let mut snap: Option<(u64, u64)> = None;
         let mut valid = 0u64;
-        let mut hdr = [0u8; 8];
-        let mut body = Vec::new();
-        let mut reader = BufReader::with_capacity(128 * 1024, file);
-        while let ReadExact::Full = read_exact_or_eof(&mut reader, &mut hdr)? {
-            let (len_b, crc_b) = hdr.split_at(4);
-            let len = u32::from_le_bytes(len_b.try_into().unwrap_or([0xFF; 4]));
-            let crc = u32::from_le_bytes(crc_b.try_into().unwrap_or([0; 4]));
-            let Ok(len) = usize::try_from(len) else {
-                break;
-            };
-            if len == 0 || len > MAX_RECORD {
-                break;
-            }
-            body.resize(len, 0);
-            match read_exact_or_eof(&mut reader, &mut body)? {
-                ReadExact::Full => {}
-                ReadExact::Eof | ReadExact::Short => break,
-            }
-            if crc32(&body) != crc {
-                break;
-            }
-            report.records += 1;
-            let rec = match decode_record_lenient(&body) {
-                Ok(rec) => rec,
-                Err(u) => {
-                    report.unreadable += 1;
-                    match u.record_type {
-                        REC_SANDBOX | REC_CONTAINER => {
-                            if let Some((_, seen)) = snap.as_mut() {
-                                *seen += 1;
+        let file = if total > 0 {
+            let mut hdr = [0u8; 8];
+            let mut body = Vec::new();
+            let read_cap = usize::try_from(total).unwrap_or(128 * 1024).min(128 * 1024);
+            let mut reader = BufReader::with_capacity(read_cap, file);
+            while let ReadExact::Full = read_exact_or_eof(&mut reader, &mut hdr)? {
+                let (len_b, crc_b) = hdr.split_at(4);
+                let len = u32::from_le_bytes(len_b.try_into().unwrap_or([0xFF; 4]));
+                let crc = u32::from_le_bytes(crc_b.try_into().unwrap_or([0; 4]));
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                if len == 0 || len > MAX_RECORD {
+                    break;
+                }
+                body.resize(len, 0);
+                match read_exact_or_eof(&mut reader, &mut body)? {
+                    ReadExact::Full => {}
+                    ReadExact::Eof | ReadExact::Short => break,
+                }
+                if crc32(&body) != crc {
+                    break;
+                }
+                report.records += 1;
+                let rec = match decode_record_lenient(&body) {
+                    Ok(rec) => rec,
+                    Err(u) => {
+                        report.unreadable += 1;
+                        match u.record_type {
+                            REC_SANDBOX | REC_CONTAINER => {
+                                if let Some((_, seen)) = snap.as_mut() {
+                                    *seen += 1;
+                                }
                             }
+                            // Its object counts cannot be trusted: stop checking them.
+                            REC_SNAPSHOT_HEADER => {
+                                check_snapshot_complete(snap)?;
+                                snap = None;
+                            }
+                            _ => {}
                         }
-                        // Its object counts cannot be trusted: stop checking them.
-                        REC_SNAPSHOT_HEADER => {
-                            check_snapshot_complete(snap)?;
-                            snap = None;
+                        load_unreadable_into(
+                            u,
+                            &mut next_seq,
+                            &mut state,
+                            &mut ring,
+                            &mut ring_bytes,
+                        );
+                        valid = valid.saturating_add(8 + u64::try_from(len).unwrap_or(0));
+                        continue;
+                    }
+                };
+                match &rec {
+                    Record::Event(_) => report.events += 1,
+                    Record::SnapshotHeader(h) => {
+                        check_snapshot_complete(snap)?;
+                        snap = Some((u64::from(h.sandboxes) + u64::from(h.containers), 0));
+                    }
+                    Record::Sandbox(_) | Record::Container(_) => {
+                        if let Some((_, seen)) = snap.as_mut() {
+                            *seen += 1;
                         }
-                        _ => {}
-                    }
-                    load_unreadable_into(u, &mut next_seq, &mut state, &mut ring, &mut ring_bytes);
-                    valid = valid.saturating_add(8 + u64::try_from(len).unwrap_or(0));
-                    continue;
-                }
-            };
-            match &rec {
-                Record::Event(_) => report.events += 1,
-                Record::SnapshotHeader(h) => {
-                    check_snapshot_complete(snap)?;
-                    snap = Some((u64::from(h.sandboxes) + u64::from(h.containers), 0));
-                }
-                Record::Sandbox(_) | Record::Container(_) => {
-                    if let Some((_, seen)) = snap.as_mut() {
-                        *seen += 1;
                     }
                 }
+                load_record_into(
+                    rec,
+                    &mut next_seq,
+                    &mut state,
+                    &mut ring,
+                    &mut ring_bytes,
+                    ring_events,
+                    ring_max_bytes,
+                );
+                valid = valid.saturating_add(8 + u64::try_from(len).unwrap_or(0));
             }
-            load_record_into(
-                rec,
-                &mut next_seq,
-                &mut state,
-                &mut ring,
-                &mut ring_bytes,
-                ring_events,
-                ring_max_bytes,
-            );
-            valid = valid.saturating_add(8 + u64::try_from(len).unwrap_or(0));
-        }
-        check_snapshot_complete(snap)?;
-        let file = reader.into_inner();
+            check_snapshot_complete(snap)?;
+            reader.into_inner()
+        } else {
+            file
+        };
         if valid < total {
             file.set_len(valid)?;
             report.truncated_bytes = total - valid;
@@ -1515,7 +1526,7 @@ impl Journal {
             write_errors: 0,
             compactions: 0,
             poisoned: false,
-            scratch: Vec::with_capacity(4096),
+            scratch: Vec::new(),
         };
         Ok((j, report))
     }
@@ -1808,6 +1819,12 @@ impl Journal {
     pub(crate) fn replace_file_for_test(&mut self, f: File) -> File {
         std::mem::replace(&mut self.file, f)
     }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn scratch_capacity(&self) -> usize {
+        self.scratch.capacity()
+    }
 }
 
 #[cfg(test)]
@@ -1861,6 +1878,34 @@ mod tests {
 
     fn pod(s: &str) -> PodUid {
         PodUid::new(s).unwrap()
+    }
+
+    #[test]
+    fn empty_journal_open_keeps_scratch_unallocated() {
+        let dir = tmpdir("idle-scratch");
+        let (mut j, report) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(report, LoadReport::default());
+        assert_eq!(j.file_size(), 0);
+        assert_eq!(j.head_seq(), 0);
+        assert_eq!(j.scratch_capacity(), 0);
+
+        let ev = j
+            .append(
+                EventKind::ContainerRemoved(ContainerId::new("c1").unwrap()),
+                42,
+            )
+            .unwrap();
+        assert_eq!(ev.seq, 1);
+        assert!(j.scratch_capacity() > 0 && j.scratch_capacity() <= 64 * 1024);
+        drop(j);
+
+        let (j2, report2) = Journal::open(&dir, JournalLimits::default()).unwrap();
+        assert_eq!(report2.records, 1);
+        assert_eq!(report2.events, 1);
+        assert_eq!(j2.head_seq(), 1);
+        assert_eq!(j2.scratch_capacity(), 0);
+        drop(j2);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]

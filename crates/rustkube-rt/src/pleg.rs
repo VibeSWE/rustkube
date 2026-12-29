@@ -79,7 +79,6 @@ pub struct CgroupWatcher {
     fd: OwnedFd,
     by_wd: BTreeMap<i32, (ContainerId, WatchKind)>,
     by_id: BTreeMap<ContainerId, [Option<i32>; 2]>,
-    buf: Vec<MaybeUninit<u8>>,
     /// `IN_Q_OVERFLOW` events seen.
     pub overflows: u64,
 }
@@ -95,7 +94,6 @@ impl CgroupWatcher {
             fd,
             by_wd: BTreeMap::new(),
             by_id: BTreeMap::new(),
-            buf: vec![MaybeUninit::uninit(); 8192],
             overflows: 0,
         })
     }
@@ -154,7 +152,11 @@ impl CgroupWatcher {
 
     /// Drains every queued notification into `out`.
     pub fn drain(&mut self, out: &mut Vec<PlegHit>) {
-        let mut reader = inotify::Reader::new(&self.fd, &mut self.buf);
+        // File-level inotify watches carry no filename (`sizeof(inotify_event)` = 16 B),
+        // so a 4 KiB uninitialized stack buffer holds up to 256 events per `read(2)`
+        // without pinning a heap buffer while idle.
+        let mut buf = [MaybeUninit::<u8>::uninit(); 4096];
+        let mut reader = inotify::Reader::new(&self.fd, &mut buf);
         loop {
             let ev = match reader.next() {
                 Ok(ev) => ev,
