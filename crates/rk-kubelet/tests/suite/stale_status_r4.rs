@@ -104,6 +104,46 @@ async fn node_lifecycle_not_ready_is_reconciled_without_a_restart() {
     h.kubelet.shutdown().await;
 }
 
+/// The controller marks the pod `Ready=False` again while the reply to the
+/// kubelet's own correction is still on its way (a node coming back to an
+/// overloaded API server). The watch delivers that change once, before the
+/// kubelet knows its write succeeded: it must still be corrected.
+#[tokio::test(start_paused = true)]
+async fn not_ready_mark_that_overtakes_a_status_reply_is_reconciled() {
+    let h = Harness::start().await;
+    h.create_pod(&pod("web", vec![container("app")]));
+    wait_until("Ready", Duration::from_secs(30), || ready(&h)).await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let mark_not_ready = || {
+        let mut p = h.pod("web").expect("pod");
+        for c in p
+            .status
+            .conditions
+            .iter_mut()
+            .filter(|c| c.type_ == "Ready")
+        {
+            "False".clone_into(&mut c.status);
+        }
+        h.api.force_update_status(&p).expect("MarkPodsNotReady");
+        assert!(!ready(&h));
+    };
+    h.api.hold_next_pod_status_reply(Duration::from_secs(5));
+    mark_not_ready();
+    wait_until("first correction applied", Duration::from_secs(30), || {
+        !h.api.pod_status_reply_hold_armed() && ready(&h)
+    })
+    .await;
+    // Its reply is still held: the second mark overtakes it.
+    mark_not_ready();
+    wait_until("Ready again", Duration::from_secs(120), || ready(&h)).await;
+    assert_eq!(creates(&h, "app"), 1, "{:?}", h.rt.op_names());
+    let writes = status_writes(&h);
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(ready(&h));
+    assert_eq!(status_writes(&h), writes, "stable: no repeated writes");
+    h.kubelet.shutdown().await;
+}
+
 // ------------------------------------------------------------ R3-2
 
 /// An undeleted `Never` pod whose app wrote a `File` termination message
