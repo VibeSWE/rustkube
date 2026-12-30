@@ -235,20 +235,19 @@ mod tests {
         } else {
             "application/json"
         };
-        let reply = pipe
-            .handle(&RestRequest {
-                method,
-                target,
-                accept: "application/json",
-                content_type,
-                body,
-                identity: &Identity::new("system:node:node-1"),
-                user_agent: "kubelet/v1.37",
-                raw_items: false,
-                if_none_match: "",
-                accept_encoding: "",
-            })
-            .await;
+        let reply = Box::pin(pipe.handle(&RestRequest {
+            method,
+            target,
+            accept: "application/json",
+            content_type,
+            body,
+            identity: &Identity::new("system:node:node-1"),
+            user_agent: "kubelet/v1.37",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        }))
+        .await;
         let RestReply::Response(r) = reply else {
             panic!("expected response");
         };
