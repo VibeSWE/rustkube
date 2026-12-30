@@ -72,6 +72,8 @@ pub mod history;
 pub mod host_shutdown;
 mod hpa_metrics;
 mod https;
+#[cfg(target_os = "linux")]
+mod idle_code;
 pub mod iptables_hint;
 pub mod kube_proxy_urls;
 pub mod kubelet_configz;

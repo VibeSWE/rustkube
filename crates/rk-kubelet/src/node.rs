@@ -4,6 +4,7 @@
 //! `PIDPressure` / `NetworkUnavailable` conditions).
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::SystemTime;
 
@@ -883,19 +884,98 @@ impl LocalNodeInputs {
     }
 }
 
+/// Only a complete node may be sent via PUT. Share the smaller PATCH
+/// snapshot between retries and the cache without cloning its collections.
+#[derive(Clone, Debug)]
+enum StoredNode {
+    Full(Box<v1::Node>),
+    Patch(Arc<PatchFields>),
+}
+
+#[derive(Debug)]
+struct PatchFields {
+    resource_version: String,
+    status: v1::NodeStatus,
+}
+
+impl StoredNode {
+    fn acknowledged(node: Box<v1::Node>, format: ContentFormat, name: &str) -> Self {
+        if can_put_status(format, name, &node) {
+            return Self::Full(node);
+        }
+        // The server retains all unrelated fields, including the image
+        // inventory and annotations. Never send this projection as a PUT.
+        Self::Patch(Arc::new(PatchFields {
+            resource_version: node.metadata.resource_version,
+            status: v1::NodeStatus {
+                conditions: node.status.conditions,
+                volumes_in_use: node.status.volumes_in_use,
+                capacity: node.status.capacity,
+                allocatable: node.status.allocatable,
+                ..Default::default()
+            },
+        }))
+    }
+
+    fn resource_version(&self) -> &str {
+        match self {
+            Self::Full(node) => &node.metadata.resource_version,
+            Self::Patch(fields) => &fields.resource_version,
+        }
+    }
+
+    fn status(&self) -> &v1::NodeStatus {
+        match self {
+            Self::Full(node) => &node.status,
+            Self::Patch(fields) => &fields.status,
+        }
+    }
+}
+
 #[derive(Debug)]
 struct LastPosted {
     at: tokio::time::Instant,
-    node: Box<v1::Node>,
+    node: StoredNode,
     inputs: LocalNodeInputs,
 }
 
 impl LastPosted {
+    /// Whether the last post still covers the current local inputs. Compares
+    /// by reference: this is the outcome of almost every tick of an idle node,
+    /// so [`LocalNodeInputs`] is only captured once a write is due.
+    ///
     /// An unchanged desired list alone cannot prove that it was stored.
-    fn still_current(&self, inputs: &LocalNodeInputs, cfg: &KubeletConfig) -> bool {
-        self.inputs == *inputs
-            && self.node.status.volumes_in_use == inputs.volumes_in_use
-            && self.at.elapsed() < cfg.node_status_report_frequency
+    fn still_current(
+        &self,
+        cfg: &KubeletConfig,
+        health: HealthSnapshot,
+        volumes_in_use: &[String],
+        runtime_handlers: Option<&[v1::NodeRuntimeHandler]>,
+        device_resources: &[(String, usize, usize)],
+    ) -> bool {
+        // Destructured so that a new input cannot be left out.
+        let LocalNodeInputs {
+            health: last_health,
+            volumes_in_use: last_volumes,
+            resources,
+            internal_ips,
+            hostname,
+            kubelet_port,
+            node_info,
+            runtime_handlers: last_handlers,
+            device_resources: last_devices,
+        } = &self.inputs;
+        self.at.elapsed() < cfg.node_status_report_frequency
+            && *last_health == health
+            && *last_volumes == volumes_in_use
+            && self.node.status().volumes_in_use == volumes_in_use
+            && last_handlers.as_deref() == runtime_handlers
+            && *last_devices == device_resources
+            && *resources == cfg.resources
+            && *internal_ips == cfg.internal_ips
+            && *hostname == cfg.hostname
+            && *kubelet_port == cfg.kubelet_port
+            && *node_info == cfg.node_info
     }
 }
 
@@ -1339,7 +1419,7 @@ impl NodeStatusReporter {
         ctx: &RequestContext,
         node_name: &str,
         optimistic: bool,
-    ) -> Result<Box<v1::Node>> {
+    ) -> Result<StoredNode> {
         if let Some(last) = self.last.as_ref().filter(|_| optimistic) {
             return Ok(last.node.clone());
         }
@@ -1351,7 +1431,7 @@ impl NodeStatusReporter {
         ))
         .await
         .map_err(|e| Error::api("get node", e))?;
-        Ok(Box::new(node.0))
+        Ok(StoredNode::Full(Box::new(node.0)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1360,7 +1440,7 @@ impl NodeStatusReporter {
         client: &C,
         ctx: &RequestContext,
         cfg: &KubeletConfig,
-        mut stored: Box<v1::Node>,
+        stored: StoredNode,
         prior_rv: &str,
         health: HealthSnapshot,
         effective_now: SystemTime,
@@ -1369,30 +1449,35 @@ impl NodeStatusReporter {
         alloc: BTreeMap<String, Quantity>,
         removed_alloc: &[String],
     ) -> Result<core::result::Result<Box<v1::Node>, rk_client_api::ClientError>> {
-        if can_put_status(client.preferred_format(), &cfg.node_name, &stored) {
-            apply_node_status(
-                &mut stored,
-                cfg,
-                health,
-                effective_now,
-                volumes_in_use,
-                cap,
-                alloc,
-                removed_alloc,
-                self.runtime_handlers.as_deref(),
-                self.declared_features.as_deref(),
-            );
-            let req = Typed(*stored);
-            return Ok(
-                Box::pin(client.update_status(ctx, &req, &UpdateOptions::default()))
-                    .await
-                    .map(|n| Box::new(n.0)),
-            );
-        }
+        let stored = match stored {
+            StoredNode::Full(mut stored)
+                if can_put_status(client.preferred_format(), &cfg.node_name, &stored) =>
+            {
+                apply_node_status(
+                    &mut stored,
+                    cfg,
+                    health,
+                    effective_now,
+                    volumes_in_use,
+                    cap,
+                    alloc,
+                    removed_alloc,
+                    self.runtime_handlers.as_deref(),
+                    self.declared_features.as_deref(),
+                );
+                let req = Typed(*stored);
+                return Ok(
+                    Box::pin(client.update_status(ctx, &req, &UpdateOptions::default()))
+                        .await
+                        .map(|n| Box::new(n.0)),
+                );
+            }
+            other => other,
+        };
         let patch = build_node_status_patch(
             cfg,
             prior_rv,
-            &stored.status.conditions,
+            &stored.status().conditions,
             health,
             effective_now,
             volumes_in_use,
@@ -1437,20 +1522,19 @@ impl NodeStatusReporter {
     ) -> Result<(NodeStatusOutcome, Vec<String>)> {
         if allow_cached {
             if let Some(last) = &self.last {
-                let in_use =
-                    merge_volumes_in_use(volumes_in_use, &last.node.status.volumes_in_use, &retain);
-                let inputs = LocalNodeInputs::capture(
+                let in_use = merge_volumes_in_use(
+                    volumes_in_use,
+                    &last.node.status().volumes_in_use,
+                    &retain,
+                );
+                if last.still_current(
                     cfg,
                     health,
-                    in_use,
-                    self.runtime_handlers.clone(),
-                    self.device_resources.clone(),
-                );
-                if last.still_current(&inputs, cfg) {
-                    return Ok((
-                        NodeStatusOutcome::Skipped,
-                        last.node.status.volumes_in_use.clone(),
-                    ));
+                    &in_use,
+                    self.runtime_handlers.as_deref(),
+                    &self.device_resources,
+                ) {
+                    return Ok((NodeStatusOutcome::Skipped, in_use));
                 }
             }
         }
@@ -1461,7 +1545,7 @@ impl NodeStatusReporter {
                 .load_stored_node(client, ctx, &cfg.node_name, optimistic)
                 .await?;
             let in_use =
-                merge_volumes_in_use(volumes_in_use, &stored.status.volumes_in_use, &retain);
+                merge_volumes_in_use(volumes_in_use, &stored.status().volumes_in_use, &retain);
             let inputs = LocalNodeInputs::capture(
                 cfg,
                 health,
@@ -1472,8 +1556,8 @@ impl NodeStatusReporter {
             let (cap, mut alloc) = self.resources(cfg);
             let base_alloc_len = alloc.len();
             let removed_alloc = merge_extended_allocatable(
-                stored.status.capacity.as_ref(),
-                stored.status.allocatable.as_ref(),
+                stored.status().capacity.as_ref(),
+                stored.status().allocatable.as_ref(),
                 &self.device_resources,
                 &mut alloc,
             );
@@ -1481,15 +1565,21 @@ impl NodeStatusReporter {
             if !allow_cached
                 && !extended_dirty
                 && self.last.as_ref().is_some_and(|last| {
-                    last.node.metadata.resource_version == stored.metadata.resource_version
-                        && stored.status.volumes_in_use == inputs.volumes_in_use
-                        && last.still_current(&inputs, cfg)
+                    last.node.resource_version() == stored.resource_version()
+                        && stored.status().volumes_in_use == inputs.volumes_in_use
+                        && last.still_current(
+                            cfg,
+                            health,
+                            &inputs.volumes_in_use,
+                            self.runtime_handlers.as_deref(),
+                            &self.device_resources,
+                        )
                 })
             {
-                return Ok((NodeStatusOutcome::Skipped, stored.status.volumes_in_use));
+                return Ok((NodeStatusOutcome::Skipped, inputs.volumes_in_use));
             }
-            let effective_now = monotonic_heartbeat_time(&stored.status.conditions, now);
-            let prior_rv = stored.metadata.resource_version.clone();
+            let effective_now = monotonic_heartbeat_time(&stored.status().conditions, now);
+            let prior_rv = stored.resource_version().to_owned();
             let write_res = Box::pin(self.write_node_status(
                 client,
                 ctx,
@@ -1513,7 +1603,11 @@ impl NodeStatusReporter {
                     if committed {
                         self.last = Some(LastPosted {
                             at: tokio::time::Instant::now(),
-                            node: written,
+                            node: StoredNode::acknowledged(
+                                written,
+                                client.preferred_format(),
+                                &cfg.node_name,
+                            ),
                             inputs,
                         });
                         return Ok((NodeStatusOutcome::Updated, reported));
