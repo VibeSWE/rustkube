@@ -27,10 +27,6 @@ if [[ "$RUSTKUBE_USE_LLD" == "1" ]] && ! command -v ld.lld >/dev/null 2>&1; then
     echo "RUSTKUBE_USE_LLD=1 requires ld.lld in PATH (install lld or pass RUSTKUBE_USE_LLD=0)" >&2
     exit 2
 fi
-# The published build groups the idle server's functions, so candidates do too. It needs lld.
-if [[ "$RUSTKUBE_USE_LLD" == "1" ]]; then
-    export RUSTKUBE_SYMBOL_ORDER=${RUSTKUBE_SYMBOL_ORDER-auto}
-fi
 export RELEASE_PROFILE=release CARGO_INCREMENTAL=0
 unset RUSTKUBE_PGO_USE RUSTKUBE_PGO_GENERATE RUSTKUBE_BUILD_STD RUSTKUBE_UNWIND_TABLES CARGO_PROFILE_RELEASE_LTO CARGO_PROFILE_RELEASE_CODEGEN_UNITS
 version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')

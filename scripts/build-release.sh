@@ -38,21 +38,6 @@ if [[ -n "$pgo_use" && ! -s "$pgo_use" ]]; then
     exit 1
 fi
 
-# RUSTKUBE_SYMBOL_ORDER groups the functions an idle server runs, so far fewer
-# executable pages stay resident: `auto` records them from a first build of the
-# same configuration (tools/idle-order), a path reuses an earlier list.
-symbol_order=${RUSTKUBE_SYMBOL_ORDER:-}
-if [[ -n "$symbol_order" ]]; then
-    if [[ "$symbol_order" != auto && ! -s "$symbol_order" ]]; then
-        echo "RUSTKUBE_SYMBOL_ORDER must be auto or a non-empty list from tools/idle-order: $symbol_order" >&2
-        exit 1
-    fi
-    if [[ "$target" != *-linux-gnu || "${RUSTKUBE_USE_LLD:-1}" != "1" ]] || ! command -v ld.lld >/dev/null 2>&1; then
-        echo "RUSTKUBE_SYMBOL_ORDER needs lld and a linux-gnu target" >&2
-        exit 1
-    fi
-fi
-
 append_rustflag() {
     if [[ -n ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
         CARGO_ENCODED_RUSTFLAGS+=${CARGO_ENCODED_RUSTFLAGS:+$'\x1f'}
@@ -61,25 +46,6 @@ append_rustflag() {
         export RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }$1"
     fi
 }
-
-if [[ "$symbol_order" == auto ]]; then
-    symbol_order=$CARGO_TARGET_DIR/idle-order.txt
-    traced_profile=${RELEASE_PROFILE:-release}
-    if [[ -z ${RELEASE_PROFILE:-} && -n "$pgo_generate$pgo_use" ]]; then traced_profile=release-pgo; fi
-    rm -f "$symbol_order"
-    # Keep symbols with a rustc flag: a changed Cargo profile (such as
-    # CARGO_PROFILE_RELEASE_STRIP) renames every symbol, and no name would match.
-    (
-        append_rustflag "-Cstrip=none"
-        RUSTKUBE_SYMBOL_ORDER='' "$repo_root/scripts/build-release.sh" "$@"
-    )
-    python3 -B "$repo_root/tools/idle-order/idle_order.py" \
-        "$CARGO_TARGET_DIR/$target/$traced_profile/rustkube" "$symbol_order"
-    [[ -s "$symbol_order" ]] || { echo "tools/idle-order recorded no functions" >&2; exit 1; }
-fi
-if [[ -n "$symbol_order" ]]; then
-    symbol_order=$(realpath "$symbol_order")
-fi
 
 if [[ -n "$cflag" ]]; then
     append_rustflag "-Ctarget-cpu=$cpu"
@@ -103,11 +69,6 @@ if [[ "$target" == *-linux-gnu ]]; then
             append_rustflag "-Clink-arg=-Wl,-z,pack-relative-relocs"
         fi
         append_rustflag "-Clink-arg=-Wl,-z,keep-text-section-prefix"
-        # Functions an idle server runs, first and together (tools/idle-order).
-        if [[ -n "$symbol_order" ]]; then
-            append_rustflag "-Clink-arg=-Wl,--symbol-ordering-file=$symbol_order"
-            append_rustflag "-Clink-arg=-Wl,--no-warn-symbol-ordering"
-        fi
     fi
 fi
 
@@ -146,7 +107,63 @@ fi
 # Phase-0 spike crates (`rk-*-spike`) are evidence-only and never shipped: keep their
 # binaries (e.g. rk-runtime-spike's rustkube-anchor/rt/launch, rk-wal-spike's
 # rk-wal-spike-bench) out of release artifacts.
-exec "$repo_root/dev" build --locked --workspace \
-    --exclude rk-apigen-spike --exclude rk-proxy-spike --exclude rk-raft-spike \
-    --exclude rk-runtime-spike --exclude rk-wal-spike \
-    --target "$target" --profile "$profile" "${build_std_args[@]}" "$@"
+build=("$repo_root/dev" build --locked --workspace
+    --exclude rk-apigen-spike --exclude rk-proxy-spike --exclude rk-raft-spike
+    --exclude rk-runtime-spike --exclude rk-wal-spike
+    --target "$target" --profile "$profile" "${build_std_args[@]}")
+
+# Idle layout: an idle server calls ~5% of its functions, and every executable trim maps
+# them back along with whatever shares their pages. Build once with symbols, record what
+# an idle server calls, then build again with those functions next to each other. This
+# doubles the build time. The list is made from this very build because Rust symbol hashes
+# change too often for one made from another revision. PGO sets its own order, and the
+# tracer needs a native x86_64 lld build.
+#
+# RUSTKUBE_IDLE_LAYOUT: 1 (default) as above, 0 off, or the path of a list saved by an
+# earlier build of the same revision and toolchain, to repeat that build. The list used is
+# left in <target dir>/idle-layout/<target>.order; releases keep it as a workflow artifact.
+layout=${RUSTKUBE_IDLE_LAYOUT:-1}
+layout_dir=$(realpath -m "$CARGO_TARGET_DIR")/idle-layout
+new_order=$layout_dir/new.order
+used_order=$layout_dir/$target.order
+if [[ "$layout" != [01] ]]; then
+    [[ -s "$layout" ]] || { echo "RUSTKUBE_IDLE_LAYOUT must be 0, 1 or a non-empty list: $layout" >&2; exit 1; }
+    mkdir -p "$layout_dir"
+    cp "$layout" "$new_order"
+fi
+rm -f "$used_order" # never leave the list of an earlier build next to this one
+if [[ "$layout" != 0 && -z "$pgo_generate$pgo_use" && "$target" == x86_64-unknown-linux-gnu \
+    && "$(uname -sm)" == "Linux x86_64" && "${RUSTKUBE_USE_LLD:-1}" == "1" \
+    && ( $# == 0 || " $* " =~ [\ =]rustkube\  ) ]] && command -v ld.lld >/dev/null 2>&1; then
+    if [[ "$layout_dir" == *[[:space:],]* ]]; then
+        echo "The idle layout needs a target path without spaces or commas: $layout_dir (or set RUSTKUBE_IDLE_LAYOUT=0)" >&2
+        exit 1
+    fi
+    mkdir -p "$layout_dir"
+    layout_tool=$repo_root/tools/idle-layout/trace_idle.py
+    server=$layout_dir/../$target/$profile/rustkube
+    if [[ "$layout" == 1 ]]; then
+        echo "==> [idle-layout] build with symbols" >&2
+        # Symbol hashes depend on the profile, so CARGO_PROFILE_*_STRIP would rename them all.
+        ( append_rustflag "-Cstrip=none"; "${build[@]}" --bin rustkube )
+        echo "==> [idle-layout] trace an idle server (about 100 s)" >&2
+        python3 -B "$layout_tool" --out "$new_order" --bin "$server"
+    fi
+    # The name holds the content hash, so a different list always relinks.
+    order=$layout_dir/$(sha256sum "$new_order" | cut -c1-16).order
+    mv "$new_order" "$order"
+    append_rustflag "-Clink-arg=-Wl,--symbol-ordering-file=$order"
+    # Other binaries of this build lack most listed functions.
+    append_rustflag "-Clink-arg=-Wl,--no-warn-symbol-ordering"
+    echo "==> [idle-layout] build in the order of $order" >&2
+    "${build[@]}" "$@"
+    echo "==> [idle-layout] check the result (about 45 s)" >&2
+    python3 -B "$layout_tool" --verify --bin "$server"
+    cp "$order" "$used_order"
+    exit 0
+elif [[ "$layout" != [01] ]]; then
+    echo "RUSTKUBE_IDLE_LAYOUT=$layout needs a native x86_64 GNU build of rustkube with lld and without PGO" >&2
+    exit 1
+fi
+
+exec "${build[@]}" "$@"

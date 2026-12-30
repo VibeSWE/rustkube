@@ -964,7 +964,7 @@ impl<'v> ItemIndex<'v> {
         let bucket = buckets.get_mut(&h)?;
         let at = bucket
             .iter()
-            .position(|&i| visible.get(i).is_some_and(&same))?;
+            .position(|&i| visible.get(i).is_some_and(same))?;
         bucket.remove(at)
     }
 }

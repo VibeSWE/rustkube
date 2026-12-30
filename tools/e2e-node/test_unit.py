@@ -230,8 +230,8 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(sorted(crons), sorted(tiers))
         self.assertEqual(sorted(tiers.values()), ["all", "phase2", "serial"])
         # `inputs` is empty in a scheduled run.
-        self.assertIn("(github.event_name == 'schedule' || inputs.upstream)", wf)
-        self.assertIn("github.event_name == 'schedule' && '--fail-on-gap'", wf)
+        self.assertIn("(github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap)", wf)
+        self.assertIn("(github.event_name == 'schedule' || inputs.fail_on_gap) && '--fail-on-gap'", wf)
         self.assertNotIn("inputs.tier ==", wf)
 
     def test_shell_syntax_and_help(self):

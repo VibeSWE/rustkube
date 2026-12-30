@@ -64,13 +64,25 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - uses: dtolnay/rust-toolchain@stable
+      # Use the same Forge-compatible compiler and GNU linker as release.yml.
+      - uses: dtolnay/rust-toolchain@1.100.1
         if: inputs.candidate
+      - name: Install the standalone candidate linker
+        if: inputs.candidate
+        run: |
+          if ! command -v ld.lld >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends lld
+          fi
+          ld.lld --version
       - name: Build the standalone Linux amd64 candidate once
         if: inputs.candidate
         env:
           REF: ${{ inputs.candidate }}
           CARGO_BUILD_JOBS: "2"
+          FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
+          FORGE_MAX_MEMORY: "12G"
+          FORGE_CODEGEN_THREADS: "2"
         run: |
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
           tools/certify/build.sh source "$REF" "$RUNNER_TEMP/candidate"
@@ -168,8 +180,10 @@ jobs:
           python3 -IB tools/certify/proof.py verify --commit "$COMMIT" "$root"
           ledger="$root/qualification/ledger-proposed.toml"
           cargo xtask ledger-check --ledger "$ledger" --baseline "$root/candidate/ledger.toml"
+          sub=$(python3 -IB -c 'import sys; sys.path.insert(0, "tools/certify"); import proof; print(proof.SUB.as_posix())')
+          [[ "$sub" =~ ^v[0-9]+\.[0-9]+/rustkube$ ]]
           for run in first second; do
-            cargo xtask conformance-ratchet verify --ledger "$ledger" --junit-xml "$root/$run/v1.37/rustkube/junit_01.xml"
+            cargo xtask conformance-ratchet verify --ledger "$ledger" --junit-xml "$root/$run/$sub/junit_01.xml"
           done
           echo "Two serial 467/467 passes for \`$COMMIT\`. The proposed ledger is in the proof artifact." >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4

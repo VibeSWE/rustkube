@@ -44,7 +44,7 @@ use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     RuntimeInstant, WriteSink,
 };
-use rk_informer::{Lister, ObjectKey, SharedIndexInformer};
+use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::resource::Kube;
 use crate::util::{ControllerContext, client_err, is_not_found};
@@ -261,7 +261,9 @@ where
 
     /// Builds the [`Controller`]. Both caches are sync barriers; the passes
     /// start when [`PASS_KEY`] is enqueued (by the manager on activation)
-    /// and then repeat every check period.
+    /// and repeat every check period while pods or quarantined nodes exist,
+    /// waking immediately when a pod is added or updated on an otherwise
+    /// empty cluster.
     pub fn into_controller(
         self,
         config: ControllerConfig,
@@ -269,16 +271,23 @@ where
         nodes: &SharedIndexInformer<NodeObj>,
     ) -> Result<Controller<ObjectKey, Self>, ControllerError> {
         let ctrl = Controller::new(self, config)?;
-        ctrl.wait_for_informer_sync(pods);
+        ctrl.watch_informer(pods, |ev: &InformerEvent<PodObj>| {
+            (!matches!(ev, InformerEvent::Deleted(_))).then(|| ObjectKey::cluster(PASS_KEY))
+        });
         ctrl.wait_for_informer_sync(nodes);
         Ok(ctrl)
     }
 
-    /// One upstream `gc()` pass.
-    async fn gc(&self) {
+    /// One upstream `gc()` pass. Returns `true` when another periodic pass
+    /// should be scheduled (`pods` or `quarantine` non-empty).
+    async fn gc(&self) -> bool {
         let pods = self.pods.list_all();
         if pods.is_empty() {
-            return;
+            return !self
+                .quarantine
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .is_empty();
         }
         for p in terminated_to_delete(&pods, self.cfg.terminated_pod_gc_threshold) {
             self.force_delete(&p, false).await;
@@ -290,6 +299,7 @@ where
         for p in unscheduled_terminating(&pods) {
             self.force_delete(&p, false).await;
         }
+        true
     }
 
     async fn gc_orphaned(&self, pods: &[Arc<PodObj>]) {
@@ -431,8 +441,11 @@ where
         _key: ObjectKey,
         _ctx: &ReconcileContext,
     ) -> Result<ReconcileAction, ControllerError> {
-        self.gc().await;
-        Ok(ReconcileAction::RequeueAfter(self.cfg.check_period))
+        if self.gc().await {
+            Ok(ReconcileAction::RequeueAfter(self.cfg.check_period))
+        } else {
+            Ok(ReconcileAction::Done)
+        }
     }
 }
 
@@ -632,5 +645,52 @@ mod tests {
         assert_eq!(conds[0].reason, REASON_DELETION_BY_POD_GC);
         assert_eq!(conds[0].message, ORPHAN_MESSAGE);
         assert_eq!(conds[0].last_transition_time, Time::from_unix_seconds(7));
+    }
+
+    #[tokio::test]
+    async fn empty_cluster_returns_done_without_periodic_requeue() {
+        use rk_client_api::mock::MockClient;
+        use rk_client_api::{ObjectRef, RawObject, RequestContext};
+        use rk_controller_runtime::{LiveWriteSink, RuntimeClock};
+        use rk_informer::SharedInformerFactory;
+
+        let client = MockClient::default();
+        let factory = SharedInformerFactory::new(client.clone());
+        let pods_inf = factory.informer::<PodObj>().unwrap();
+        let nodes_inf = factory.informer::<NodeObj>().unwrap();
+        let sink = LiveWriteSink::new(client.clone());
+        let ctx = ControllerContext::new(
+            client.clone(),
+            sink,
+            RequestContext::default(),
+            RuntimeClock::System,
+        );
+        let gc = PodGcController::new(ctx, &pods_inf, &nodes_inf, PodGcConfig::default());
+
+        assert!(!Box::pin(gc.gc()).await);
+
+        // Once a pod enters the cache, PodGC resumes periodic requeuing.
+        let mut p = Pod::default();
+        p.metadata.namespace = "default".to_owned();
+        p.metadata.name = "p1".to_owned();
+        p.metadata.uid = "uid-p1".to_owned();
+        p.metadata.resource_version = "1".to_owned();
+        let pod_ref = ObjectRef::namespaced(
+            rk_client_api::GroupVersionResource::new("", "v1", "pods"),
+            "default",
+            "p1",
+        );
+        let body = crate::resource::encode_message(&p, rk_client_api::ContentFormat::Json).unwrap();
+        client
+            .seed_object(
+                &pod_ref,
+                RawObject::from_body(body).with_resource_version("1"),
+            )
+            .unwrap();
+        let handle = factory.start().unwrap();
+        handle.wait_for_cache_sync().await.unwrap();
+
+        assert!(Box::pin(gc.gc()).await);
+        handle.shutdown_and_join().await;
     }
 }

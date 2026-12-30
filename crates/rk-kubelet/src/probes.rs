@@ -1171,12 +1171,40 @@ fn slot_mut(slots: &mut ProbeSlots, kind: ProbeKind) -> &mut Option<ProbeState> 
     }
 }
 
+/// Capacity ceiling above which an idle probe worker's HTTP response buffer
+/// is dropped between probe ticks so rare multi-KiB headers do not pin
+/// [`MAX_HEAD`] (8 KiB) per probe worker indefinitely.
+const IDLE_HTTP_BUF_CAP: usize = 1024;
+/// Longest sleep interval across which a probe worker retains heavy
+/// persistent connections (TLS `rustls::ClientConnection` or gRPC `h2`
+/// driver task + flow-control buffers). Longer intervals (e.g. default 10 s
+/// probes) close the idle connection and rely on the shared TLS session
+/// resumption cache.
+const PERSISTENT_HEAVY_CONN_MAX_PERIOD: Duration = Duration::from_secs(2);
+
 /// Per-probe-worker reusable connection and buffer state (never shared across pods).
 #[derive(Default)]
 struct ProbeConnState {
     http_buf: Vec<u8>,
     http_conn: Option<HttpProbeConn>,
     grpc_conn: Option<GrpcProbeConn>,
+}
+
+impl ProbeConnState {
+    /// Releases oversized response buffers and heavy idle TLS/gRPC connections
+    /// before sleeping for `sleep_delay`.
+    fn release_idle(&mut self, sleep_delay: Duration) {
+        self.http_buf.clear();
+        if self.http_buf.capacity() > IDLE_HTTP_BUF_CAP {
+            self.http_buf = Vec::new();
+        }
+        if sleep_delay > PERSISTENT_HEAVY_CONN_MAX_PERIOD {
+            if matches!(self.http_conn, Some(HttpProbeConn::Tls(_))) {
+                self.http_conn = None;
+            }
+            self.grpc_conn = None;
+        }
+    }
 }
 
 /// Pre-resolved probe action (named container ports and static request bytes
@@ -1816,18 +1844,13 @@ impl<R: PodRuntime> Worker<R> {
                     .as_ref()
                     .and_then(|r| r.regular)
                     .is_some_and(|due| tokio::time::Instant::now() < due);
-                let out = self
-                    .handler
-                    .run(
-                        &*self.rt,
-                        &self.target.container_id,
-                        timing.timeout,
-                        &mut conn_state,
-                    )
-                    .await;
-                if conn_state.http_buf.capacity() > MAX_HEAD {
-                    conn_state.http_buf = Vec::new();
-                }
+                let out = Box::pin(self.handler.run(
+                    &*self.rt,
+                    &self.target.container_id,
+                    timing.timeout,
+                    &mut conn_state,
+                ))
+                .await;
                 if out.ok {
                     succ = succ.saturating_add(1);
                     fail = 0;
@@ -1867,6 +1890,7 @@ impl<R: PodRuntime> Worker<R> {
                     return;
                 }
             }
+            conn_state.release_idle(delay);
             tokio::time::sleep(delay).await;
         }
     }
@@ -2368,5 +2392,58 @@ mod tests {
         assert_eq!(m.state("vanished-0", ProbeKind::Readiness), None);
         assert_eq!(m.pod_workers("uid-2"), 1);
         m.stop_all();
+    }
+
+    #[test]
+    fn probe_worker_future_stays_compact_and_releases_idle_buffers() {
+        let rt = Arc::new(crate::fake::FakeRuntime::new(Arc::new(
+            crate::clock::SystemClock,
+        )));
+        let (tx, _rx) = mpsc::channel(4);
+        let results = Arc::new(Mutex::new(HashMap::new()));
+        let w = Worker {
+            rt,
+            results,
+            events: tx,
+            target: Arc::new(ProbeTarget {
+                pod_uid: "uid-1".to_owned(),
+                container_id: "c-1".to_owned(),
+                container_name: Arc::from("app"),
+                host: "127.0.0.1".to_owned(),
+                running_for: Duration::ZERO,
+                seed_started: false,
+                seed_ready: false,
+            }),
+            kind: ProbeKind::Readiness,
+            timing: ProbeTiming {
+                initial_delay: Duration::ZERO,
+                period: Duration::from_secs(10),
+                timeout: Duration::from_secs(1),
+                success_threshold: 1,
+                failure_threshold: 3,
+            },
+            handler: ResolvedHandler::Tcp {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            },
+            has_startup: false,
+            startup_ready: None,
+            revoked: Arc::new(Revocation::default()),
+        };
+        let fut = w.run();
+        assert!(
+            core::mem::size_of_val(&fut) <= 1024,
+            "sleeping probe worker future bloated to {} bytes",
+            core::mem::size_of_val(&fut)
+        );
+        drop(fut);
+
+        let mut state = ProbeConnState {
+            http_buf: Vec::with_capacity(MAX_HEAD),
+            http_conn: None,
+            grpc_conn: None,
+        };
+        state.release_idle(Duration::from_secs(10));
+        assert!(state.http_buf.capacity() <= IDLE_HTTP_BUF_CAP);
     }
 }

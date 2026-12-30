@@ -49,8 +49,9 @@ pub fn send_frame<S: AsFd>(sock: S, bytes: &[u8], fds: &[BorrowedFd<'_>]) -> io:
     }
 }
 
-/// Receives one frame into `buf` (resized to [`MAX_FRAME`]); returns its length and fds
-/// (`MSG_CMSG_CLOEXEC`). `Ok(None)` on EOF.
+/// Receives one frame into `buf` (growing `buf` only to the incoming frame's
+/// size, up to [`MAX_FRAME`]); returns its length and fds (`MSG_CMSG_CLOEXEC`).
+/// `Ok(None)` on EOF.
 ///
 /// # Errors
 /// `recvmsg` failure (incl. `WouldBlock`), or a truncated frame / fd set
@@ -59,13 +60,37 @@ pub fn recv_frame<S: AsFd>(
     sock: S,
     buf: &mut Vec<u8>,
 ) -> io::Result<Option<(usize, Vec<OwnedFd>)>> {
-    buf.resize(MAX_FRAME, 0);
+    // When `buf` is smaller than `MAX_FRAME`, peek the next SEQPACKET datagram
+    // length first so small control frames (and `WouldBlock` / EOF) never force
+    // a 128 KiB allocation + zero-fill.
+    let mut oversized = false;
+    if buf.len() < MAX_FRAME {
+        let full = loop {
+            let mut probe = [0u8; 0];
+            match rustix::net::recv(&sock, &mut probe, RecvFlags::PEEK | RecvFlags::TRUNC) {
+                Err(rustix::io::Errno::INTR) => {}
+                r => break r?.1,
+            }
+        };
+        if full > MAX_FRAME {
+            oversized = true;
+        } else if buf.len() < full {
+            buf.resize(full, 0);
+        }
+    }
     let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(MAX_API_FDS))];
     let mut control = RecvAncillaryBuffer::new(&mut space);
+    let mut discard = [0u8; 1];
     let r = loop {
+        let dst: &mut [u8] = if oversized {
+            &mut discard
+        } else {
+            let cap = buf.len().min(MAX_FRAME);
+            buf.get_mut(..cap).unwrap_or_default()
+        };
         match rustix::net::recvmsg(
             &sock,
-            &mut [IoSliceMut::new(buf)],
+            &mut [IoSliceMut::new(dst)],
             &mut control,
             RecvFlags::CMSG_CLOEXEC,
         ) {
@@ -78,6 +103,12 @@ pub fn recv_frame<S: AsFd>(
         if let RecvAncillaryMessage::ScmRights(iter) = cmsg {
             fds.extend(iter);
         }
+    }
+    if oversized {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "truncated frame",
+        ));
     }
     if r.bytes == 0 && fds.is_empty() {
         return Ok(None);
@@ -476,6 +507,92 @@ mod tests {
         assert!(send_frame(&a, &vec![0; MAX_FRAME + 1], &[]).is_err());
         drop(a);
         assert!(recv_frame(&b, &mut buf).unwrap().is_none());
+    }
+
+    #[test]
+    fn recv_frame_sizes_buffer_lazily_and_drains_oversized() {
+        let (a, b) = rustix::net::socketpair(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .unwrap();
+
+        // 1. WouldBlock on empty socket does not allocate `buf`.
+        let mut buf = Vec::new();
+        let err = recv_frame(&b, &mut buf).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(buf.capacity(), 0);
+
+        // 2. Small frame + fds grows `buf` only to the frame size, never MAX_FRAME.
+        let (r, w) = rustix::pipe::pipe().unwrap();
+        send_frame(&a, b"hello", &[r.as_fd(), w.as_fd()]).unwrap();
+        drop((r, w));
+        let (n, fds) = recv_frame(&b, &mut buf).unwrap().unwrap();
+        assert_eq!((buf.get(..n).unwrap(), fds.len()), (&b"hello"[..], 2));
+        assert!(
+            buf.capacity() < 4096,
+            "small frame must not allocate MAX_FRAME: cap={}",
+            buf.capacity()
+        );
+
+        // 3. Steady-state same-size frame reuses `buf` without reallocating.
+        let ptr = buf.as_ptr();
+        let cap = buf.capacity();
+        send_frame(&a, b"world", &[]).unwrap();
+        let (n, fds) = recv_frame(&b, &mut buf).unwrap().unwrap();
+        assert_eq!((buf.get(..n).unwrap(), fds.len()), (&b"world"[..], 0));
+        assert_eq!((buf.as_ptr(), buf.capacity()), (ptr, cap));
+
+        // 4. Exact MAX_FRAME datagram succeeds without truncation.
+        let full = vec![0xABu8; MAX_FRAME];
+        let mut full_buf = Vec::new();
+        send_frame(&a, &full, &[]).unwrap();
+        let (n, _) = recv_frame(&b, &mut full_buf).unwrap().unwrap();
+        assert_eq!(n, MAX_FRAME);
+        assert_eq!(full_buf.get(..n).unwrap(), full.as_slice());
+
+        // 5. Oversized datagram (> MAX_FRAME) is rejected, drained cleanly (next valid
+        //    frame arrives), closes attached fds, and does not allocate `buf`.
+        //    Raise socket buffers so the kernel accepts a MAX_FRAME + 1 SEQPACKET send.
+        let _ignored = rustix::net::sockopt::set_socket_send_buffer_size(&a, 256 * 1024);
+        let _ignored = rustix::net::sockopt::set_socket_recv_buffer_size(&b, 256 * 1024);
+        let oversized = vec![0x55u8; MAX_FRAME + 1];
+        let (or, ow) = rustix::pipe::pipe().unwrap();
+        let mut space = [MaybeUninit::<u8>::uninit(); rustix::cmsg_space!(ScmRights(1))];
+        let mut ctrl = SendAncillaryBuffer::new(&mut space);
+        let fd_slice = [or.as_fd()];
+        assert!(ctrl.push(SendAncillaryMessage::ScmRights(&fd_slice)));
+        let sent_oversized = rustix::net::sendmsg(
+            &a,
+            &[IoSlice::new(&oversized)],
+            &mut ctrl,
+            SendFlags::NOSIGNAL,
+        );
+        drop(or);
+        if sent_oversized.is_ok() {
+            send_frame(&a, b"after", &[]).unwrap();
+            let mut empty_buf = Vec::new();
+            let err = recv_frame(&b, &mut empty_buf).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(empty_buf.capacity(), 0);
+            // The attached fd was received and dropped, so writing to `ow` sees EPIPE.
+            assert_eq!(
+                rustix::io::write(&ow, b"x"),
+                Err(rustix::io::Errno::PIPE),
+                "oversized frame's SCM_RIGHTS fd must be closed"
+            );
+            let (n, _) = recv_frame(&b, &mut empty_buf).unwrap().unwrap();
+            assert_eq!(empty_buf.get(..n).unwrap(), b"after");
+        }
+        drop(ow);
+
+        // 6. EOF on a fresh buffer does not allocate.
+        drop(a);
+        let mut eof_buf = Vec::new();
+        assert!(recv_frame(&b, &mut eof_buf).unwrap().is_none());
+        assert_eq!(eof_buf.capacity(), 0);
     }
 
     fn test_dir(tag: &str) -> std::path::PathBuf {

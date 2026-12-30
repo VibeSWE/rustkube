@@ -218,6 +218,7 @@ where
         leases: Option<&SharedIndexInformer<LeaseObj>>,
     ) -> Result<Arc<Controller<ObjectKey, Self>>, ControllerError> {
         let me = Arc::clone(&self.me);
+        let mode = self.cfg.mode;
         let svc_lister = svcs.lister();
         let ctrl = Arc::new(Controller::new(
             self,
@@ -230,21 +231,23 @@ where
             (lbsvc::class_is_ours(s) || lbsvc::is_owned(s))
                 .then(|| ObjectKey::namespaced(&s.metadata.namespace, &s.metadata.name))
         });
-        ctrl.watch_informer(nodes, |_: &InformerEvent<NodeObj>| {
-            Some(ObjectKey::cluster(PASS_KEY))
-        });
-        if let Some(leases) = leases {
-            ctrl.watch_informer(leases, |_: &InformerEvent<LeaseObj>| {
+        if mode != LbMode::Off {
+            ctrl.watch_informer(nodes, |_: &InformerEvent<NodeObj>| {
                 Some(ObjectKey::cluster(PASS_KEY))
             });
+            if let Some(leases) = leases {
+                ctrl.watch_informer(leases, |_: &InformerEvent<LeaseObj>| {
+                    Some(ObjectKey::cluster(PASS_KEY))
+                });
+            }
+            ctrl.watch_informer(slices, move |ev: &InformerEvent<SliceObj>| {
+                let sl = ev.object();
+                let name = sl.metadata.label(SERVICE_NAME_LABEL)?;
+                let svc = svc_lister.get(&sl.metadata.namespace, name)?;
+                (lbsvc::class_is_ours(&svc) && svc.spec.external_traffic_policy == "Local")
+                    .then(|| ObjectKey::namespaced(&sl.metadata.namespace, name))
+            });
         }
-        ctrl.watch_informer(slices, move |ev: &InformerEvent<SliceObj>| {
-            let sl = ev.object();
-            let name = sl.metadata.label(SERVICE_NAME_LABEL)?;
-            let svc = svc_lister.get(&sl.metadata.namespace, name)?;
-            (lbsvc::class_is_ours(&svc) && svc.spec.external_traffic_policy == "Local")
-                .then(|| ObjectKey::namespaced(&sl.metadata.namespace, name))
-        });
         Ok(ctrl)
     }
 

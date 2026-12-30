@@ -2,11 +2,12 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use rk_api_core::core_v1 as v1;
+use rk_api_meta::Time;
 use rk_client_api::RequestContext;
 
 use super::{
     ContainerView, MESSAGE_UNKNOWN_WAS_RUNNING, PodStatusInput, REASON_STATUS_UNKNOWN,
-    StatusManager, check_container_state_transition, compute_pod_status,
+    StatusManager, check_container_state_transition, compute_pod_status, graceful_deletion_status,
 };
 use crate::runtime::{ContainerInfo, ContainerRunState};
 
@@ -226,4 +227,113 @@ fn unknown_container_preserves_recorded_termination_across_gated_republish() {
         Some(REASON_STATUS_UNKNOWN)
     );
     assert!(check_container_state_transition(&p.status, &computed, &p.spec).is_ok());
+}
+
+/// KEP-1669: graceful deletion never flips `Ready` / `ContainersReady` /
+/// `containerStatuses[].ready` to `false` on a running pod (probed or
+/// unprobed); it only advances `observedGeneration` when `generation`
+/// moved ahead of `status.observedGeneration`.
+#[test]
+fn graceful_deletion_status_preserves_serving_readiness() {
+    let mut pod = v1::Pod::default();
+    pod.metadata.generation = 2;
+    pod.metadata.deletion_timestamp = Some(Time::from_unix(1_700_000_100, 0));
+    pod.status.phase = "Running".to_owned();
+    pod.status.observed_generation = 1;
+    pod.status.container_statuses.push(v1::ContainerStatus {
+        name: "app".to_owned(),
+        ready: true,
+        started: Some(true),
+        state: v1::ContainerState {
+            running: Some(Box::new(v1::ContainerStateRunning::default())),
+            ..v1::ContainerState::default()
+        },
+        ..v1::ContainerStatus::default()
+    });
+    pod.status.conditions = vec![
+        v1::PodCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            observed_generation: 1,
+            ..v1::PodCondition::default()
+        },
+        v1::PodCondition {
+            type_: "ContainersReady".to_owned(),
+            status: "True".to_owned(),
+            observed_generation: 1,
+            ..v1::PodCondition::default()
+        },
+        v1::PodCondition {
+            type_: "PodScheduled".to_owned(),
+            status: "True".to_owned(),
+            observed_generation: 1,
+            ..v1::PodCondition::default()
+        },
+        v1::PodCondition {
+            type_: "example.com/custom-gate".to_owned(),
+            status: "True".to_owned(),
+            observed_generation: 1,
+            ..v1::PodCondition::default()
+        },
+    ];
+
+    let next = graceful_deletion_status(&pod).expect("observedGeneration update");
+    assert_eq!(next.observed_generation, 2);
+    assert!(next.container_statuses[0].ready);
+    for ty in ["Ready", "ContainersReady", "PodScheduled"] {
+        let c = next.conditions.iter().find(|c| c.type_ == ty).unwrap();
+        assert_eq!(c.status, "True", "{ty} must stay True while running");
+        assert_eq!(c.observed_generation, 2, "{ty} observedGeneration");
+    }
+    let custom = next
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "example.com/custom-gate")
+        .unwrap();
+    assert_eq!(custom.observed_generation, 1);
+
+    // Once observedGeneration catches up, no extra write is emitted.
+    pod.status = next;
+    assert!(graceful_deletion_status(&pod).is_none());
+}
+
+#[test]
+fn local_and_observed_share_single_pod_status_arc() {
+    let clock: crate::clock::SharedClock = Arc::new(crate::clock::SystemClock);
+    let server = crate::fake::FakeApiServer::new(Arc::clone(&clock));
+    let sm = StatusManager::new(
+        Arc::new(server),
+        RequestContext::new(rk_client_api::Identity::node("n1").unwrap()),
+    )
+    .with_clock(clock);
+    let mut p = v1::Pod::default();
+    p.metadata.uid = "uid-shared".to_owned();
+    p.metadata.namespace = "default".to_owned();
+    p.metadata.name = "p1".to_owned();
+    let pod = Arc::new(crate::api::Typed(p));
+    let st = v1::PodStatus {
+        phase: "Running".to_owned(),
+        ..Default::default()
+    };
+    assert!(sm.set_pod_status(&pod, &st, false));
+
+    let (_, local_arc) = sm.local_status_arc("uid-shared").expect("local arc");
+    let observed_arc = sm
+        .observed_cache()
+        .lock()
+        .unwrap()
+        .get("uid-shared")
+        .cloned()
+        .expect("observed arc");
+    assert!(
+        Arc::ptr_eq(&local_arc, &observed_arc),
+        "StatusManager::local and observed must share one Arc<PodStatus>"
+    );
+    let (_, gen_arc) = sm
+        .status_for_generation(&pod.0)
+        .expect("status_for_generation");
+    assert!(
+        Arc::ptr_eq(&local_arc, &gen_arc),
+        "status_for_generation must reuse local Arc when API pod is not newer"
+    );
 }

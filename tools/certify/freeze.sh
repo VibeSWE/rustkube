@@ -16,7 +16,11 @@ git show "$sha:conformance/ledger.toml" > "$out/ledger.toml"
 use_lld=${RUSTKUBE_USE_LLD:-1}
 use_relr=${RUSTKUBE_USE_RELR:-0}
 build_std=${RUSTKUBE_BUILD_STD:-0}
-symbol_order=${RUSTKUBE_SYMBOL_ORDER:-}
+# The function order list this build used (scripts/build-release.sh). Repeating the build
+# needs the same list: the release run keeps it as its idle-layout artifact.
+idle_layout=${RUSTKUBE_IDLE_LAYOUT:-1}
+idle_order=${CARGO_TARGET_DIR:-target}/idle-layout/x86_64-unknown-linux-gnu.order
+if [[ -s "$idle_order" ]]; then idle_layout=x86_64-unknown-linux-gnu.order; fi
 if [[ -n "${RUSTKUBE_UNWIND_TABLES:-}" ]]; then
     unwind_tables=$RUSTKUBE_UNWIND_TABLES
 elif [[ "$build_std" == "1" ]]; then
@@ -32,8 +36,6 @@ fi
     echo "tarball_sha256=$(sha256sum "$out/rustkube-$id.tar.gz" | cut -d' ' -f1)"
     echo "rustc=$(rustc -V)"
     echo "cargo=$(cargo -V)"
-    if [[ "$symbol_order" == auto ]]; then
-        echo "symbol_order_sha256=$(sha256sum "${CARGO_TARGET_DIR:-target}/idle-order.txt" | cut -d' ' -f1)"
-    fi
-    echo "command=CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTKUBE_TARGET_CPU=portable RUSTKUBE_USE_LLD=$use_lld RUSTKUBE_USE_RELR=$use_relr RUSTKUBE_BUILD_STD=$build_std RUSTKUBE_UNWIND_TABLES=$unwind_tables RUSTKUBE_SYMBOL_ORDER=$symbol_order scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror"
+    if [[ -s "$idle_order" ]]; then echo "idle_layout_sha256=$(sha256sum "$idle_order" | cut -d' ' -f1)"; fi
+    echo "command=CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTKUBE_TARGET_CPU=portable RUSTKUBE_USE_LLD=$use_lld RUSTKUBE_USE_RELR=$use_relr RUSTKUBE_BUILD_STD=$build_std RUSTKUBE_UNWIND_TABLES=$unwind_tables RUSTKUBE_IDLE_LAYOUT=$idle_layout scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror"
 } > "$out/BUILDINFO.txt"

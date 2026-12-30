@@ -98,6 +98,22 @@ impl MemoryProfile {
             Self::Low => Some((256 * 1024, 1024 * 1024)),
         }
     }
+
+    /// Connection, stream, and log-tail limits for [`rk_kubelet_streaming::KubeletServer`].
+    #[must_use]
+    pub fn kubelet_streaming_limits(self) -> rk_kubelet_streaming::ServerLimits {
+        let base = rk_kubelet_streaming::ServerLimits::default();
+        match self {
+            Self::Default => base,
+            Self::Low => rk_kubelet_streaming::ServerLimits {
+                max_connections: 128,
+                max_concurrent_streams: 32,
+                max_tail_bytes: 1024 * 1024,
+                max_total_tail_bytes: 4 * 1024 * 1024,
+                ..base
+            },
+        }
+    }
 }
 
 /// Tracks explicit history / compaction / event-ttl overrides so
@@ -214,5 +230,20 @@ mod tests {
         assert_eq!(overridden.event_ttl, Duration::from_secs(30 * 60));
 
         assert!(parse_args(["server", "--memory-profile", "tiny"]).is_err());
+    }
+
+    #[test]
+    fn kubelet_streaming_limits_scale_with_memory_profile() {
+        let def = MemoryProfile::Default.kubelet_streaming_limits();
+        let low = MemoryProfile::Low.kubelet_streaming_limits();
+        assert_eq!(def, rk_kubelet_streaming::ServerLimits::default());
+        assert_eq!(low.max_connections, 128);
+        assert_eq!(low.max_concurrent_streams, 32);
+        assert_eq!(low.max_tail_bytes, 1024 * 1024);
+        assert_eq!(low.max_total_tail_bytes, 4 * 1024 * 1024);
+        assert!(low.max_connections < def.max_connections);
+        assert!(low.max_concurrent_streams < def.max_concurrent_streams);
+        assert!(low.max_tail_bytes < def.max_tail_bytes);
+        assert!(low.max_total_tail_bytes < def.max_total_tail_bytes);
     }
 }

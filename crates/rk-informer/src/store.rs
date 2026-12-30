@@ -1549,7 +1549,7 @@ fn classify_relist_update_in_place(
 /// `writer -> hub.inner`. Holding `writer` across state mutation, `meta` SoA
 /// update, `snap_tx.send_replace`, and `EventHub` target capture guarantees
 /// strict generation monotonicity and an atomic seed-and-subscribe boundary.
-struct IndexerStoreCore {
+pub(crate) struct IndexerStoreCore {
     ops: StoreTypeOps,
     writer: Mutex<WriterState>,
     snap_tx: watch::Sender<Arc<CacheSnapshot>>,
@@ -1807,7 +1807,7 @@ impl IndexerStoreCore {
         Ok(outcome.event)
     }
 
-    fn update_resource_version(&self, rv: &str) {
+    pub(crate) fn update_resource_version(&self, rv: &str) {
         let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
         let snap = guard.update_rv(rv);
         self.publish_snapshot_only_locked(snap);
@@ -2108,6 +2108,11 @@ impl<T: ResourceObject> IndexerStore<T> {
             .and_then(|raw| raw.downcast::<T>().ok())
             .map(InformerEvent::Deleted);
         Ok((typed, targets))
+    }
+
+    #[inline]
+    pub(crate) fn core(&self) -> &IndexerStoreCore {
+        &self.core
     }
 
     #[inline]

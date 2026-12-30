@@ -14,7 +14,6 @@
 //! (carrying the previous state at the event revision), and changes outside
 //! the set are dropped.
 
-use core::any::TypeId;
 use core::cmp::Reverse;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -31,9 +30,13 @@ use bytes::Bytes;
 use rk_api_meta::Status;
 use rk_store_api::{KvEntry, KvStore, Revision, StoreError, WatchCursor, WatchEvent};
 
+use crate::erased::{ErasedObj, KindOps, kind_ops_of};
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
-use crate::pipeline::{ApiPipeline, decode_stored, parse_rv, qr, rv_string};
+use crate::pipeline::{
+    ApiPipeline, check_cluster_scope_def, decode_stored_erased, parse_rv, qr, rv_string,
+};
+use crate::registry::ResourceId;
 use crate::selector::Selectors;
 
 /// `k8s.io/initial-events-end` bookmark annotation.
@@ -92,19 +95,31 @@ pub(crate) struct RawWatchMeta {
     pub(crate) service_ip_mode: u8,
 }
 
-/// Outcome of polling [`KindWatch`] with an optional pre-decode frame cache
+/// One type-erased watch event produced by [`WatchCore`].
+pub(crate) enum ErasedWatchItem {
+    Added(ErasedObj),
+    Modified(ErasedObj),
+    Deleted(ErasedObj),
+    Bookmark {
+        rev: Revision,
+        initial_events_end: bool,
+    },
+    Error(Box<Status>),
+}
+
+/// Outcome of polling [`WatchCore`] with an optional pre-decode frame cache
 /// probe.
-pub(crate) enum PolledWatch<K> {
+pub(crate) enum PolledErasedWatch {
     /// Pre-serialized frame hit in `WatchFrameCache` (object decode skipped).
     Cached(crate::rest::WatchOut),
     /// Normal decoded item plus optional [`RawWatchMeta`] for populating the
     /// pre-decode cache entry.
-    Item(WatchItem<K>, Option<RawWatchMeta>),
+    Item(ErasedWatchItem, Option<RawWatchMeta>),
 }
 
 #[inline]
-fn service_ip_mode_byte<K: ApiKind>(families: crate::alloc::ClusterIpFamilies) -> u8 {
-    if K::DEF.id != crate::registry::ResourceId::Services {
+fn service_ip_mode_byte(id: ResourceId, families: crate::alloc::ClusterIpFamilies) -> u8 {
+    if id != ResourceId::Services {
         return 0;
     }
     match families {
@@ -168,11 +183,12 @@ impl NodeFilter {
     const MAX_VALUE: usize = 8 * 1024;
     const MAX_NAME: usize = 256;
 
-    fn for_watch<K: ApiKind>(
+    fn for_watch_id(
+        id: ResourceId,
         sel: &Selectors,
         shared: &Mutex<std::sync::Weak<PodNodes>>,
     ) -> Option<Self> {
-        if TypeId::of::<K>() != TypeId::of::<rk_api_core::Pod>() {
+        if id != ResourceId::Pods {
             return None;
         }
         let term = sel
@@ -207,8 +223,12 @@ impl NodeFilter {
     }
 }
 
-/// Typed, selector-filtered watch.
-pub struct KindWatch<K, W> {
+/// Type-erased core state of a selector-filtered watch over cursor `W`.
+///
+/// Shared across all 64 built-in kinds so polling, progress bookmarks,
+/// dual-prefix merging, and `WatchFrameCache` probing compile once per cursor
+/// type `W` rather than 64 times per `K`.
+pub(crate) struct WatchCore<W> {
     cursor: Option<W>,
     dual: Option<Box<DualWatch<W>>>,
     wait_fresh: Option<Box<WaitFresh<W>>>,
@@ -230,6 +250,11 @@ pub struct KindWatch<K, W> {
     /// Cluster-configured Service IP families for `defaultOnRead` decoration
     /// (upstream `pkg/registry/core/service/storage/storage.go:124,227-326`).
     service_ip_families: crate::alloc::ClusterIpFamilies,
+}
+
+/// Typed, selector-filtered watch.
+pub struct KindWatch<K, W> {
+    core: WatchCore<W>,
     _kind: PhantomData<fn() -> K>,
 }
 
@@ -238,9 +263,11 @@ impl<K, W> core::fmt::Debug for KindWatch<K, W> {
         f.debug_struct("KindWatch")
             .field(
                 "open",
-                &(self.cursor.is_some() || self.dual.is_some() || self.wait_fresh.is_some()),
+                &(self.core.cursor.is_some()
+                    || self.core.dual.is_some()
+                    || self.core.wait_fresh.is_some()),
             )
-            .field("last_rev", &self.last_rev)
+            .field("last_rev", &self.core.last_rev)
             .finish_non_exhaustive()
     }
 }
@@ -1187,7 +1214,7 @@ pub fn bookmark_object<K: ApiKind>(rev: Revision, initial_events_end: bool) -> K
     b
 }
 
-impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
+impl<W: WatchCursor> WatchCore<W> {
     fn new(
         cursor: Option<W>,
         sel: Selectors,
@@ -1211,7 +1238,6 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             rev_open: false,
             service_ip_families,
             node_filter: None,
-            _kind: PhantomData,
         }
     }
 
@@ -1238,7 +1264,6 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             rev_open: false,
             service_ip_families,
             node_filter: None,
-            _kind: PhantomData,
         }
     }
 
@@ -1263,7 +1288,6 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             rev_open: false,
             service_ip_families,
             node_filter: None,
-            _kind: PhantomData,
         }
     }
 
@@ -1282,25 +1306,15 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             rev_open: false,
             service_ip_families: crate::alloc::ClusterIpFamilies::SingleV4,
             node_filter: None,
-            _kind: PhantomData,
         }
     }
 
     /// Revision of the last delivered event (progress for bookmarks).
-    pub fn last_revision(&self) -> Revision {
+    pub(crate) fn last_revision(&self) -> Revision {
         self.last_rev
     }
 
-    /// Advances progress to the highest revision `<= rev` that the underlying
-    /// cursor explicitly confirms drained via
-    /// [`WatchCursor::confirmed_progress`].
-    ///
-    /// Callers sample `rev` from [`KvStore::watch_progress_revision`]
-    /// **before** the [`Self::poll_item`] that just returned `Pending`. Cursors
-    /// that cannot confirm drained progress (the default `None`, e.g.
-    /// buffering/reordering cursors) keep event-only progress; dual-prefix
-    /// watches also keep event-only progress.
-    pub fn observe_progress(&mut self, rev: Revision) {
+    pub(crate) fn observe_progress(&mut self, rev: Revision) {
         if self.dual.is_some()
             || !self.initial_done
             || self.rev_open
@@ -1320,9 +1334,6 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         self.last_rev = self.last_rev.max(confirmed.min(rev));
     }
 
-    /// Whether an idle progress tick may drain the cursor and advance progress
-    /// via [`Self::observe_progress`]: bookmarks opted in, initial snapshot
-    /// finished, single-prefix open cursor with no pending error or fresh wait.
     pub(crate) fn can_observe_progress(&self) -> bool {
         self.allow_bookmarks
             && self.initial_done
@@ -1332,12 +1343,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             && self.cursor.as_ref().is_some_and(|c| !c.is_closed())
     }
 
-    /// Whether a periodic progress bookmark may be sent now: requested, the
-    /// underlying cursor is still open and on a revision boundary, the initial
-    /// snapshot (if any) is fully delivered, the store has reached any
-    /// requested future `resourceVersion`, and no revision is partially
-    /// delivered.
-    pub fn bookmarks_allowed(&self) -> bool {
+    pub(crate) fn bookmarks_allowed(&self) -> bool {
         let open = self
             .cursor
             .as_ref()
@@ -1352,34 +1358,23 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             && self.dual.as_ref().is_none_or(|d| !d.has_pending_work())
     }
 
-    /// The initial snapshot (if any) has been delivered.
-    pub fn initial_events_done(&self) -> bool {
+    pub(crate) fn initial_events_done(&self) -> bool {
         self.initial_done
     }
 
-    /// Whether the watch is waiting for the store to reach a future RV before
-    /// opening its WatchList snapshot.
-    pub fn is_waiting_fresh(&self) -> bool {
+    pub(crate) fn is_waiting_fresh(&self) -> bool {
         self.wait_fresh.is_some()
     }
 
-    /// Polls the next event; `Ready(None)` once the watch has terminated.
-    pub fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchItem<K>>> {
-        match self.poll_item_with_probe(cx, |_, _| None) {
-            Poll::Pending | Poll::Ready(Some(PolledWatch::Cached(_))) => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(PolledWatch::Item(item, _))) => Poll::Ready(Some(item)),
-        }
-    }
-
     /// Polls the next event, running `probe` on `sel.is_everything()` events
-    /// BEFORE calling `decode_stored::<K>` so `(N-1)/N` concurrent watchers
+    /// BEFORE calling `decode_stored_erased` so `(N-1)/N` concurrent watchers
     /// skip protobuf decoding entirely on a `WatchFrameCache` hit.
-    pub(crate) fn poll_item_with_probe<F>(
+    pub(crate) fn poll_erased_with_probe<F>(
         &mut self,
         cx: &mut Context<'_>,
+        ops: &'static KindOps,
         mut probe: F,
-    ) -> Poll<Option<PolledWatch<K>>>
+    ) -> Poll<Option<PolledErasedWatch>>
     where
         F: FnMut(rk_wire::EventType, &RawWatchMeta) -> Option<crate::rest::WatchOut>,
     {
@@ -1388,7 +1383,10 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 self.cursor = None;
                 self.dual = None;
                 self.wait_fresh = None;
-                return Poll::Ready(Some(PolledWatch::Item(WatchItem::Error(e), None)));
+                return Poll::Ready(Some(PolledErasedWatch::Item(
+                    ErasedWatchItem::Error(e),
+                    None,
+                )));
             }
             if let Some(wait) = self.wait_fresh.as_mut() {
                 match wait.poll(cx) {
@@ -1422,7 +1420,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                         self.dual = None;
                     }
                     Poll::Ready(Ok(step)) => {
-                        if let Some(polled) = self.map_dual_step(step, &mut probe) {
+                        if let Some(polled) = self.map_dual_step(ops, step, &mut probe) {
                             return Poll::Ready(Some(polled));
                         }
                     }
@@ -1437,16 +1435,13 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 Poll::Ready(Err(StoreError::Transient(why)))
                     if why == rk_store_api::WATCH_OVERFLOWED =>
                 {
-                    // Slow-consumer overflow while history is still retained:
-                    // close the watch cleanly without an in-stream 410 ERROR
-                    // (upstream `cache_watcher.go:186`).
                     self.cursor = None;
                     return Poll::Ready(None);
                 }
                 Poll::Ready(Err(e)) => self.pending_error = Some(error_status(&e)),
                 Poll::Ready(Ok(ev)) => {
                     let more = cursor.rev_has_more();
-                    if let Some(polled) = self.map_event(ev, more, &mut probe) {
+                    if let Some(polled) = self.map_event(ops, ev, more, &mut probe) {
                         return Poll::Ready(Some(polled));
                     }
                 }
@@ -1454,7 +1449,12 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
     }
 
-    fn map_dual_step<F>(&mut self, step: DualStep, probe: &mut F) -> Option<PolledWatch<K>>
+    fn map_dual_step<F>(
+        &mut self,
+        ops: &'static KindOps,
+        step: DualStep,
+        probe: &mut F,
+    ) -> Option<PolledErasedWatch>
     where
         F: FnMut(rk_wire::EventType, &RawWatchMeta) -> Option<crate::rest::WatchOut>,
     {
@@ -1475,22 +1475,20 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 if self.initial_done {
                     self.last_rev = self.last_rev.max(rev);
                 }
-                show.then_some(PolledWatch::Item(
-                    WatchItem::Bookmark {
+                show.then_some(PolledErasedWatch::Item(
+                    ErasedWatchItem::Bookmark {
                         rev,
                         initial_events_end,
                     },
                     None,
                 ))
             }
-            // Progress through a live revision only advances at its
-            // `Progress` step, once every transition of it was emitted.
             DualStep::Transition { prev, cur, rev } => {
                 if self.initial_done && rev <= self.min_rev {
                     return None;
                 }
                 self.rev_open = self.initial_done;
-                self.transition(prev.as_ref(), cur.as_ref(), rev, probe)
+                self.transition(ops, prev.as_ref(), cur.as_ref(), rev, probe)
             }
             DualStep::Progress(rev) => {
                 self.rev_open = false;
@@ -1502,18 +1500,12 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
     }
 
-    /// Non-blocking poll.
-    pub fn try_next(&mut self) -> Option<WatchItem<K>> {
-        let mut cx = Context::from_waker(core::task::Waker::noop());
-        match self.poll_item(&mut cx) {
-            Poll::Ready(item) => item,
-            Poll::Pending => None,
-        }
-    }
-
-    /// A cached non-match is equivalent to an absent side of a selector
-    /// transition. Check both sides independently, including on deletion.
-    fn candidate_at(&mut self, e: &KvEntry, rev: Revision) -> Result<Option<K>, WatchItem<K>> {
+    fn candidate_at(
+        &mut self,
+        ops: &'static KindOps,
+        e: &KvEntry,
+        rev: Revision,
+    ) -> Result<Option<ErasedObj>, ErasedWatchItem> {
         let mut fill = None;
         if let Some(filter) = &self.node_filter {
             if let Some(slot) = filter.slot(e) {
@@ -1530,13 +1522,11 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 }
             }
         }
-        match decode_stored::<K>(e) {
+        match decode_stored_erased(ops, e) {
             Ok(mut o) => {
                 if let Some(svc) = o.service_mut() {
                     crate::alloc::default_on_read_service(svc, self.service_ip_families);
                 }
-                // `decode_stored` already rendered `e.mod_rev`: only an event
-                // at another revision (a deleted state) re-renders it.
                 if rev != e.mod_rev {
                     o.meta_mut().resource_version = rv_string(rev);
                 }
@@ -1559,12 +1549,18 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             Err(err) => {
                 self.cursor = None;
                 self.dual = None;
-                Err(WatchItem::Error(Box::new(err.into_status())))
+                Err(ErasedWatchItem::Error(Box::new(err.into_status())))
             }
         }
     }
 
-    fn map_event<F>(&mut self, ev: WatchEvent, more: bool, probe: &mut F) -> Option<PolledWatch<K>>
+    fn map_event<F>(
+        &mut self,
+        ops: &'static KindOps,
+        ev: WatchEvent,
+        more: bool,
+        probe: &mut F,
+    ) -> Option<PolledErasedWatch>
     where
         F: FnMut(rk_wire::EventType, &RawWatchMeta) -> Option<crate::rest::WatchOut>,
     {
@@ -1587,8 +1583,8 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             if self.initial_done {
                 self.last_rev = self.last_rev.max(rev);
             }
-            return show.then_some(PolledWatch::Item(
-                WatchItem::Bookmark {
+            return show.then_some(PolledErasedWatch::Item(
+                ErasedWatchItem::Bookmark {
                     rev,
                     initial_events_end,
                 },
@@ -1604,17 +1600,14 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
         let item = match ev {
             WatchEvent::Bookmark { .. } => return None,
-            WatchEvent::Added { entry } => self.transition(None, Some(&entry), rev, probe),
+            WatchEvent::Added { entry } => self.transition(ops, None, Some(&entry), rev, probe),
             WatchEvent::Modified { entry, prev } => {
-                self.transition(Some(&prev), Some(&entry), rev, probe)
+                self.transition(ops, Some(&prev), Some(&entry), rev, probe)
             }
-            WatchEvent::Deleted { prev, rev } => self.transition(Some(&prev), None, rev, probe),
+            WatchEvent::Deleted { prev, rev } => {
+                self.transition(ops, Some(&prev), None, rev, probe)
+            }
         };
-        // Every consumed (delivered or filtered) event advances progress only
-        // once its whole atomic revision has been consumed (`!more`, honouring
-        // `WatchCursor::rev_has_more`, upstream `watch_cache_history.go:240`),
-        // and only after the snapshot: snapshot events are not ordered by
-        // revision.
         if self.initial_done {
             self.rev_open = more;
             if !more {
@@ -1626,16 +1619,16 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 
     fn transition<F>(
         &mut self,
+        ops: &'static KindOps,
         prev: Option<&KvEntry>,
         cur: Option<&KvEntry>,
         rev: Revision,
         probe: &mut F,
-    ) -> Option<PolledWatch<K>>
+    ) -> Option<PolledErasedWatch>
     where
         F: FnMut(rk_wire::EventType, &RawWatchMeta) -> Option<crate::rest::WatchOut>,
     {
-        let everything = self.sel.is_everything();
-        if everything {
+        if self.sel.is_everything() {
             let (ev_ty, entry) = match (prev, cur) {
                 (Some(_), Some(c)) => (rk_wire::EventType::Modified, c),
                 (None, Some(c)) => (rk_wire::EventType::Added, c),
@@ -1646,26 +1639,26 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                 key: entry.key.clone(),
                 entry_mod_rev: entry.mod_rev.get(),
                 event_rev: rev.get(),
-                service_ip_mode: service_ip_mode_byte::<K>(self.service_ip_families),
+                service_ip_mode: service_ip_mode_byte(ops.def.id, self.service_ip_families),
             };
             if let Some(hit) = probe(ev_ty, &rm) {
-                return Some(PolledWatch::Cached(hit));
+                return Some(PolledErasedWatch::Cached(hit));
             }
-            return match self.candidate_at(entry, rev) {
+            return match self.candidate_at(ops, entry, rev) {
                 Ok(Some(o)) => {
                     let item = match ev_ty {
-                        rk_wire::EventType::Added => WatchItem::Added(o),
-                        rk_wire::EventType::Modified => WatchItem::Modified(o),
-                        rk_wire::EventType::Deleted => WatchItem::Deleted(o),
+                        rk_wire::EventType::Added => ErasedWatchItem::Added(o),
+                        rk_wire::EventType::Modified => ErasedWatchItem::Modified(o),
+                        rk_wire::EventType::Deleted => ErasedWatchItem::Deleted(o),
                         _ => return None,
                     };
-                    Some(PolledWatch::Item(item, Some(rm)))
+                    Some(PolledErasedWatch::Item(item, Some(rm)))
                 }
                 Ok(None) => None,
-                Err(item) => Some(PolledWatch::Item(item, None)),
+                Err(item) => Some(PolledErasedWatch::Item(item, None)),
             };
         }
-        let (prev_may_match, cur_may_match) = if K::DEF.id == crate::registry::ResourceId::Pods {
+        let (prev_may_match, cur_may_match) = if ops.def.id == ResourceId::Pods {
             if let crate::selector::ExactField::Exact(want) = self.sel.fields.exact_node_name() {
                 let pm = prev.is_some_and(|e| {
                     crate::pipeline::extract_pod_node_name(&e.value).is_none_or(|n| n == want)
@@ -1684,54 +1677,121 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             (prev.is_some(), cur.is_some())
         };
         let cur_obj = match cur.filter(|_| cur_may_match) {
-            Some(e) => match self.candidate_at(e, rev) {
+            Some(e) => match self.candidate_at(ops, e, rev) {
                 Ok(o) => o,
-                Err(item) => return Some(PolledWatch::Item(item, None)),
+                Err(item) => return Some(PolledErasedWatch::Item(item, None)),
             },
             None => None,
         };
         let cur_match = if cur.is_some() {
-            Some(cur_obj.as_ref().is_some_and(|o| self.sel.matches(o)))
+            Some(
+                cur_obj
+                    .as_ref()
+                    .is_some_and(|o| self.sel.matches_erased(&**o)),
+            )
         } else {
             None
         };
         let need_prev = prev_may_match && (cur.is_none() || prev.is_some());
         let prev_obj = match prev.filter(|_| need_prev) {
-            Some(e) => match self.candidate_at(e, rev) {
+            Some(e) => match self.candidate_at(ops, e, rev) {
                 Ok(o) => o,
-                Err(item) => return Some(PolledWatch::Item(item, None)),
+                Err(item) => return Some(PolledErasedWatch::Item(item, None)),
             },
             None => None,
         };
         let prev_match = if prev.is_some() {
-            Some(prev_obj.as_ref().is_some_and(|o| self.sel.matches(o)))
+            Some(
+                prev_obj
+                    .as_ref()
+                    .is_some_and(|o| self.sel.matches_erased(&**o)),
+            )
         } else {
             None
         };
         match (prev_match, cur_match) {
             (Some(true), Some(true)) => {
-                cur_obj.map(|o| PolledWatch::Item(WatchItem::Modified(o), None))
+                cur_obj.map(|o| PolledErasedWatch::Item(ErasedWatchItem::Modified(o), None))
             }
             (None | Some(false), Some(true)) => {
-                cur_obj.map(|o| PolledWatch::Item(WatchItem::Added(o), None))
+                cur_obj.map(|o| PolledErasedWatch::Item(ErasedWatchItem::Added(o), None))
             }
             (Some(true), None | Some(false)) => {
-                prev_obj.map(|o| PolledWatch::Item(WatchItem::Deleted(o), None))
+                prev_obj.map(|o| PolledErasedWatch::Item(ErasedWatchItem::Deleted(o), None))
             }
             _ => None,
         }
     }
 }
 
+impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
+    /// Revision of the last delivered event (progress for bookmarks).
+    pub fn last_revision(&self) -> Revision {
+        self.core.last_revision()
+    }
+
+    /// Advances progress to the highest revision `<= rev` that the underlying
+    /// cursor explicitly confirms drained via
+    /// [`WatchCursor::confirmed_progress`].
+    pub fn observe_progress(&mut self, rev: Revision) {
+        self.core.observe_progress(rev);
+    }
+
+    /// Whether a periodic progress bookmark may be sent now.
+    pub fn bookmarks_allowed(&self) -> bool {
+        self.core.bookmarks_allowed()
+    }
+
+    /// The initial snapshot (if any) has been delivered.
+    pub fn initial_events_done(&self) -> bool {
+        self.core.initial_events_done()
+    }
+
+    /// Whether the watch is waiting for the store to reach a future RV before
+    /// opening its WatchList snapshot.
+    pub fn is_waiting_fresh(&self) -> bool {
+        self.core.is_waiting_fresh()
+    }
+
+    /// Polls the next event; `Ready(None)` once the watch has terminated.
+    pub fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchItem<K>>> {
+        match self
+            .core
+            .poll_erased_with_probe(cx, kind_ops_of::<K>(), |_, _| None)
+        {
+            Poll::Pending | Poll::Ready(Some(PolledErasedWatch::Cached(_))) => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(PolledErasedWatch::Item(item, _))) => {
+                let typed = match item {
+                    ErasedWatchItem::Added(o) => WatchItem::Added(o.into_typed::<K>()),
+                    ErasedWatchItem::Modified(o) => WatchItem::Modified(o.into_typed::<K>()),
+                    ErasedWatchItem::Deleted(o) => WatchItem::Deleted(o.into_typed::<K>()),
+                    ErasedWatchItem::Bookmark {
+                        rev,
+                        initial_events_end,
+                    } => WatchItem::Bookmark {
+                        rev,
+                        initial_events_end,
+                    },
+                    ErasedWatchItem::Error(s) => WatchItem::Error(s),
+                };
+                Poll::Ready(Some(typed))
+            }
+        }
+    }
+
+    /// Non-blocking poll.
+    pub fn try_next(&mut self) -> Option<WatchItem<K>> {
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        match self.poll_item(&mut cx) {
+            Poll::Ready(item) => item,
+            Poll::Pending => None,
+        }
+    }
+}
+
 impl<S: KvStore> ApiPipeline<S> {
     /// WATCH (or KEP-3157 WatchList with `sendInitialEvents=true`).
-    ///
-    /// Whenever `resourceVersion` is unset (omitted or `""`; explicit `"0"`
-    /// still uses the local snapshot), obtains a linearizable
-    /// [`KvStore::read_index`] revision first (see `watch_needs_read_index`)
-    /// so a lagging or freshly restarted replica waits via [`WaitFresh`]
-    /// rather than opening a stale local snapshot. A `read_index()` failure is
-    /// returned as an error (`503` / `504`), never downgraded to a stale read.
     pub async fn watch<K: ApiKind>(
         &self,
         ns: &str,
@@ -1751,33 +1811,26 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        self.watch_with_min_rev::<K>(ns, p, linear_rev)
+        let core = self.open_watch_core(kind_ops_of::<K>(), ns, p, linear_rev)?;
+        Ok(KindWatch {
+            core,
+            _kind: PhantomData,
+        })
     }
 
-    /// WATCH with an optional linearizable `read_index()` revision obtained
-    /// when `resourceVersion` is unset (see [`watch_needs_read_index`]).
+    /// Type-erased core watch opener shared across all 64 built-in kinds.
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn watch_with_min_rev<K: ApiKind>(
+    pub(crate) fn open_watch_core(
         &self,
+        ops: &'static KindOps,
         ns: &str,
         p: &WatchParams,
         linear_rev: Option<Revision>,
-    ) -> ApiResult<KindWatch<K, S::Watch>> {
-        let mut watch = self.open_kind_watch::<K>(ns, p, linear_rev)?;
-        watch.node_filter = NodeFilter::for_watch::<K>(&watch.sel, &self.pod_nodes);
-        Ok(watch)
-    }
-
-    #[allow(clippy::too_many_lines)]
-    fn open_kind_watch<K: ApiKind>(
-        &self,
-        ns: &str,
-        p: &WatchParams,
-        linear_rev: Option<Revision>,
-    ) -> ApiResult<KindWatch<K, S::Watch>> {
-        crate::pipeline::check_cluster_scope::<K>(ns)?;
-        let sel = Selectors::of_watch::<K>(p)?;
-        let mut eff_ns: Option<&str> = if !K::DEF.namespaced {
+    ) -> ApiResult<WatchCore<S::Watch>> {
+        let def = ops.def;
+        check_cluster_scope_def(def, ns)?;
+        let sel = Selectors::of_watch_ops(ops, p)?;
+        let mut eff_ns: Option<&str> = if !def.namespaced {
             Some("")
         } else if !ns.is_empty() {
             Some(ns)
@@ -1790,14 +1843,14 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        let mut prefix = K::DEF.collection_prefix(ns);
-        let mut legacy_prefix = K::DEF.legacy_collection_prefix(ns);
-        if K::DEF.namespaced && ns.is_empty() {
+        let mut prefix = def.collection_prefix(ns);
+        let mut legacy_prefix = def.legacy_collection_prefix(ns);
+        if def.namespaced && ns.is_empty() {
             if let Some(sel_ns) = eff_ns {
-                let narrow = K::DEF.collection_prefix(sel_ns);
+                let narrow = def.collection_prefix(sel_ns);
                 if ApiError::validate_storage_key(&narrow).is_ok() {
                     prefix = narrow;
-                    legacy_prefix = K::DEF.legacy_collection_prefix(sel_ns);
+                    legacy_prefix = def.legacy_collection_prefix(sel_ns);
                 } else {
                     eff_ns = None;
                 }
@@ -1808,7 +1861,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 (eff_ns, sel.fields.exact_name())
             {
                 if !name.is_empty() && !name.contains('/') && !ApiError::has_dot_segment(name) {
-                    let key = K::DEF.key(ens, name);
+                    let key = def.key(ens, name);
                     if ApiError::validate_storage_key(&key).is_ok() {
                         prefix = key;
                     }
@@ -1816,8 +1869,8 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         let parsed_rv = parse_rv(p.resource_version.as_str())?;
-
         let service_ip_families = self.service_alloc.ip_families();
+        let node_filter = NodeFilter::for_watch_id(def.id, &sel, &self.pod_nodes);
         let (use_watchlist, hide_end, requested) = match (p.send_initial_events, parsed_rv) {
             (Some(true), Some(r)) if r > self.store.current_revision() => {
                 let opener = Box::new(StoreWatchOpener {
@@ -1827,16 +1880,14 @@ impl<S: KvStore> ApiPipeline<S> {
                 });
                 let wait = WaitFresh::new(r, opener, WATCH_FRESH_WAIT);
                 let hide_end = !p.allow_bookmarks;
-                let watch = KindWatch::waiting_fresh(wait, sel, p, hide_end, service_ip_families);
-                return Ok(watch);
+                let mut core =
+                    WatchCore::waiting_fresh(wait, sel, p, hide_end, service_ip_families);
+                core.node_filter = node_filter;
+                return Ok(core);
             }
             (Some(true) | None, None)
                 if linear_rev.is_some_and(|r| r > self.store.current_revision()) =>
             {
-                // `RV=""` with or without `sendInitialEvents`: the initial
-                // snapshot must not predate the linearizable revision. The
-                // legacy (`sendInitialEvents` unset) form never emits the
-                // initial-events-end bookmark.
                 let target = linear_rev.unwrap_or(Revision(0));
                 let hide_end = p.send_initial_events.is_none() || !p.allow_bookmarks;
                 let opener = Box::new(StoreWatchOpener {
@@ -1845,13 +1896,14 @@ impl<S: KvStore> ApiPipeline<S> {
                     legacy_prefix,
                 });
                 let wait = WaitFresh::new(target, opener, WATCH_FRESH_WAIT);
-                let watch = KindWatch::waiting_fresh(wait, sel, p, hide_end, service_ip_families);
-                return Ok(watch);
+                let mut core =
+                    WatchCore::waiting_fresh(wait, sel, p, hide_end, service_ip_families);
+                core.node_filter = node_filter;
+                return Ok(core);
             }
             (Some(true), _) => (true, !p.allow_bookmarks, None),
             (None, None) => (true, true, None),
             (Some(false), None) => {
-                // No snapshot: start at the linearizable (or current) revision.
                 let r = linear_rev.unwrap_or_else(|| self.store.current_revision());
                 (false, false, Some(r))
             }
@@ -1860,10 +1912,6 @@ impl<S: KvStore> ApiPipeline<S> {
         let fail_rev = requested.unwrap_or_else(|| self.store.current_revision());
 
         if let Some(legacy_prefix) = legacy_prefix {
-            // One revision-ordered cursor registered on exactly both
-            // prefixes (other namespaces never charge its queue); companion
-            // keys are resolved on demand (no snapshot slot, no listing).
-            // Every acquisition error propagates.
             let prefixes = [prefix.as_bytes(), legacy_prefix.as_bytes()];
             let opened = if use_watchlist {
                 self.store
@@ -1886,7 +1934,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     let reader = Box::new(StoreReader(Arc::clone(&self.store)));
                     let dual =
                         DualWatch::new(c, prefix, legacy_prefix, reader, use_watchlist, min_rev);
-                    Ok(KindWatch::new_dual(
+                    let mut core = WatchCore::new_dual(
                         dual,
                         sel,
                         p,
@@ -1894,12 +1942,14 @@ impl<S: KvStore> ApiPipeline<S> {
                         start,
                         min_rev,
                         service_ip_families,
-                    ))
+                    );
+                    core.node_filter = node_filter;
+                    Ok(core)
                 }
                 Err(e @ StoreError::Compacted { .. }) => {
-                    Ok(KindWatch::failed(error_status(&e), fail_rev))
+                    Ok(WatchCore::failed(error_status(&e), fail_rev))
                 }
-                Err(e) => Err(ApiError::store(qr::<K>(), "", &e)),
+                Err(e) => Err(ApiError::store(ops.qr(), "", &e)),
             };
         }
 
@@ -1920,81 +1970,26 @@ impl<S: KvStore> ApiPipeline<S> {
             .map(|(c, sub_from)| (c, Some(sub_from), req))
         };
         match opened {
-            Ok((c, start, min_rev)) => Ok(KindWatch::new(
-                Some(c),
-                sel,
-                p,
-                hide_end,
-                start,
-                min_rev,
-                service_ip_families,
-            )),
-            Err(e @ StoreError::Compacted { .. }) => {
-                Ok(KindWatch::failed(error_status(&e), fail_rev))
+            Ok((c, start, min_rev)) => {
+                let mut core = WatchCore::new(
+                    Some(c),
+                    sel,
+                    p,
+                    hide_end,
+                    start,
+                    min_rev,
+                    service_ip_families,
+                );
+                core.node_filter = node_filter;
+                Ok(core)
             }
-            Err(e) => Err(ApiError::store(qr::<K>(), "", &e)),
+            Err(e @ StoreError::Compacted { .. }) => {
+                Ok(WatchCore::failed(error_status(&e), fail_rev))
+            }
+            Err(e) => Err(ApiError::store(ops.qr(), "", &e)),
         }
     }
 }
 
 #[cfg(test)]
-mod alarm_tests {
-    use super::*;
-    use std::sync::atomic::AtomicUsize;
-
-    struct OrderWaker {
-        id: usize,
-        log: Arc<(Mutex<Vec<usize>>, Condvar)>,
-        count: Arc<AtomicUsize>,
-    }
-
-    impl std::task::Wake for OrderWaker {
-        fn wake(self: Arc<Self>) {
-            let (lock, cv) = &*self.log;
-            let mut v = lock.lock().unwrap();
-            v.push(self.id);
-            self.count.fetch_add(1, Ordering::SeqCst);
-            cv.notify_all();
-        }
-    }
-
-    /// Concurrent `ThreadAlarm` handles share a single global timer hub/thread,
-    /// wake in deadline order, and cancel cleanly when dropped.
-    #[test]
-    fn shared_thread_alarm_multiplexes_concurrent_waiters_and_cancels_on_drop() {
-        let a_late = ThreadAlarm::spawn().unwrap();
-        let a_early = ThreadAlarm::spawn().unwrap();
-        let a_cancelled = ThreadAlarm::spawn().unwrap();
-        assert!(Arc::ptr_eq(a_late.hub, a_early.hub));
-        assert!(Arc::ptr_eq(a_early.hub, a_cancelled.hub));
-
-        let log = Arc::new((Mutex::new(Vec::new()), Condvar::new()));
-        let count = Arc::new(AtomicUsize::new(0));
-        let mk = |id| {
-            Waker::from(Arc::new(OrderWaker {
-                id,
-                log: Arc::clone(&log),
-                count: Arc::clone(&count),
-            }))
-        };
-        let now = Instant::now();
-        // Arm later timer first, then earlier timer (must preempt sleep), plus a
-        // cancelled timer that must never fire.
-        a_late.arm(now + Duration::from_millis(80), &mk(2));
-        a_cancelled.arm(now + Duration::from_millis(20), &mk(99));
-        drop(a_cancelled);
-        a_early.arm(now + Duration::from_millis(30), &mk(1));
-
-        let (lock, cv) = &*log;
-        let g = lock.lock().unwrap();
-        let (g, timeout) = cv
-            .wait_timeout_while(g, Duration::from_secs(3), |v| v.len() < 2)
-            .unwrap();
-        assert!(!timeout.timed_out(), "alarms did not fire in time: {g:?}");
-        assert_eq!(
-            *g,
-            vec![1, 2],
-            "alarms must fire in deadline order without cancelled id"
-        );
-    }
-}
+mod alarm_tests;

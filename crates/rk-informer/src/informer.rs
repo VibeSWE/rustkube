@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use rk_api_meta::ObjectMeta;
 use rk_client_api::{
-    ClientError, ClientErrorKind, ClientWatchEvent, Identity, ListOptions, NamespaceScope,
-    RequestContext, ResourceObject, RkClient, WatchOptions, WatchStream,
+    ClientError, ClientErrorKind, ClientWatchEvent, CollectionRef, Identity, ListOptions,
+    NamespaceScope, RequestContext, ResourceObject, RkClient, WatchOptions, WatchStream,
 };
 use tokio::sync::{Notify, watch};
 
@@ -25,6 +25,9 @@ use crate::events::{
 use crate::index::IndexDef;
 use crate::key::validate_meta_key;
 use crate::store::{IndexerStore, Lister, StagedSnapshot, StoreTypeOps};
+
+mod raw_driver;
+use self::raw_driver::RawWatchDriver;
 
 /// Default page size passed in `ListOptions.limit` during initial list and relist.
 pub const DEFAULT_LIST_PAGE_LIMIT: i64 = 500;
@@ -1401,18 +1404,45 @@ impl<C: RkClient, T: ResourceObject> ReflectorOps for TypedReflectorOps<'_, C, T
         opts: WatchOptions,
     ) -> BoxFut<'a, Result<Box<dyn ErasedWatchDriver + 'a>, ClientError>> {
         Box::pin(async move {
-            let stream = self
-                .client
-                .watch_typed::<T>(
-                    &self.inner.runtime.config.request_context,
-                    self.inner.runtime.config.scope.clone(),
-                    &opts,
-                )
-                .await?;
-            Ok(Box::new(TypedWatchDriver {
-                stream,
-                inner: Arc::clone(self.inner),
-            }) as Box<dyn ErasedWatchDriver + 'a>)
+            if self.client.watch_typed_uses_raw() {
+                let scope = self.inner.runtime.config.scope.clone();
+                if !T::is_namespaced() {
+                    if let NamespaceScope::Namespaced(ns) = &scope {
+                        return Err(ClientError::invalid_argument(format!(
+                            "cluster-scoped resource cannot be listed or watched in namespace {ns:?}"
+                        )));
+                    }
+                }
+                opts.validate()?;
+                let collection = CollectionRef::new(T::gvr(), scope);
+                let stream = self
+                    .client
+                    .watch(
+                        &self.inner.runtime.config.request_context,
+                        &collection,
+                        &opts,
+                    )
+                    .await?;
+                Ok(Box::new(RawWatchDriver::new(
+                    stream,
+                    &self.inner.runtime,
+                    self.inner.store.core(),
+                    &**self.inner,
+                )) as Box<dyn ErasedWatchDriver + 'a>)
+            } else {
+                let stream = self
+                    .client
+                    .watch_typed::<T>(
+                        &self.inner.runtime.config.request_context,
+                        self.inner.runtime.config.scope.clone(),
+                        &opts,
+                    )
+                    .await?;
+                Ok(Box::new(TypedWatchDriver {
+                    stream,
+                    inner: Arc::clone(self.inner),
+                }) as Box<dyn ErasedWatchDriver + 'a>)
+            }
         })
     }
 

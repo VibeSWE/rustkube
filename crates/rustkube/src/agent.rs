@@ -4895,6 +4895,7 @@ async fn start_endpoint(
         log_root: cfg.effective_log_root(),
         configz: kubelet.configz(cfg, node_ip),
         node_log_query: cfg.enable_system_log_query,
+        memory_profile: cfg.memory_profile,
     };
     let (task, state) = kubelet_endpoint::spawn(params, listener, bg.signal());
     (Some(task), state)

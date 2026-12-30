@@ -365,6 +365,18 @@ pub trait RkClient: Send + Sync {
         }
     }
 
+    /// Whether [`Self::watch_typed`] is strictly equivalent to [`Self::watch`]
+    /// wrapped in [`MappedWatchStream`].
+    ///
+    /// Wire-backed and loopback transports that delegate `watch_typed` to
+    /// [`watch_typed_mapped`] return `true` so shared informers can poll the
+    /// raw [`Self::Watch`] stream directly in one non-generic driver and decode
+    /// `T` only on object events (`Added`/`Modified`/`Deleted`).
+    #[inline]
+    fn watch_typed_uses_raw(&self) -> bool {
+        false
+    }
+
     /// Opens a typed watch stream yielding events carrying `T`.
     ///
     /// Wire-backed transports can delegate this in one line to
@@ -929,6 +941,14 @@ impl<L: RkClient, R: RkClient> RkClient for TransportClient<L, R> {
         }
     }
 
+    #[inline]
+    fn watch_typed_uses_raw(&self) -> bool {
+        match self {
+            Self::Loopback(l) => l.watch_typed_uses_raw(),
+            Self::Remote(r) => r.watch_typed_uses_raw(),
+        }
+    }
+
     async fn watch_typed<T: ResourceObject>(
         &self,
         ctx: &RequestContext,
@@ -1304,6 +1324,11 @@ macro_rules! impl_delegating_rk_client {
                     opts: &DeleteOptions,
                 ) -> impl Future<Output = Result<DeleteResult<T>, ClientError>> + Send {
                     (**self).delete_typed(ctx, namespace, name, opts)
+                }
+
+                #[inline]
+                fn watch_typed_uses_raw(&self) -> bool {
+                    (**self).watch_typed_uses_raw()
                 }
 
                 fn watch_typed<T: ResourceObject>(

@@ -423,6 +423,7 @@ impl KubeletEndpointSetup {
             Arc::new(NodeStreamingBackend::with_pods(runtime, pods, log_root));
         let server = KubeletServer::new(&config.node_name, self.tls, authn, authz, backend)
             .map_err(|e| err_kubelet(format!("kubelet endpoint TLS: {e}")))?
+            .with_limits(config.memory_profile.kubelet_streaming_limits())
             .with_stats(stats)
             .with_cadvisor(cadvisor)
             .with_summary(summary)

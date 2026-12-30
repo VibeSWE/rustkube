@@ -4,7 +4,7 @@
 [![Conformance (GitHub iteration runs)](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FVibeSWE%2Frustkube%2Fconformance-status%2Fbadge.json)](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml)
 [![Raft and crash evidence](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FVibeSWE%2Frustkube%2Fraft-evidence%2Fbadge.json)](https://github.com/VibeSWE/rustkube/tree/raft-evidence)
 
-RustKube is a Kubernetes-compatible control plane and node runtime written in Rust. It targets the Kubernetes 1.37 API.
+RustKube is a Kubernetes-compatible control plane and node runtime written in Rust. It targets the Kubernetes 1.38 API.
 
 [Documentation](https://vibeswe.github.io/rustkube/docs/) · [CI dashboard](https://vibeswe.github.io/rustkube/) · [Cargo vs Forge benchmarks](https://vibeswe.github.io/rustkube/bench/)
 
@@ -60,9 +60,9 @@ The run with at least 1,000 crashes under write load is started by hand: `gh wor
 
 ## Prove conformance on one release
 
-The [release workflow](.github/workflows/release.yml) sends its Linux amd64 GNU package through [two serial Sonobuoy runs](.github/workflows/conformance-proof.yml) before publishing a tag's assets. Each run uses certified-conformance mode on a fresh two-node cluster. The second starts only after the first passes all 462 ledger tests on one Ginkgo worker. Neither run rebuilds the package or retries a subset of tests.
+The [release workflow](.github/workflows/release.yml) sends its Linux amd64 GNU package through [two serial Sonobuoy runs](.github/workflows/conformance-proof.yml) before publishing a tag's assets. Each run uses certified-conformance mode on a fresh two-node cluster. The second starts only after the first passes all 467 Kubernetes v1.38.0 ledger tests on one Ginkgo worker. Neither run rebuilds the package or retries a subset of tests.
 
-The badge tracks [iteration runs](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml). A parallel run can credit 461 tests even when every test passes. The remaining API pagination test requires a serial run at default settings. Both [v0.0.1-rc.1 runs](https://github.com/VibeSWE/rustkube/actions/runs/49130284819) passed it on commit `77df699cc8fa`.
+The badge tracks [iteration runs](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml). A parallel v1.38.0 run can credit 466 of 467 tests even when every test passes. The remaining API pagination test requires a serial run at default settings. Both [v0.0.1-rc.1 runs](https://github.com/VibeSWE/rustkube/actions/runs/49130284819) passed it on commit `77df699cc8fa`.
 
 To check a published release, use a clean checkout at its tag, Python 3.11 or newer and the GitHub CLI. For v0.0.1-rc.1, run
 
@@ -118,10 +118,10 @@ kubectl describe svc NAME             # events: IPAllocated, nodeAssigned, Alloc
 ```
 Workers follow the server's mode; `rustkube agent --lb-interface IFACE` picks the LAN interface when the route to the pool is ambiguous. `--lb-failover-timeout` (default 10s) bounds failover; a node that loses the API server stops answering after half of it. Label a node `node.kubernetes.io/exclude-from-external-load-balancers` to keep addresses off it. `--lb-mode=off` releases every address RustKube handed out; run it once before downgrading to any older release, or Services can keep a finalizer that release does not remove (`lb.rustkube.io/release` or the standard `service.kubernetes.io/load-balancer-cleanup`) and deletes wait for it. `allow-shared-ip` keys match across namespaces, as in MetalLB; give tenants separate pools to keep their addresses apart. Use only one load balancer per Service class: Services with another `loadBalancerClass` (MetalLB, Tailscale, a cloud) are never touched.
 
-For a standalone proof without publishing, dispatch the workflow with a full tag or a non-main branch ref. For example, set `CANDIDATE` to the name of a pushed release branch and run
+For a standalone proof without publishing, dispatch the workflow with a full tag or a non-main branch ref. To test a trusted release branch with its own proof harness, set `CANDIDATE` to the pushed branch name, keep it fixed through both runs, and run
 
 ```sh
-gh workflow run conformance-proof.yml --ref main -f candidate="refs/heads/${CANDIDATE:?}"
+gh workflow run conformance-proof.yml --ref "${CANDIDATE:?}" -f candidate="refs/heads/$CANDIDATE"
 ```
 
 Use **Re-run all jobs** for a new attempt. Each attempt has its own package and reports. To verify a successful run, use the harness checkout at the workflow revision and Python 3.11 or newer. Set `RUN_ID` to the Actions run ID, `ATTEMPT` to its attempt number, and `COMMIT` to the full candidate SHA from the build summary.
@@ -132,7 +132,7 @@ gh run download "${RUN_ID:?}" -n "conformance-proof-${COMMIT:?}-${ATTEMPT:?}" -D
 python3 -IB tools/certify/proof.py verify --commit "$COMMIT" "$proof"
 ```
 
-Both bundles include the package in `candidate/`, both original e2e reports, gate results in `qualification/proof.json`, and a proposed ledger in `qualification/ledger-proposed.toml`. Review the four files under `second/v1.37/rustkube/` and confirm the vendor matches the signed CNCF participation form before submitting them. Ledger promotion and CNCF approval are separate steps. The amd64 proof covers that package only. Check each target's qualification report for remaining release gates.
+Both bundles include the package in `candidate/`, both original e2e reports, gate results in `qualification/proof.json`, and a proposed ledger in `qualification/ledger-proposed.toml`. Review the four files under `second/<Kubernetes minor>/rustkube/` (for example, `second/v1.38/rustkube/` for v1.38.0) and confirm the vendor matches the signed CNCF participation form before submitting them. Ledger promotion and CNCF approval are separate steps. The amd64 proof covers that package only. Check each target's qualification report for remaining release gates.
 
 ## Development
 

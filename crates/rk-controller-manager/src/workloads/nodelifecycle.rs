@@ -60,8 +60,11 @@
 //! [`RuntimeClock`](rk_controller_runtime::RuntimeClock), so tests drive
 //! the controller with a manual clock and zero real sleeps.
 
+mod idle;
+
 use core::time::Duration;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rk_api_coordination::Lease;
@@ -536,6 +539,9 @@ struct Health {
     /// persisted age, [`NodeLifecycleConfig::seed_persisted_heartbeat`]);
     /// cleared by every refresh.
     carried: Duration,
+    /// Grace period currently governing this node (`grace_period` once `Ready`
+    /// has been observed, else `startup_grace_period`).
+    grace: Duration,
     heartbeat: Time,
     status: String,
     /// Last observed Lease `spec.renewTime`.
@@ -719,18 +725,28 @@ pub struct NodeLifecycleController<C, S> {
     cfg: NodeLifecycleConfig,
     /// Wall time the controller was built (pre-existing nodes predate it).
     started: Time,
-    health: Mutex<HashMap<String, Health>>,
+    health: Arc<Mutex<HashMap<String, Health>>>,
     deadlines: EvictionDeadlines,
     /// Per-zone token bucket (burst 1) with upstream `SwapLimiter` drain semantics.
     limiters: Mutex<HashMap<String, ZoneLimiter>>,
     /// Per-zone last observed `ZoneState` (`node_lifecycle_controller.go:1062-1137`).
     zone_states: Mutex<HashMap<String, ZoneState>>,
     /// Whether every zone was in `FullDisruption` on the previous pass.
-    was_all_fully_disrupted: Mutex<bool>,
+    was_all_fully_disrupted: Arc<Mutex<bool>>,
     /// Controller-wide Lease consistency gate (`node_lifecycle_controller.go:850,972`).
-    lease_gate: Mutex<Option<LeaseGate>>,
+    lease_gate: Arc<Mutex<Option<LeaseGate>>>,
     /// Highest `resourceVersion` delivered by the Lease informer so far.
     highest_lease_rv: Arc<Mutex<String>>,
+    /// `true` after a clean healthy `sync_cluster` pass (every node `Ready=True`
+    /// within grace, no disruption, no gate, no pending eviction/retry) until
+    /// any Node, Pod, or non-fast-path Lease event arrives.
+    clean_idle: Arc<AtomicBool>,
+    /// Monotonic counter bumped by any event that invalidates `clean_idle`,
+    /// closing the race between an in-flight `sync_cluster` and concurrent
+    /// informer callbacks.
+    dirty_gen: Arc<AtomicU64>,
+    #[cfg(test)]
+    sync_cluster_runs: AtomicU64,
     timer: DeadlineTimer<ObjectKey>,
 }
 
@@ -867,13 +883,17 @@ where
             pod_index,
             cfg,
             started,
-            health: Mutex::new(HashMap::new()),
+            health: Arc::new(Mutex::new(HashMap::new())),
             deadlines: EvictionDeadlines::default(),
             limiters: Mutex::new(HashMap::new()),
             zone_states: Mutex::new(HashMap::new()),
-            was_all_fully_disrupted: Mutex::new(false),
-            lease_gate: Mutex::new(None),
+            was_all_fully_disrupted: Arc::new(Mutex::new(false)),
+            lease_gate: Arc::new(Mutex::new(None)),
             highest_lease_rv: Arc::new(Mutex::new(String::new())),
+            clean_idle: Arc::new(AtomicBool::new(false)),
+            dirty_gen: Arc::new(AtomicU64::new(0)),
+            #[cfg(test)]
+            sync_cluster_runs: AtomicU64::new(0),
             timer,
         }
     }
@@ -891,9 +911,21 @@ where
         let nodes = self.nodes.clone();
         let deadlines = self.deadlines.clone();
         let timer = self.timer.clone();
+        let clock = self.ctx.clock.clone();
+        let health = Arc::clone(&self.health);
+        let lease_gate = Arc::clone(&self.lease_gate);
+        let was_all_fully_disrupted = Arc::clone(&self.was_all_fully_disrupted);
         let highest_lease_rv = Arc::clone(&self.highest_lease_rv);
+        let clean_idle_node = Arc::clone(&self.clean_idle);
+        let dirty_gen_node = Arc::clone(&self.dirty_gen);
+        let clean_idle_pod = Arc::clone(&self.clean_idle);
+        let dirty_gen_pod = Arc::clone(&self.dirty_gen);
+        let clean_idle_lease = Arc::clone(&self.clean_idle);
+        let dirty_gen_lease = Arc::clone(&self.dirty_gen);
         let ctrl = Arc::new(Controller::new(self, config)?);
-        ctrl.watch_informer_many(&inf.nodes, |ev| {
+        ctrl.watch_informer_many(&inf.nodes, move |ev| {
+            dirty_gen_node.fetch_add(1, Ordering::AcqRel);
+            clean_idle_node.store(false, Ordering::Release);
             let mut keys = vec![ObjectKey::cluster(CLUSTER_MONITOR_KEY)];
             if !matches!(ev, InformerEvent::Deleted(_)) {
                 keys.push(ObjectKey::namespaced(
@@ -903,29 +935,59 @@ where
             }
             keys
         });
-        ctrl.watch_informer_many(&inf.pods, move |ev| pod_event_keys(&nodes, &deadlines, ev));
+        ctrl.watch_informer_many(&inf.pods, move |ev| {
+            let keys = pod_event_keys(&nodes, &deadlines, ev);
+            if !keys.is_empty() {
+                dirty_gen_pod.fetch_add(1, Ordering::AcqRel);
+                clean_idle_pod.store(false, Ordering::Release);
+            }
+            keys
+        });
         // Lease renewals are heartbeats and advance the consistency watermark
         // (also a startup sync barrier, so no node is judged before Leases load).
+        // When the cluster is already clean-idle (all nodes Ready=True within
+        // grace, no disruption, no consistency gate), a steady-state forward
+        // `Modified` renewal refreshes `Health.probe` in place without waking
+        // `sync_cluster`; the grace timer re-arms to the exact new deadline.
         ctrl.watch_informer_many(&inf.leases, move |ev| {
             let lease = ev.object();
-            if lease.metadata.namespace == NODE_LEASE_NAMESPACE {
-                let rv = lease.metadata.resource_version.as_str();
-                if !rv.is_empty() {
-                    let mut high = highest_lease_rv
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner);
-                    if high.is_empty() || is_stale_rv(&high, rv) {
-                        rv.clone_into(&mut high);
-                    }
-                }
-                vec![ObjectKey::cluster(CLUSTER_MONITOR_KEY)]
-            } else {
-                Vec::new()
+            if lease.metadata.namespace != NODE_LEASE_NAMESPACE {
+                return Vec::new();
             }
+            let rv = lease.metadata.resource_version.as_str();
+            if !rv.is_empty() {
+                let mut high = highest_lease_rv
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if high.is_empty() || is_stale_rv(&high, rv) {
+                    rv.clone_into(&mut high);
+                }
+            }
+            if matches!(ev, InformerEvent::Modified { .. })
+                && idle::try_fast_lease_heartbeat(
+                    lease,
+                    &clock,
+                    &clean_idle_lease,
+                    &lease_gate,
+                    &was_all_fully_disrupted,
+                    &health,
+                )
+            {
+                return Vec::new();
+            }
+            dirty_gen_lease.fetch_add(1, Ordering::AcqRel);
+            clean_idle_lease.store(false, Ordering::Release);
+            vec![ObjectKey::cluster(CLUSTER_MONITOR_KEY)]
         });
         let weak: Weak<Controller<ObjectKey, Self>> = Arc::downgrade(&ctrl);
         timer.spawn(move |k| {
             if let Some(c) = weak.upgrade() {
+                if k.namespace().is_empty()
+                    && k.name() == CLUSTER_MONITOR_KEY
+                    && c.reconciler().try_rearm_healthy_idle()
+                {
+                    return;
+                }
                 c.enqueue(k);
             }
         });
@@ -1002,10 +1064,12 @@ where
             .or_insert_with(|| Health {
                 probe: now,
                 carried: self.seed_age(node, heartbeat, renew, grace),
+                grace,
                 heartbeat,
                 status: status.clone(),
                 renew,
             });
+        entry.grace = grace;
         if entry.heartbeat != heartbeat || entry.status != status {
             entry.probe = now;
             entry.carried = Duration::ZERO;
@@ -1758,6 +1822,10 @@ where
     /// 3. Apply `MarkPodsNotReady`, taints, and taint-based pod evictions only
     ///    AFTER the disruption decision is complete.
     async fn sync_cluster(&self) -> Result<ReconcileAction, ControllerError> {
+        #[cfg(test)]
+        self.sync_cluster_runs.fetch_add(1, Ordering::Relaxed);
+        let gen_start = self.dirty_gen.load(Ordering::Acquire);
+        self.clean_idle.store(false, Ordering::Release);
         let mut nodes = self.nodes.list_all();
         nodes.sort_by(|a, b| a.metadata.name.cmp(&b.metadata.name));
 
@@ -1830,6 +1898,9 @@ where
         // Phase 3: mark pods NotReady, apply taints, and run taint eviction
         // separately after Phase 2. Never abort the sorted pass on one node's
         // write error (`tainteviction/taint_eviction.go:463`).
+        let all_ready = observed
+            .iter()
+            .all(|n| node_condition(n, "Ready").is_some_and(|c| c.status == "True"));
         let p3 = self.run_phase3(observed, &short_circuited, all_full).await;
 
         let monitor =
@@ -1842,6 +1913,18 @@ where
         if let Some(d) = wake {
             self.timer
                 .schedule_after(ObjectKey::cluster(CLUSTER_MONITOR_KEY), d);
+        }
+        let is_clean_idle = all_ready
+            && !gate_tripped
+            && short_circuited.is_empty()
+            && !all_full
+            && !p3.unhealthy
+            && p3.evict_wake.is_none()
+            && p3.retry_wake.is_none()
+            && p3.err.is_none()
+            && grace_wake.is_some();
+        if is_clean_idle && self.dirty_gen.load(Ordering::Acquire) == gen_start {
+            self.clean_idle.store(true, Ordering::Release);
         }
         if let Some(err) = p3.err {
             return Err(err);

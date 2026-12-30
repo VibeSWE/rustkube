@@ -151,6 +151,11 @@ pub trait RuntimeHost {
     /// [`Self::socket_lb_pin_dir`] when the proxy's socket-LB loader actually
     /// pins there (hybrid proxy mode with the `rustkube-rt` runtime), else `None`.
     fn socket_lb_loader_pin_dir(&self) -> Option<PathBuf>;
+    /// `true` when `--memory-profile=low` is active so managed `rustkube-rt`
+    /// tightens its replay ring and journal compaction thresholds.
+    fn low_memory_profile(&self) -> bool {
+        false
+    }
 }
 
 /// `SIGTERM` → `SIGKILL` escalation delay for the anchor and rt.
@@ -671,6 +676,16 @@ pub fn anchor_argv_for(
         "--cgroup-parent".into(),
         disp(cgroup_parent),
     ]);
+    if config.low_memory_profile() {
+        argv.extend([
+            "--ring-events".into(),
+            "1024".into(),
+            "--ring-bytes".into(),
+            "524288".into(),
+            "--journal-max-bytes".into(),
+            "4194304".into(),
+        ]);
+    }
     Ok(argv)
 }
 
@@ -4193,6 +4208,7 @@ mod tests {
         pub(super) proxy_mode: rk_proxy::ProxyMode,
         pub(super) enable_proxy: bool,
         pub(super) disable_agent: bool,
+        pub(super) low_memory: bool,
     }
 
     impl ServerConfig {
@@ -4208,6 +4224,7 @@ mod tests {
                 proxy_mode: rk_proxy::ProxyMode::Nftables,
                 enable_proxy: true,
                 disable_agent: false,
+                low_memory: false,
             }
         }
     }
@@ -4244,6 +4261,10 @@ mod tests {
             } else {
                 None
             }
+        }
+
+        fn low_memory_profile(&self) -> bool {
+            self.low_memory
         }
     }
 
@@ -4423,72 +4444,7 @@ mod tests {
         assert_eq!(exe.launch_bin(), PathBuf::from(SELF_EXE_PROC));
     }
 
-    #[test]
-    fn anchor_argv_wires_rt_flags_with_the_owned_subtree() {
-        let mut cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
-        let owned = Path::new("/sys/fs/cgroup/rk/rk-managed-1-00");
-        let argv = anchor_argv(&cfg, owned, Path::new("/opt/rk/bin"), "a1").unwrap();
-        assert_eq!(
-            argv,
-            [
-                "--socket",
-                "a1",
-                "--",
-                "/opt/rk/bin/rustkube-rt",
-                "--anchor",
-                "a1",
-                "--run-dir",
-                "/run/rk",
-                "--launch",
-                "/opt/rk/bin/rustkube-launch",
-                "--log-root",
-                "/var/lib/rk/logs",
-                "--volume-root",
-                "/var/lib/rk/kubelet/pods",
-                "--cgroup-parent",
-                "/sys/fs/cgroup/rk/rk-managed-1-00",
-            ]
-        );
-        cfg.runtime = RuntimeMode::Rt {
-            socket: PathBuf::from("/run/rk/other.sock"),
-        };
-        assert!(anchor_argv(&cfg, owned, Path::new("/b"), "a1").is_err());
-        cfg.runtime = RuntimeMode::Rt {
-            socket: PathBuf::from("rt.sock"),
-        };
-        assert!(anchor_argv(&cfg, owned, Path::new("/b"), "a1").is_err());
-        cfg.runtime = RuntimeMode::Fake;
-        assert!(anchor_argv(&cfg, owned, Path::new("/b"), "a1").is_err());
-    }
-
-    #[test]
-    fn anchor_argv_and_adoption_propagate_custom_log_root() {
-        let mut cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
-        cfg.log_root = Some(PathBuf::from("/var/log/pods"));
-        let owned = Path::new("/sys/fs/cgroup/rk/rk-managed-1-00");
-        let argv = anchor_argv(&cfg, owned, Path::new("/opt/rk/bin"), "a1").unwrap();
-        let expected_rt = &argv[3..];
-        let log_root_pos = expected_rt
-            .iter()
-            .position(|a| a == "--log-root")
-            .expect("--log-root flag present");
-        assert_eq!(
-            expected_rt.get(log_root_pos + 1).map(String::as_str),
-            Some("/var/log/pods")
-        );
-        assert!(
-            rt_paths_match(expected_rt, expected_rt),
-            "identical custom --log-root adopts cleanly"
-        );
-        let mut default_cfg = rt_cfg(Path::new("/run/rk/rt.sock"));
-        default_cfg.log_root = None;
-        let default_argv =
-            anchor_argv(&default_cfg, owned, Path::new("/opt/rk/bin"), "a1").unwrap();
-        assert!(
-            !rt_paths_match(&default_argv[3..], expected_rt),
-            "adoption must detect --log-root mismatch between /var/lib/rk/logs and /var/log/pods"
-        );
-    }
+    mod argv_tests;
 
     fn seqpacket_listener(path: &Path, backlog: i32) -> OwnedFd {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};

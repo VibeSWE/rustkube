@@ -38,6 +38,16 @@ const STARTUP_SETTLED_TICK: u64 = 2;
 #[cfg(target_os = "linux")]
 const EXE_TRIM_EVERY_TICKS: u64 = 40;
 
+/// Zero on a scheduled release, otherwise the ticks left until the next one.
+#[cfg(target_os = "linux")]
+pub(crate) fn ticks_until_exe_trim(tick: u64) -> u64 {
+    if tick < STARTUP_SETTLED_TICK {
+        return STARTUP_SETTLED_TICK - tick;
+    }
+    let elapsed = (tick - STARTUP_SETTLED_TICK) % EXE_TRIM_EVERY_TICKS;
+    (EXE_TRIM_EVERY_TICKS - elapsed) % EXE_TRIM_EVERY_TICKS
+}
+
 /// Minimum anonymous-memory growth above the settled baseline before adaptive
 /// trimming considers calling [`trim_heap`] (4 MiB).
 #[cfg(any(test, target_os = "linux"))]
@@ -259,6 +269,23 @@ impl Drop for PeriodicTrimGuard {
 /// crossed the force cap). Dropping the returned guard aborts the task.
 #[must_use]
 pub fn spawn_periodic_heap_trim() -> PeriodicTrimGuard {
+    spawn_trim(false)
+}
+
+/// [`spawn_periodic_heap_trim`] for `rustkube server`: a single-node server that
+/// runs its agent also releases the executable pages a rare burst left behind
+/// once it is idle again (`crate::idle_code`). Control plane only and HA servers
+/// keep the plain cadence.
+#[must_use]
+pub(crate) fn spawn_single_node_trim(cfg: &crate::ServerConfig) -> PeriodicTrimGuard {
+    spawn_trim(trims_idle_code(cfg))
+}
+
+fn trims_idle_code(cfg: &crate::ServerConfig) -> bool {
+    !cfg.disable_agent && cfg.ha.is_none()
+}
+
+fn spawn_trim(idle_code: bool) -> PeriodicTrimGuard {
     #[cfg(any(
         all(target_os = "linux", feature = "mimalloc"),
         all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc"))
@@ -266,6 +293,7 @@ pub fn spawn_periodic_heap_trim() -> PeriodicTrimGuard {
     {
         let handle = tokio::spawn(async move {
             let mut state = AdaptiveTrimState::default();
+            let mut idle_code = idle_code.then(crate::idle_code::IdleCodeTrim::default);
             let mut tick = tokio::time::interval(PERIODIC_TRIM_INTERVAL);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // First tick fires immediately; skip it so startup isn't touched.
@@ -274,10 +302,11 @@ pub fn spawn_periodic_heap_trim() -> PeriodicTrimGuard {
             loop {
                 tick.tick().await;
                 ticks = ticks.saturating_add(1);
-                if ticks == STARTUP_SETTLED_TICK
-                    || (ticks > STARTUP_SETTLED_TICK
-                        && (ticks - STARTUP_SETTLED_TICK).is_multiple_of(EXE_TRIM_EVERY_TICKS))
-                {
+                let remaining = ticks_until_exe_trim(ticks);
+                let extra = idle_code.as_mut().is_some_and(|idle| {
+                    crate::idle_code::Sample::read().is_some_and(|now| idle.due(now, remaining))
+                });
+                if remaining == 0 || extra {
                     trim_exe_pages();
                 }
                 maybe_trim_heap_adaptive(&mut state, ticks);
@@ -292,6 +321,7 @@ pub fn spawn_periodic_heap_trim() -> PeriodicTrimGuard {
         all(target_os = "linux", target_env = "gnu", not(feature = "mimalloc"))
     )))]
     {
+        let _ = idle_code;
         PeriodicTrimGuard { handle: None }
     }
 }
@@ -299,6 +329,19 @@ pub fn spawn_periodic_heap_trim() -> PeriodicTrimGuard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_code_trim_is_only_for_a_single_node_with_its_agent() {
+        let mut cfg = crate::ServerConfig::for_tests("/tmp/x");
+        cfg.disable_agent = false;
+        cfg.ha = None;
+        assert!(trims_idle_code(&cfg));
+        cfg.disable_agent = true;
+        assert!(!trims_idle_code(&cfg));
+        cfg.disable_agent = false;
+        cfg.ha = Some(crate::config::HaClusterConfig::default());
+        assert!(!trims_idle_code(&cfg));
+    }
 
     #[test]
     fn trim_heap_is_safe_and_idempotent() {
