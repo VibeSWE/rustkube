@@ -227,3 +227,81 @@ fn compact_poisoned_pre_and_post_rename_errors() {
     drop(reopened);
     drop(std::fs::remove_dir_all(&dir));
 }
+
+#[test]
+fn parse_accepts_ring_bytes_override() {
+    let cfg = crate::rt::RtConfig::parse(
+        [
+            "--anchor",
+            "a1",
+            "--run-dir",
+            "/run/rk-test",
+            "--ring-events",
+            "1024",
+            "--ring-bytes",
+            "524288",
+            "--journal-max-bytes",
+            "4194304",
+        ]
+        .into_iter()
+        .map(std::ffi::OsString::from)
+        .collect(),
+        1,
+    )
+    .unwrap();
+    assert_eq!(cfg.journal.ring_events, 1024);
+    assert_eq!(cfg.journal.ring_bytes, 524_288);
+    assert_eq!(cfg.journal.max_bytes, 4_194_304);
+}
+
+#[test]
+fn ring_stores_compact_container_created_while_state_keeps_full_spec() {
+    let dir = tmpdir("compact-ring-created");
+    let limits = JournalLimits::default();
+    let (mut j, _) = Journal::open(&dir, limits).unwrap();
+    let pod = PodUid::new("p1").unwrap();
+    let id = cid("c-heavy");
+    let mut spec = crate::api::ContainerSpec {
+        id: Some(id),
+        pod_uid: Some(pod.clone()),
+        name: "c-heavy".to_owned(),
+        ..crate::api::ContainerSpec::default()
+    };
+    spec.env = (0..8)
+        .map(|i| format!("BIG_{i}={}", "v".repeat(2048)))
+        .collect();
+    spec.argv = vec!["/bin/app".into(), "--flag".into()];
+
+    let ev = j
+        .append(EventKind::ContainerCreated(Box::new(spec.clone())), 10)
+        .unwrap();
+    let ring_entry = j.entry(ev.seq).expect("ring entry");
+    assert!(
+        ring_entry.frame.len() < 512,
+        "ring frame should omit heavy spec fields (got {} bytes)",
+        ring_entry.frame.len()
+    );
+    let decoded = crate::api::decode_frame(&ring_entry.frame).unwrap();
+    let crate::api::Frame::Event(ring_ev) = decoded else {
+        panic!("expected Frame::Event");
+    };
+    let EventKind::ContainerCreated(ring_spec) = ring_ev.kind else {
+        panic!("expected ContainerCreated");
+    };
+    assert_eq!(ring_spec.id, Some(id));
+    assert_eq!(ring_spec.pod_uid.as_ref(), Some(&pod));
+    assert!(ring_spec.env.is_empty() && ring_spec.argv.is_empty());
+    let frame_before = ring_entry.frame.to_vec();
+    // Active state still retains the full spec before and after compaction + reopen.
+    assert_eq!(j.state().containers[&id].spec.env, spec.env);
+    j.compact().unwrap();
+    drop(j);
+    let (reopened, _) = Journal::open(&dir, limits).unwrap();
+    assert_eq!(reopened.state().containers[&id].spec.env, spec.env);
+    assert_eq!(
+        &*reopened.entry(ev.seq).unwrap().frame,
+        frame_before.as_slice()
+    );
+    drop(reopened);
+    drop(std::fs::remove_dir_all(&dir));
+}

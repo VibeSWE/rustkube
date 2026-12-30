@@ -1379,9 +1379,13 @@ where
         Ok((entry, obj))
     }
 
-    fn put(value: Vec<u8>) -> WriteOp {
+    /// Copies `value` into an exact-sized [`Bytes`]: the store keeps this
+    /// buffer, so wrapping the encoder's `Vec` would retain its growth slack
+    /// (up to the object's own size). `Vec::shrink_to_fit` is not enough:
+    /// `mimalloc` keeps the old block while at most half of it is unused.
+    fn put(value: &[u8]) -> WriteOp {
         WriteOp::Put {
-            value: Bytes::from(value),
+            value: Bytes::copy_from_slice(value),
             ttl_secs: None,
             rv_offset: None,
         }
@@ -1431,11 +1435,11 @@ where
             // Storage encoding may call a conversion webhook: never under
             // the quota lock (taken just below, released after the commit).
             let op = match (enc, &redone) {
-                (Some(_), Some(d)) => Self::put(with_conversions(|| d.bytes(&crd)).await?),
+                (Some(_), Some(d)) => Self::put(&with_conversions(|| d.bytes(&crd)).await?),
                 (Some(Encode::Encoded { bytes, .. }), None) if Arc::ptr_eq(&crd, &r.crd) => {
-                    Self::put(bytes.to_vec())
+                    Self::put(bytes)
                 }
-                (Some(e), None) => Self::put(with_conversions(|| e.bytes(&crd, &ver)).await?),
+                (Some(e), None) => Self::put(&with_conversions(|| e.bytes(&crd, &ver)).await?),
                 (None, _) => WriteOp::Delete,
             };
             let charge = if let Some(q) = quota {

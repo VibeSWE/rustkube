@@ -254,6 +254,9 @@ impl Conn {
         {
             let (_, mut guard, _) = self.pending_exec_acks.swap_remove(pos);
             guard.disarm();
+            if self.pending_exec_acks.is_empty() && self.pending_exec_acks.capacity() > 8 {
+                self.pending_exec_acks = Vec::new();
+            }
             true
         } else {
             false
@@ -270,6 +273,9 @@ impl Conn {
     pub fn expire_exec_acks(&mut self, now: Instant) -> usize {
         let before = self.pending_exec_acks.len();
         self.pending_exec_acks.retain(|(_, _, d)| *d > now);
+        if self.pending_exec_acks.is_empty() && self.pending_exec_acks.capacity() > 8 {
+            self.pending_exec_acks = Vec::new();
+        }
         before.saturating_sub(self.pending_exec_acks.len())
     }
 
@@ -416,9 +422,17 @@ impl Conns {
         self.slots.get_mut(i).and_then(Option::as_mut)
     }
 
-    /// Removes connection `i`.
+    /// Removes connection `i`, trimming trailing empty slots and releasing the
+    /// backing table once no connections remain open.
     pub fn take(&mut self, i: usize) -> Option<Conn> {
-        self.slots.get_mut(i).and_then(Option::take)
+        let conn = self.slots.get_mut(i).and_then(Option::take)?;
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
+        }
+        if self.slots.is_empty() {
+            self.slots = Vec::new();
+        }
+        Some(conn)
     }
 
     /// Upper bound (exclusive) of connection slot indices; slots below it may be
@@ -427,6 +441,12 @@ impl Conns {
     #[must_use]
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slots.capacity()
     }
 
     /// Indices of open connections.
@@ -628,6 +648,31 @@ mod tests {
             .collect();
         assert_eq!(walked, t.indices());
         assert_eq!(walked, [0, 2, 3]);
+        assert_eq!(t.slot_count(), 4, "trailing closed slot trimmed");
+    }
+
+    #[test]
+    fn conns_trims_trailing_holes_and_releases_table_when_empty() {
+        let mut t = Conns::default();
+        let mut peers = Vec::new();
+        for _ in 0..10 {
+            let (a, b) = pair();
+            peers.push(b);
+            assert!(t.insert(Conn::new(a, (0, 0))).is_some());
+        }
+        assert_eq!(t.slot_count(), 10);
+        for i in (5..10).rev() {
+            assert!(t.take(i).is_some());
+        }
+        assert_eq!(t.slot_count(), 5);
+        assert_eq!(t.indices(), [0, 1, 2, 3, 4]);
+        for i in 0..5 {
+            assert!(t.take(i).is_some());
+        }
+        assert_eq!(t.slot_count(), 0);
+        assert_eq!(t.capacity(), 0);
+        let (a, _b) = pair();
+        assert_eq!(t.insert(Conn::new(a, (0, 0))), Some(0));
     }
 
     fn spawn_sleeper() -> (std::process::Child, OwnedFd) {

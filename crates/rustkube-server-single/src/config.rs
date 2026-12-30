@@ -2184,6 +2184,10 @@ impl crate::managed_rt::RuntimeHost for ServerConfig {
     fn socket_lb_loader_pin_dir(&self) -> Option<PathBuf> {
         Self::socket_lb_loader_pin_dir(self)
     }
+
+    fn low_memory_profile(&self) -> bool {
+        self.memory_profile.is_low()
+    }
 }
 
 #[cfg(test)]

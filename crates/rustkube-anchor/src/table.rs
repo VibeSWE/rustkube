@@ -30,12 +30,14 @@ pub struct Slot {
     pub log_error: bool,
 }
 
-/// Fixed-capacity slot table (no growth after construction).
+/// Bounded-capacity slot table (grows lazily up to `max_slots` on demand so an
+/// idle anchor holds zero slot memory, and reuses freed indices in place).
 #[derive(Debug)]
 pub struct FdTable {
-    slots: Box<[Option<Slot>]>,
+    max_slots: usize,
+    slots: Vec<Option<Slot>>,
     /// Bumped on every insert so a stale epoll event for a reused index is ignored.
-    epochs: Box<[u32]>,
+    epochs: Vec<u32>,
 }
 
 /// Error: table full.
@@ -48,18 +50,25 @@ pub const EPOCH_MASK: u32 = 0x7FFF_FFFF;
 pub const TAG_SLOT_BIT: u64 = 1 << 63;
 
 impl FdTable {
-    /// Allocates `cap` empty slots once.
+    /// Creates an empty slot table bounded at `cap` slots (no eager slot allocation).
     #[must_use]
     pub fn with_capacity(cap: usize) -> Self {
         Self {
-            slots: (0..cap).map(|_| None).collect(),
-            epochs: vec![0; cap].into_boxed_slice(),
+            max_slots: cap,
+            slots: Vec::new(),
+            epochs: Vec::new(),
         }
     }
 
-    /// Capacity.
+    /// Configured maximum capacity (`--max-slots`).
     #[must_use]
     pub fn capacity(&self) -> usize {
+        self.max_slots
+    }
+
+    /// Number of backing slot entries allocated so far (`<= capacity()`).
+    #[must_use]
+    pub fn allocated_len(&self) -> usize {
         self.slots.len()
     }
 
@@ -110,16 +119,23 @@ impl FdTable {
     /// # Errors
     /// [`TableFull`] (the passed fds are dropped/closed).
     pub fn insert(&mut self, slot: Slot) -> Result<usize, TableFull> {
-        let i = self
-            .slots
-            .iter()
-            .position(Option::is_none)
-            .ok_or(TableFull)?;
-        let (Some(dst), Some(epoch)) = (self.slots.get_mut(i), self.epochs.get_mut(i)) else {
+        if let Some(i) = self.slots.iter().position(Option::is_none) {
+            let (Some(dst), Some(epoch)) = (self.slots.get_mut(i), self.epochs.get_mut(i)) else {
+                return Err(TableFull);
+            };
+            *dst = Some(slot);
+            *epoch = epoch.wrapping_add(1) & EPOCH_MASK;
+            return Ok(i);
+        }
+        if self.slots.len() >= self.max_slots {
             return Err(TableFull);
-        };
-        *dst = Some(slot);
-        *epoch = epoch.wrapping_add(1) & EPOCH_MASK;
+        }
+        if self.slots.try_reserve(1).is_err() || self.epochs.try_reserve(1).is_err() {
+            return Err(TableFull);
+        }
+        let i = self.slots.len();
+        self.slots.push(Some(slot));
+        self.epochs.push(1);
         Ok(i)
     }
 
@@ -273,6 +289,26 @@ mod tests {
             polled: false,
             log_error: false,
         }
+    }
+
+    #[test]
+    fn table_allocates_lazily_and_enforces_capacity() {
+        let mut t = FdTable::with_capacity(1024);
+        assert_eq!(t.capacity(), 1024);
+        assert_eq!(t.allocated_len(), 0);
+        assert_eq!(t.slots.capacity(), 0);
+        assert_eq!(t.epochs.capacity(), 0);
+        assert!(t.is_empty());
+
+        assert_eq!(t.insert(slot("a", 10)), Ok(0));
+        assert_eq!(t.insert(slot("b", 11)), Ok(1));
+        assert_eq!(t.insert(slot("c", 12)), Ok(2));
+        assert_eq!(t.allocated_len(), 3);
+        let e1 = t.epoch(1).unwrap();
+        assert!(t.take(1).is_some());
+        assert_eq!(t.insert(slot("d", 13)), Ok(1));
+        assert_eq!(t.allocated_len(), 3, "reused freed index in place");
+        assert_ne!(t.epoch(1), Some(e1), "epoch bumped on reuse");
     }
 
     #[test]

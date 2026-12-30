@@ -1,7 +1,8 @@
 //! The anchor event loop: subreaper, fd store, rt supervisor.
 //!
-//! Single thread, zero async, zero steady-state heap allocation (the slot table, watch
-//! table, epoll buffer and rt argv are allocated once at startup).
+//! Single thread, zero async, zero steady-state heap allocation (the slot and watch
+//! tables grow lazily up to their configured bounds and reuse indices in place; the
+//! epoll event array lives on the stack).
 //!
 //! ## Control-socket contract (never blocks the loop)
 //!
@@ -30,6 +31,7 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -138,7 +140,7 @@ pub struct Anchor {
     respawn_at: Option<Instant>,
     backoff: Backoff,
     table: FdTable,
-    watches: Box<[Option<OwnedFd>]>,
+    watches: Vec<Option<OwnedFd>>,
     early: [Option<(i32, i32)>; EARLY_RING],
     early_next: usize,
     orphans_reaped: u64,
@@ -221,7 +223,7 @@ impl Anchor {
             respawn_at: None,
             backoff,
             table,
-            watches: (0..MAX_WATCHES).map(|_| None).collect(),
+            watches: Vec::new(),
             early: [None; EARLY_RING],
             early_next: 0,
             orphans_reaped: 0,
@@ -232,7 +234,7 @@ impl Anchor {
     }
 
     fn event_loop(&mut self) -> io::Result<()> {
-        let mut events: Vec<epoll::Event> = Vec::with_capacity(64);
+        let mut events = [MaybeUninit::<epoll::Event>::uninit(); 64];
         loop {
             let base = if self.reparent.is_empty() {
                 SWEEP_INTERVAL
@@ -247,18 +249,14 @@ impl Anchor {
                     tv_sec: 5,
                     tv_nsec: 0,
                 });
-            events.clear();
-            match epoll::wait(
-                &self.epoll,
-                rustix::buffer::spare_capacity(&mut events),
-                Some(&ts),
-            ) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            let ready = match epoll::wait(&self.epoll, &mut events, Some(&ts)) {
+                Ok((ready, _)) => &*ready,
+                Err(rustix::io::Errno::INTR) => &[],
                 Err(e) => return Err(e.into()),
-            }
+            };
             // Reap first: every wakeup (pidfd readiness or timeout) sweeps zombies.
             self.sweep();
-            for ev in &events {
+            for ev in ready {
                 self.dispatch(ev.data.u64(), ev.flags);
             }
             self.prune_reparent();
@@ -661,9 +659,20 @@ impl Anchor {
         let Some(fd) = fds.take1() else {
             return;
         };
-        let Some(i) = self.watches.iter().position(Option::is_none) else {
-            emit!("RK anchor watch_table_full cap={MAX_WATCHES}");
-            return;
+        let i = match self.watches.iter().position(Option::is_none) {
+            Some(i) => i,
+            None if self.watches.len() < MAX_WATCHES => {
+                if self.watches.try_reserve(1).is_err() {
+                    emit!("RK anchor watch_table_full cap={MAX_WATCHES}");
+                    return;
+                }
+                self.watches.push(None);
+                self.watches.len() - 1
+            }
+            None => {
+                emit!("RK anchor watch_table_full cap={MAX_WATCHES}");
+                return;
+            }
         };
         let tag = TAG_WATCH_BIT | u64::try_from(i).unwrap_or(0);
         if epoll::add(
@@ -849,7 +858,7 @@ impl Anchor {
         let Some(c) = self.client.as_ref() else {
             return ReplayOutcome::Failed;
         };
-        while r.next < self.table.capacity() {
+        while r.next < self.table.allocated_len() {
             if let Some(slot) = self.table.get(r.next) {
                 let msg = Msg {
                     status: slot.status,
@@ -1508,6 +1517,26 @@ mod tests {
         a.handle(Msg::for_id(Op::Remove, id("c01"), 0), wire::Fds::default());
         a.prune_reparent();
         assert!(a.reparent.is_empty(), "removed: disarmed");
+    }
+
+    /// An idle anchor keeps slot and watch backing storage empty while still reporting
+    /// its configured `--max-slots` capacity over `Hello` and `Sync`.
+    #[test]
+    fn idle_anchor_defers_slot_and_watch_allocations() {
+        let (mut a, peer) = anchor_with_client(1024, None);
+        assert_eq!(a.table.capacity(), 1024);
+        assert_eq!(a.table.allocated_len(), 0);
+        assert_eq!(a.watches.capacity(), 0);
+
+        a.handle(Msg::bare(Op::Hello), wire::Fds::default());
+        let end = recv1(&peer);
+        assert_eq!((end.op, end.aux, end.aux2), (Op::End, 0, 1024));
+
+        a.handle(Msg::bare(Op::Sync), wire::Fds::default());
+        let ack = recv1(&peer);
+        assert_eq!((ack.op, ack.aux, ack.aux2), (Op::SyncAck, 0, 1024));
+        assert_eq!(a.table.allocated_len(), 0);
+        assert_eq!(a.watches.capacity(), 0);
     }
 
     /// `Watch` parks one pidfd per entry in a fixed table; firing releases the entry, a

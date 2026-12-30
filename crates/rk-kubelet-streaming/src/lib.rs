@@ -62,6 +62,7 @@ pub mod server;
 pub mod stats;
 pub mod summary;
 mod sys;
+mod tail_budget;
 pub mod volume_metrics;
 
 pub use backend::{
@@ -75,3 +76,4 @@ pub use server::{
     KubeletServer, ObservedKubeletUpgrade, ReloadableServingCert, ServerHandle, ServerLimits,
     TlsMaterial, UpgradeObserver,
 };
+pub use tail_budget::DEFAULT_MAX_TOTAL_TAIL_BYTES;

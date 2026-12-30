@@ -725,6 +725,8 @@ pub(super) struct EndpointParams {
     pub(super) configz: Vec<u8>,
     /// Serve node log queries (`--enable-system-log-query`).
     pub(super) node_log_query: bool,
+    /// Memory-footprint tuning preset (`--memory-profile`).
+    pub(super) memory_profile: rustkube_server_single::config::MemoryProfile,
 }
 
 /// The current serving pair: the on-disk one when still usable, else a
@@ -869,6 +871,7 @@ fn build_server(
         authz,
     )
     .map_err(|e| agent_err(format!("kubelet endpoint: {e}")))?
+    .with_limits(p.memory_profile.kubelet_streaming_limits())
     .with_serving_cert(Arc::clone(&serving))
     .with_configz(p.configz.clone());
     let server = if p.node_log_query {

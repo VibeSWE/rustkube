@@ -55,6 +55,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
+use std::mem::MaybeUninit;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -140,7 +141,7 @@ pub struct RtConfig {
     pub allow_uids: Vec<u32>,
     /// CRI log rotation (`--max-log-size`, `--max-log-files`).
     pub rotation: RotationPolicy,
-    /// Journal limits (`--journal-max-bytes`, `--ring-events`).
+    /// Journal limits (`--journal-max-bytes`, `--ring-events`, `--ring-bytes`).
     pub journal: JournalLimits,
     /// Force the `< 6.15` path (`--exit-info fallback`).
     pub force_fallback: bool,
@@ -253,6 +254,10 @@ impl RtConfig {
             "--ring-events" => {
                 self.journal.ring_events =
                     usize::try_from(n("bad --ring-events")?).map_err(|_err| bad("ring"))?;
+            }
+            "--ring-bytes" => {
+                self.journal.ring_bytes =
+                    usize::try_from(n("bad --ring-bytes")?).map_err(|_err| bad("ring-bytes"))?;
             }
             "--exit-info" => {
                 self.force_fallback = match s.as_str() {
@@ -537,6 +542,7 @@ pub fn run_trimming(cfg: RtConfig, trim_heap: fn()) -> io::Result<()> {
     rt.run_dir_fd = Some(run_dir_fd.try_clone()?);
     rt.recover(run_dir_fd.as_fd())?;
     rt.bind_api(&run_dir_fd)?;
+    drop(run_dir_fd);
     emit!(
         "RK rt ready gen={} pid={pid} containers={} head_seq={} socket={} took_ms={}",
         rt.cfg.generation,
@@ -712,9 +718,9 @@ impl Rt {
             anchor_want_out: false,
             anchor_broken: false,
             log_incomplete: BTreeSet::new(),
-            buf: vec![0; 64 * 1024],
-            scratch: Vec::with_capacity(64 * 1024),
-            logbuf: Vec::with_capacity(64 * 1024),
+            buf: Vec::new(),
+            scratch: Vec::new(),
+            logbuf: Vec::new(),
             reexec: false,
             volume_root_pin: cfg
                 .volume_root
@@ -1560,7 +1566,7 @@ impl Rt {
     }
 
     fn event_loop(&mut self) -> io::Result<()> {
-        let mut events: Vec<epoll::Event> = Vec::with_capacity(256);
+        let mut events = [MaybeUninit::<epoll::Event>::uninit(); 64];
         let mut hits = Vec::new();
         while !self.reexec {
             // The F-096 release deadline bounds the wait, so that an idle rt
@@ -1572,16 +1578,12 @@ impl Rt {
                 tv_sec: i64::try_from(wait.as_secs()).unwrap_or(i64::MAX),
                 tv_nsec: i64::from(wait.subsec_nanos()),
             };
-            events.clear();
-            match epoll::wait(
-                &self.epoll,
-                rustix::buffer::spare_capacity(&mut events),
-                Some(&ts),
-            ) {
-                Ok(_) | Err(rustix::io::Errno::INTR) => {}
+            let ready = match epoll::wait(&self.epoll, &mut events, Some(&ts)) {
+                Ok((ready, _)) => &*ready,
+                Err(rustix::io::Errno::INTR) => &[],
                 Err(e) => return Err(e.into()),
-            }
-            for ev in &events {
+            };
+            for ev in ready {
                 let (kind, idx, generation) = untag(ev.data.u64());
                 match kind {
                     K_ANCHOR => {
@@ -1720,6 +1722,10 @@ impl Rt {
         if let Some(s) = self.conn_serial.get_mut(i) {
             *s = 0;
         }
+        self.conn_serial.truncate(self.conns.slot_count());
+        if self.conn_serial.is_empty() {
+            self.conn_serial = Vec::new();
+        }
     }
 
     /// Applies the flow result of a send/flush (`EPOLLOUT` interest or drop).
@@ -1760,7 +1766,7 @@ impl Rt {
         }
         for _ in 0..32 {
             let Some(c) = self.conns.get_mut(i) else {
-                return;
+                break;
             };
             match transport::recv_frame(&c.fd, &mut self.buf) {
                 Ok(Some((n, fds))) => {
@@ -1775,13 +1781,22 @@ impl Rt {
                         _ => {
                             drop(fds);
                             emit!("RK rt api_protocol_error conn={i}");
-                            return self.drop_conn(i);
+                            self.drop_conn(i);
+                            break;
                         }
                     }
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
-                Ok(None) | Err(_) => return self.drop_conn(i),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Ok(None) | Err(_) => {
+                    self.drop_conn(i);
+                    break;
+                }
             }
+        }
+        // Release oversized (>64 KiB) frame receive buffers after the burst while
+        // preserving active pipe-read (<=64 KiB) or small API buffers in place.
+        if self.buf.capacity() > SCRATCH_CAP_LIMIT {
+            self.buf = Vec::new();
         }
     }
 
@@ -2180,6 +2195,10 @@ pub(crate) mod testkit {
         (rt, peer, dir)
     }
 }
+
+#[cfg(test)]
+#[path = "rt_idle_tests.rs"]
+mod idle_tests;
 
 #[cfg(test)]
 mod tests {
