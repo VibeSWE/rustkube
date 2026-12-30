@@ -105,3 +105,4 @@
 2026-12-27	fcd40776	466/467	regressions=0	new=0	mode=full	status=complete	dir=run-52110079115	qualifying=0	run=https://github.com/VibeSWE/rustkube/actions/runs/52110079115	flaky=0
 2026-12-30	cf673eef	466/467	regressions=0	new=0	mode=full	status=complete	dir=run-52703686804	qualifying=0	run=https://github.com/VibeSWE/rustkube/actions/runs/52703686804	flaky=0
 2026-12-30	c6684312	466/467	regressions=0	new=0	mode=full	status=complete	dir=run-52774506059	qualifying=0	run=https://github.com/VibeSWE/rustkube/actions/runs/52774506059	flaky=0
+2026-12-30	ba19449c	-/467	regressions=-	new=-	mode=full	status=cluster-up-failed	dir=run-52783470903	qualifying=0	run=https://github.com/VibeSWE/rustkube/actions/runs/52783470903	flaky=-
