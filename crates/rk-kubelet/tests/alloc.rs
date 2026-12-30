@@ -1,6 +1,8 @@
 //! Checked-in `#[global_allocator]` (`CountingAlloc`) gate for the steady-state
 //! `pods/status` path: [`status_differs`] never clones the statuses it compares,
 //! and an unchanged [`StatusManager::sync`] allocates nothing and writes nothing.
+//! The same holds for an idle node's `nodes/status` tick
+//! ([`NodeStatusReporter::sync`]).
 //!
 //! Counting is thread-isolated via `const`-initialised native TLS, so
 //! allocations made by libtest's other threads never pollute the measurement.
@@ -22,7 +24,9 @@ use rk_api_meta::wellknown::Time;
 use rk_client_api::{Identity, RequestContext};
 use rk_kubelet::api::Typed;
 use rk_kubelet::clock::SystemClock;
+use rk_kubelet::config::KubeletConfig;
 use rk_kubelet::fake::FakeApiServer;
+use rk_kubelet::node::{HealthSnapshot, NodeStatusOutcome, NodeStatusReporter, register_node};
 use rk_kubelet::runtime::{ContainerExit, ContainerInfo, ContainerRunState};
 use rk_kubelet::status::{
     ContainerView, PodStatusInput, PodStatusMemo, StatusManager, StatusWrite, compute_pod_status,
@@ -241,6 +245,73 @@ async fn unchanged_status_sync_allocates_nothing_and_writes_nothing() {
         (0, 0),
         "steady-state sync must not allocate"
     );
+}
+
+/// An idle node's status tick compares its inputs in place; a changed input
+/// is still written at once.
+#[tokio::test]
+async fn unchanged_node_status_sync_allocates_nothing() {
+    let api = Arc::new(FakeApiServer::new(Arc::new(SystemClock)));
+    let ctx = RequestContext::new(Identity::node("n1").unwrap());
+    let mut cfg = KubeletConfig::new("n1");
+    cfg.internal_ips = vec!["10.0.0.1".to_owned()];
+    cfg.node_info.machine_id = "machine".to_owned();
+    let health = HealthSnapshot {
+        runtime_ready: true,
+        network_ready: true,
+        ..HealthSnapshot::default()
+    };
+    let now = SystemTime::now();
+    register_node(&*api, &ctx, &cfg, health, now).await.unwrap();
+    let mut reporter = NodeStatusReporter::default();
+    reporter.set_runtime_handlers(vec![v1::NodeRuntimeHandler::default()]);
+    reporter.set_device_resources(vec![("example.com/gpu".to_owned(), 2, 1)]);
+    assert_eq!(
+        Box::pin(reporter.sync(&*api, &ctx, &cfg, health, now))
+            .await
+            .unwrap(),
+        NodeStatusOutcome::Updated
+    );
+
+    // Box the (large) future before arming so the pin allocation is not counted.
+    let fut = Box::pin(reporter.sync(&*api, &ctx, &cfg, health, now));
+    arm();
+    let second = fut.await.unwrap();
+    let counted = disarm();
+    assert_eq!(second, NodeStatusOutcome::Skipped);
+    assert_eq!(counted, (0, 0), "an unchanged tick must not allocate");
+
+    // Every kind of input still forces a write.
+    let pressured = HealthSnapshot {
+        memory_pressure: true,
+        ..health
+    };
+    macro_rules! assert_written {
+        ($health:expr) => {
+            assert_eq!(
+                Box::pin(reporter.sync(&*api, &ctx, &cfg, $health, now))
+                    .await
+                    .unwrap(),
+                NodeStatusOutcome::Updated
+            );
+        };
+    }
+    assert_written!(pressured);
+    assert_written!(health);
+    reporter.set_device_resources(vec![("example.com/gpu".to_owned(), 2, 2)]);
+    assert_written!(health);
+    reporter.set_runtime_handlers(Vec::new());
+    assert_written!(health);
+    cfg.resources.pods += 1;
+    assert_written!(health);
+    cfg.internal_ips = vec!["10.0.0.2".to_owned()];
+    assert_written!(health);
+    cfg.hostname = "renamed".to_owned();
+    assert_written!(health);
+    cfg.kubelet_port += 1;
+    assert_written!(health);
+    cfg.node_info.boot_id = "rebooted".to_owned();
+    assert_written!(health);
 }
 
 /// A steady-state pod: one init container done, two app containers running

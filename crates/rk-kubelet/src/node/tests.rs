@@ -739,3 +739,48 @@ async fn compact_node_falls_back_to_patch_after_conflict_when_images_grow() {
     let saved = api.get::<v1::Node>("", &cfg.node_name).expect("saved node");
     assert_eq!(saved.status.images.len(), 10);
 }
+
+#[tokio::test(start_paused = true)]
+async fn periodic_patch_shares_cached_fields_and_preserves_image_inventory() {
+    use crate::fake::FakeVerb;
+    let (api, ctx, cfg) = report_fixture();
+    let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
+    let health = HealthSnapshot::default();
+    let mut node = register_node(&api, &ctx, &cfg, health, now)
+        .await
+        .expect("register");
+    node.status.images = (0..64)
+        .map(|i| v1::ContainerImage {
+            names: Some(vec![format!("registry.example.com/workload-{i}:latest")]),
+            size_bytes: 50_000_000,
+        })
+        .collect();
+    api.force_update_status(&node).expect("publish images");
+    let mut reporter = NodeStatusReporter::default();
+    reporter
+        .sync(&api, &ctx, &cfg, health, now)
+        .await
+        .expect("first report");
+    let snapshot = &reporter.last.as_ref().expect("acknowledged").node;
+    assert!(matches!(snapshot, StoredNode::Patch(_)));
+    assert!(snapshot.status().images.is_empty());
+    let gets = api.count(FakeVerb::Get, "nodes");
+    let patches = api.count(FakeVerb::PatchStatus, "nodes");
+    tokio::time::advance(cfg.node_status_report_frequency).await;
+    reporter
+        .sync(
+            &api,
+            &ctx,
+            &cfg,
+            health,
+            now + cfg.node_status_report_frequency,
+        )
+        .await
+        .expect("periodic report");
+    assert_eq!(api.count(FakeVerb::Get, "nodes"), gets);
+    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), patches + 1);
+    let live = api
+        .get::<v1::Node>("", &cfg.node_name)
+        .expect("stored node");
+    assert_eq!(live.status.images, node.status.images);
+}
