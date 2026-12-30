@@ -331,7 +331,8 @@ async fn recovery_patch_remerges_a_concurrently_reported_volume() {
         .expect("stored node");
     assert_eq!(saved.status.volumes_in_use, reported);
     assert_eq!(api.count(FakeVerb::Get, "nodes") - gets, 2);
-    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 2);
+    assert_eq!(api.count(FakeVerb::UpdateStatus, "nodes"), 2);
+    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -363,6 +364,7 @@ async fn recovery_read_repairs_lost_report_even_when_local_inputs_match() {
     assert_eq!(reported, desired);
     assert_eq!(outcome, NodeStatusOutcome::Updated);
     let gets = api.count(FakeVerb::Get, "nodes");
+    let updates = api.count(FakeVerb::UpdateStatus, "nodes");
     let patches = api.count(FakeVerb::PatchStatus, "nodes");
     for keep in [true, false] {
         let (outcome, reported) = reporter
@@ -377,6 +379,7 @@ async fn recovery_read_repairs_lost_report_even_when_local_inputs_match() {
         1,
         "only recovery reads the Node"
     );
+    assert_eq!(api.count(FakeVerb::UpdateStatus, "nodes"), updates);
     assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), patches);
 }
 
@@ -524,4 +527,215 @@ fn the_status_patch_reports_the_declared_features() {
     assert!(patch(Some(&features)).contains(r#""declaredFeatures":["A","B"]"#));
     assert!(patch(Some(&[])).contains(r#""declaredFeatures":[]"#));
     assert!(!patch(None).contains("declaredFeatures"));
+}
+
+#[test]
+fn can_put_status_respects_format_and_size_thresholds() {
+    let cfg = KubeletConfig::new("n1");
+    let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let mut node = build_node(&cfg, HealthSnapshot::default(), now);
+    node.metadata.resource_version = "7".to_owned();
+
+    // Compact node on Protobuf -> eligible for typed PUT.
+    assert!(can_put_status(ContentFormat::Protobuf, "n1", &node));
+    // JSON transport, mismatched name, or missing RV -> falls back to PATCH.
+    assert!(!can_put_status(ContentFormat::Json, "n1", &node));
+    assert!(!can_put_status(ContentFormat::Protobuf, "other", &node));
+    let mut no_rv = node.clone();
+    no_rv.metadata.resource_version.clear();
+    assert!(!can_put_status(ContentFormat::Protobuf, "n1", &no_rv));
+
+    // Exceeding images, attached volumes, or annotation thresholds -> falls back to PATCH.
+    let mut many_images = node.clone();
+    many_images.status.images = vec![v1::ContainerImage::default(); PUT_STATUS_MAX_IMAGES + 1];
+    assert!(!can_put_status(ContentFormat::Protobuf, "n1", &many_images));
+    let mut many_attached = node.clone();
+    many_attached.status.volumes_attached =
+        vec![v1::AttachedVolume::default(); PUT_STATUS_MAX_ATTACHED_VOLUMES + 1];
+    assert!(!can_put_status(
+        ContentFormat::Protobuf,
+        "n1",
+        &many_attached
+    ));
+    let mut big_anns = node;
+    big_anns.metadata.annotations = Some(BTreeMap::from([(
+        "example.com/blob".to_owned(),
+        "x".repeat(PUT_STATUS_MAX_ANNOTATION_BYTES),
+    )]));
+    assert!(!can_put_status(ContentFormat::Protobuf, "n1", &big_anns));
+}
+
+#[test]
+fn apply_node_status_preserves_non_kubelet_fields() {
+    let cfg = KubeletConfig::new("n1");
+    let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+    let mut node = build_node(&cfg, HealthSnapshot::default(), now);
+    node.metadata.resource_version = "7".to_owned();
+
+    // Seed non-kubelet fields that apply_node_status must preserve verbatim.
+    node.metadata.annotations = Some(BTreeMap::from([("k".to_owned(), "v".to_owned())]));
+    node.spec.taints.push(v1::Taint {
+        key: "dedicated".to_owned(),
+        value: "db".to_owned(),
+        effect: "NoSchedule".to_owned(),
+        time_added: None,
+    });
+    node.status.phase = "Running".to_owned();
+    node.status.images = vec![v1::ContainerImage {
+        names: Some(vec!["busybox:1".to_owned()]),
+        size_bytes: 123,
+    }];
+    node.status.volumes_attached = vec![v1::AttachedVolume {
+        name: "vol-1".to_owned(),
+        device_path: "/dev/vdb".to_owned(),
+    }];
+    node.status.addresses.push(v1::NodeAddress {
+        type_: "ExternalIP".to_owned(),
+        address: "203.0.113.10".to_owned(),
+    });
+    node.status.conditions.push(v1::NodeCondition {
+        type_: "KernelDeadlock".to_owned(),
+        status: "False".to_owned(),
+        reason: "KernelHasNoDeadlock".to_owned(),
+        message: "ok".to_owned(),
+        ..v1::NodeCondition::default()
+    });
+    node.status
+        .capacity
+        .get_or_insert_with(BTreeMap::new)
+        .insert("example.com/gpu".to_owned(), qty(2));
+    node.status
+        .allocatable
+        .get_or_insert_with(BTreeMap::new)
+        .extend([
+            ("example.com/gpu".to_owned(), qty(2)),
+            ("example.com/stale".to_owned(), qty(1)),
+        ]);
+    node.status.declared_features = vec!["OldFeature".to_owned()];
+
+    let health = HealthSnapshot {
+        runtime_ready: true,
+        network_ready: true,
+        supplemental_groups_policy: Some(true),
+        ..HealthSnapshot::default()
+    };
+    let (cap, alloc) = node_resources(&cfg);
+    apply_node_status(
+        &mut node,
+        &cfg,
+        health,
+        now + std::time::Duration::from_secs(10),
+        &["csi/vol-a".to_owned()],
+        cap,
+        alloc,
+        &["example.com/stale".to_owned()],
+        None,
+        Some(&[]),
+    );
+    assert_eq!(node.status.phase, "Running");
+    assert_eq!(node.status.images.len(), 1);
+    assert_eq!(node.status.volumes_attached.len(), 1);
+    assert_eq!(node.status.volumes_in_use, vec!["csi/vol-a".to_owned()]);
+    assert!(node.status.declared_features.is_empty());
+    assert_eq!(
+        node.status
+            .features
+            .as_deref()
+            .and_then(|f| f.supplemental_groups_policy),
+        Some(true)
+    );
+    assert!(
+        node.status
+            .addresses
+            .iter()
+            .any(|a| a.type_ == "ExternalIP" && a.address == "203.0.113.10")
+    );
+    assert!(
+        node.status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "KernelDeadlock")
+    );
+    assert!(
+        node.status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "Ready" && c.status == "True")
+    );
+    let alloc_map = node.status.allocatable.as_ref().expect("allocatable");
+    assert_eq!(alloc_map.get("example.com/gpu"), Some(&qty(2)));
+    assert!(!alloc_map.contains_key("example.com/stale"));
+    assert_eq!(node.spec.taints.len(), 1);
+    assert_eq!(
+        node.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get("k"))
+            .map(String::as_str),
+        Some("v")
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_node_falls_back_to_patch_after_conflict_when_images_grow() {
+    use crate::fake::FakeVerb;
+
+    let (api, ctx, cfg) = report_fixture();
+    let now = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_750_000_000);
+    let ready = HealthSnapshot {
+        runtime_ready: true,
+        network_ready: true,
+        ..HealthSnapshot::default()
+    };
+    register_node(&api, &ctx, &cfg, ready, now)
+        .await
+        .expect("register");
+
+    let mut reporter = NodeStatusReporter::default();
+    assert_eq!(
+        reporter
+            .sync(
+                &api,
+                &ctx,
+                &cfg,
+                ready,
+                now + std::time::Duration::from_secs(1)
+            )
+            .await
+            .expect("initial compact sync"),
+        NodeStatusOutcome::Updated
+    );
+    assert_eq!(api.count(FakeVerb::UpdateStatus, "nodes"), 1);
+    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 0);
+
+    // Out-of-band update populates > PUT_STATUS_MAX_IMAGES images (bumping RV).
+    let mut live = api.get::<v1::Node>("", &cfg.node_name).expect("live node");
+    live.status.images = (0..10)
+        .map(|i| v1::ContainerImage {
+            names: Some(vec![format!("registry.example.com/app:{i}")]),
+            size_bytes: 1_000,
+        })
+        .collect();
+    api.force_update_status(&live).expect("populate images");
+
+    // Next report tries optimistic cached PUT (409), refetches live node with 10 images,
+    // and falls back cleanly to Strategic Merge Patch without losing the images.
+    tokio::time::sleep(cfg.node_status_report_frequency).await;
+    assert_eq!(
+        reporter
+            .sync(
+                &api,
+                &ctx,
+                &cfg,
+                ready,
+                now + cfg.node_status_report_frequency + std::time::Duration::from_secs(1),
+            )
+            .await
+            .expect("conflict fallback sync"),
+        NodeStatusOutcome::Updated
+    );
+    assert_eq!(api.count(FakeVerb::UpdateStatus, "nodes"), 2);
+    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 1);
+    let saved = api.get::<v1::Node>("", &cfg.node_name).expect("saved node");
+    assert_eq!(saved.status.images.len(), 10);
 }
