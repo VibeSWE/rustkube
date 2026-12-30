@@ -316,6 +316,128 @@ mod tests {
     }
 
     #[test]
+    fn raw_watch_list_keeps_initial_changes_private_until_the_end_bookmark() {
+        use crate::store::StoreTypeOps;
+
+        let inf = SharedIndexInformer::<DummyObj>::new(InformerConfig::new()).unwrap();
+        let mut staged = StagedSnapshot::new(StoreTypeOps::for_type::<DummyObj>());
+        let raw = |data: &[u8]| RawObject::new(ContentFormat::Json, data.to_vec());
+        let stream = VecRawStream(VecDeque::from([
+            Ok(ClientWatchEvent::Added(raw(b"default/a@1"))),
+            Ok(ClientWatchEvent::Bookmark {
+                resource_version: "2".to_owned(),
+                initial_events_end: false,
+            }),
+            Ok(ClientWatchEvent::Added(raw(b"default/b@3"))),
+            Ok(ClientWatchEvent::Modified(raw(b"default/b@4"))),
+            Ok(ClientWatchEvent::Deleted(raw(b"default/a@5"))),
+            Ok(ClientWatchEvent::Bookmark {
+                resource_version: "6".to_owned(),
+                initial_events_end: true,
+            }),
+            Ok(ClientWatchEvent::Modified(raw(b"default/b@7"))),
+        ]));
+        let mut driver = RawWatchDriver::new(
+            stream,
+            &inf.inner.runtime,
+            inf.inner.store.core(),
+            &*inf.inner,
+        );
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        for _ in 0..5 {
+            assert!(matches!(
+                driver.poll_watch_list(&mut cx, &mut staged),
+                Poll::Ready(Some(Ok(None)))
+            ));
+            assert!(inf.lister().snapshot().is_empty());
+        }
+        let Poll::Ready(Some(Ok(Some(mut rv)))) = driver.poll_watch_list(&mut cx, &mut staged)
+        else {
+            panic!("expected the initial-events-end bookmark");
+        };
+        assert_eq!(rv, "6");
+        assert_eq!(inf.stats().bookmarks_received, 2);
+        assert_eq!(inf.stats().events_processed, 0);
+        assert!(inf.lister().snapshot().is_empty());
+        let _ = inf
+            .inner
+            .store
+            .replace_staged_and_capture(staged, &rv, &inf.inner.hub)
+            .unwrap();
+        let initial = inf.lister().snapshot();
+        assert_eq!(initial.last_resource_version(), "6");
+        assert_eq!(initial.len(), 1);
+        assert_eq!(
+            initial
+                .get("default", "b")
+                .unwrap()
+                .metadata
+                .resource_version,
+            "4"
+        );
+
+        let stop = ShutdownController::new();
+        assert!(matches!(
+            driver.poll_live(&mut cx, &mut rv, &stop.signal()),
+            Poll::Ready(Some(LivePollOutcome::Continue { progress: true }))
+        ));
+        assert_eq!(rv, "7");
+        assert_eq!(inf.stats().events_processed, 1);
+        let live = inf.lister().snapshot();
+        assert_eq!(live.last_resource_version(), "7");
+        assert_eq!(
+            live.get("default", "b").unwrap().metadata.resource_version,
+            "7"
+        );
+        assert_eq!(
+            initial
+                .get("default", "b")
+                .unwrap()
+                .metadata
+                .resource_version,
+            "4"
+        );
+    }
+
+    #[test]
+    fn raw_watch_list_rejects_invalid_end_bookmarks_without_publishing() {
+        use crate::error::InformerErrorKind;
+        use crate::store::StoreTypeOps;
+
+        for invalid in ["", "0"] {
+            let inf = SharedIndexInformer::<DummyObj>::new(InformerConfig::new()).unwrap();
+            let mut staged = StagedSnapshot::new(StoreTypeOps::for_type::<DummyObj>());
+            let stream = VecRawStream(VecDeque::from([
+                Ok(ClientWatchEvent::Added(RawObject::new(
+                    ContentFormat::Json,
+                    b"default/a@1".to_vec(),
+                ))),
+                Ok(ClientWatchEvent::Bookmark {
+                    resource_version: invalid.to_owned(),
+                    initial_events_end: true,
+                }),
+            ]));
+            let mut driver = RawWatchDriver::new(
+                stream,
+                &inf.inner.runtime,
+                inf.inner.store.core(),
+                &*inf.inner,
+            );
+            let mut cx = Context::from_waker(core::task::Waker::noop());
+            assert!(matches!(
+                driver.poll_watch_list(&mut cx, &mut staged),
+                Poll::Ready(Some(Ok(None)))
+            ));
+            assert!(matches!(
+                driver.poll_watch_list(&mut cx, &mut staged),
+                Poll::Ready(Some(Err(err))) if err.kind() == InformerErrorKind::WatchListProtocol
+            ));
+            assert!(inf.lister().snapshot().is_empty());
+            assert_eq!(inf.stats().bookmarks_received, 1);
+        }
+    }
+
+    #[test]
     fn raw_watch_driver_handles_bookmarks_upserts_deletes_and_decode_errors() {
         let inf = SharedIndexInformer::<DummyObj>::new(InformerConfig::new()).unwrap();
         let stop = ShutdownController::new();
