@@ -258,6 +258,8 @@ struct ApiState {
     open_watches: usize,
     /// Per-resource `GET` latency (tokio time).
     get_delays: HashMap<String, Duration>,
+    /// [`FakeApiServer::hold_next_pod_status_reply`].
+    pod_status_reply_hold: Option<Duration>,
     /// One-shot `events` create latencies: the next create whose body
     /// contains the needle is answered (and stored) after the delay.
     event_holds: Vec<(String, Duration)>,
@@ -1241,28 +1243,6 @@ impl FakeApiServer {
             .count()
     }
 
-    /// Force the next pod status patch off the lister path, then stall
-    /// its live retry. Returns the previous number of pod reads so tests
-    /// can witness entry into the delayed GET.
-    #[must_use]
-    pub fn delay_pod_status_retry(&self, name: &str, delay: Duration) -> usize {
-        let reads = self.count(FakeVerb::Get, "pods");
-        self.delay_gets("pods", delay);
-        self.inject_fault(
-            FakeVerb::PatchStatus,
-            "pods",
-            ClientError::from_status(rk_api_meta::Status::conflict(
-                rk_api_meta::GroupResource {
-                    group: "",
-                    resource: "pods",
-                },
-                name,
-                "retry against live status",
-            )),
-        );
-        reads
-    }
-
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
@@ -1868,7 +1848,7 @@ impl RkClient for FakeApiServer {
         } else {
             Err(unsupported(res, subresource.as_str()))
         };
-        ready(out)
+        self.reply_to_pod_status(res, out)
     }
 
     fn create_subresource(
@@ -5793,6 +5773,8 @@ impl KubeletEnv for FakeEnv {
 mod memory;
 #[path = "fake_netns.rs"]
 mod netns_pin;
+#[path = "fake_pod_status.rs"]
+mod pod_status;
 
 #[cfg(test)]
 #[path = "fake_tests.rs"]

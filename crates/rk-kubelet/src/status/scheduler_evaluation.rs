@@ -61,10 +61,7 @@ impl<C: RkClient> StatusManager<C> {
             e.retry_at = None;
         }
         // The shortcut for an unchanged status must not skip the delivery.
-        self.last
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(uid.to_owned(), None);
+        self.distrust_last(uid);
         self.publish_wake.notify_one();
     }
 

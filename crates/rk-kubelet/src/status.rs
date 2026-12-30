@@ -2236,6 +2236,10 @@ struct LocalStatus {
     /// object the last delivery wrote (its echo is no drift).
     checked_rv: String,
     written_rv: String,
+    /// `resourceVersion` of the newest observed API pod that differs from
+    /// `status`, until a delivery wrote or read a newer one. The watch
+    /// reports it once, possibly ahead of the reply to a write it undid.
+    drift_rv: String,
 }
 
 /// Wall clock of [`StatusManager::set_container_readiness`] transitions.
@@ -2500,6 +2504,7 @@ impl<C: RkClient> StatusManager<C> {
                         drop_evaluation: false,
                         checked_rv: String::new(),
                         written_rv: String::new(),
+                        drift_rv: String::new(),
                     },
                 );
             }
@@ -2649,7 +2654,6 @@ impl<C: RkClient> StatusManager<C> {
             .get(uid)
             .and_then(Option::as_ref)
             .cloned();
-        let mut clear_last = false;
         let mut wake = false;
         {
             let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2674,11 +2678,10 @@ impl<C: RkClient> StatusManager<C> {
             } else if !rv.is_empty() && rv != e.written_rv && !rv_older(rv, &e.written_rv) {
                 let owns = e.owns_disruption_target;
                 if e.synced < e.version || e.reconcile {
-                    // Pending delivery: if the observed API object differs on
-                    // kubelet-owned fields, drop `last` so the delivery cannot
-                    // short-circuit on a stale write cache.
+                    // Pending delivery, maybe one whose write this object
+                    // already replaced: [`Self::publish`] decides.
                     if !api_equal(&pod.status, &e.status, owns) {
-                        clear_last = true;
+                        rv.clone_into(&mut e.drift_rv);
                     }
                 } else if rv != e.checked_rv {
                     rv.clone_into(&mut e.checked_rv);
@@ -2687,20 +2690,14 @@ impl<C: RkClient> StatusManager<C> {
                             .as_ref()
                             .is_some_and(|l| api_equal(&pod.status, l.status.as_ref(), owns))
                     {
+                        rv.clone_into(&mut e.drift_rv);
                         e.reconcile = true;
                         e.failures = 0;
                         e.retry_at = None;
-                        clear_last = true;
                         wake = true;
                     }
                 }
             }
-        }
-        if clear_last {
-            self.last
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(uid.to_owned(), None);
         }
         if wake {
             self.publish_wake.notify_one();
@@ -2925,9 +2922,9 @@ impl<C: RkClient> StatusManager<C> {
         // concurrent delivery finishes first, then this one sends what is
         // latest by then.
         let _serial = self.deliver.lock().await;
-        let (pod, status, version, owns) = {
-            let local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(e) = local.get(uid) else {
+        let (pod, status, version, owns, drifted) = {
+            let mut local = self.local.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(e) = local.get_mut(uid) else {
                 return Ok(StatusWrite::Unchanged);
             };
             if e.gone {
@@ -2941,8 +2938,13 @@ impl<C: RkClient> StatusManager<C> {
                 Arc::clone(&e.status),
                 e.version,
                 e.owns_disruption_target,
+                !std::mem::take(&mut e.drift_rv).is_empty(),
             )
         };
+        if drifted {
+            // Neither unchanged shortcut may be trusted: read the live pod.
+            self.distrust_last(uid);
+        }
         let out = Box::pin(self.sync_with_disruption_target(&pod, &status, owns)).await;
         let last = self
             .last
@@ -2969,8 +2971,13 @@ impl<C: RkClient> StatusManager<C> {
                     e.synced = e.synced.max(if converged { e.version } else { version });
                     e.failures = 0;
                     e.retry_at = None;
-                    if e.synced >= e.version {
-                        e.reconcile = false;
+                    // Drift observed during this delivery and newer than
+                    // what it wrote or read is still in the API.
+                    if last.as_ref().is_some_and(|l| rv_older(&l.rv, &e.drift_rv)) {
+                        e.reconcile = true;
+                    } else {
+                        e.drift_rv.clear();
+                        e.reconcile &= e.synced < e.version;
                     }
                 }
                 Err(_) => {
@@ -3368,10 +3375,7 @@ impl<C: RkClient> StatusManager<C> {
                     // reconciles (upstream `status_manager.go:1212-1228,
                     // 1276-1300`), even when its status equals the last one
                     // known to be written.
-                    self.last
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(uid.to_owned(), None);
+                    self.distrust_last(uid);
                     return Err(Error::api("update pod status", e));
                 }
             }
@@ -3380,6 +3384,15 @@ impl<C: RkClient> StatusManager<C> {
             ErrorKind::Api,
             "pod status: conflict retries exhausted",
         ))
+    }
+
+    /// The next delivery of `uid` reads the live pod: what was last written
+    /// may no longer be what the API holds.
+    fn distrust_last(&self, uid: &str) {
+        self.last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(uid.to_owned(), None);
     }
 
     fn store(&self, uid: &str, rv: String, s: Arc<v1::PodStatus>) {
