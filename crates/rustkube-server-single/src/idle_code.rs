@@ -184,8 +184,10 @@ impl IdleCodeTrim {
         {
             return false;
         }
-        if let Some(before) = self.major_faults_at_extra.take()
-            && now.major_faults.saturating_sub(before) > MAX_MAJOR_FAULTS
+        if self
+            .major_faults_at_extra
+            .take()
+            .is_some_and(|before| now.major_faults.saturating_sub(before) > MAX_MAJOR_FAULTS)
         {
             self.pause = DISK_PAUSE_TICKS;
             return false;
