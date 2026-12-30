@@ -184,7 +184,8 @@ where
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use rk_client_api::Identity;
-    use rk_wire::{DecodeOptions, Method};
+    use rk_wire::Method;
+    use serde_json::Value;
 
     use super::*;
     use crate::rest::RestRequest;
@@ -225,85 +226,135 @@ mod tests {
         }
     }
 
+    const COLLECTION: &str = "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases";
+    type Pipe = ApiPipeline<rk_mvcc_cacher::MvccCacher>;
+
+    async fn request(pipe: &Pipe, method: Method, target: &str, body: &[u8], status: u16) -> Value {
+        let content_type = if matches!(method, Method::Patch) {
+            "application/merge-patch+json"
+        } else {
+            "application/json"
+        };
+        let reply = Box::pin(pipe.handle(&RestRequest {
+            method,
+            target,
+            accept: "application/json",
+            content_type,
+            body,
+            identity: &Identity::new("system:node:node-1"),
+            user_agent: "kubelet/v1.37",
+            raw_items: false,
+            if_none_match: "",
+            accept_encoding: "",
+        }))
+        .await;
+        let RestReply::Response(r) = reply else {
+            panic!("expected response");
+        };
+        let value: Value = serde_json::from_slice(&r.body).unwrap();
+        assert_eq!(r.code, status, "{method:?} {target} returned {value}");
+        value
+    }
+
+    fn semantics(mut lease: Value) -> Value {
+        let metadata = lease["metadata"].as_object_mut().unwrap();
+        for key in ["resourceVersion", "uid", "creationTimestamp"] {
+            metadata.remove(key);
+        }
+        for entry in metadata["managedFields"].as_array_mut().unwrap() {
+            entry.as_object_mut().unwrap().remove("time");
+        }
+        lease
+    }
+
+    async fn heartbeat_sequence(escaped: bool) -> Vec<Value> {
+        let pipe = Pipe::new(rk_mvcc_cacher::MvccCacher::new());
+        let create_body = br#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"node-1","labels":{"zone":"west"},"namespace":"kube-node-lease"},"spec":{"holderIdentity":"node-1","leaseDurationSeconds":40,"acquireTime":"2026-12-29T18:00:00.000000Z","renewTime":"2026-12-29T18:00:00.000000Z"}}"#;
+        let initial = request(
+            &pipe,
+            Method::Post,
+            &format!("{COLLECTION}?fieldManager=kubelet"),
+            create_body,
+            201,
+        )
+        .await;
+        let object = format!("{COLLECTION}/node-1");
+        let patch = format!("{object}?fieldManager=kubelet");
+        let rv = initial["metadata"]["resourceVersion"].as_str().unwrap();
+        let pinned_time = "2026-12-29T18:00:10.500000Z";
+        let next_time = "2026-12-29T18:00:20.500000Z";
+        let dry_time = "2026-12-29T18:00:30.500000Z";
+        let heartbeat = |version: Option<&str>, time: &str| {
+            let mut value = serde_json::json!({"spec": {"renewTime": time}});
+            if let Some(version) = version {
+                value["metadata"] = serde_json::json!({"resourceVersion": version});
+            }
+            let mut body = value.to_string();
+            if escaped {
+                body = body.replace("renewTime", r"renew\u0054ime");
+            }
+            assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), value);
+            // This parser gates dispatch for main-resource Lease MergePatch.
+            let parsed = parse_lease_renew_merge_patch(body.as_bytes());
+            assert_eq!(
+                parsed,
+                (!escaped).then(|| (version, MicroTime::parse(time).unwrap()))
+            );
+            body
+        };
+
+        let pinned_body = heartbeat(Some(rv), pinned_time);
+        let pinned = request(&pipe, Method::Patch, &patch, pinned_body.as_bytes(), 200).await;
+        assert_ne!(pinned["metadata"]["resourceVersion"], rv);
+        let next = request(
+            &pipe,
+            Method::Patch,
+            &patch,
+            heartbeat(None, next_time).as_bytes(),
+            200,
+        )
+        .await;
+        assert_ne!(
+            next["metadata"]["resourceVersion"],
+            pinned["metadata"]["resourceVersion"]
+        );
+
+        // Replaying the original pin must not roll back the later heartbeat.
+        let conflict = request(&pipe, Method::Patch, &patch, pinned_body.as_bytes(), 409).await;
+        assert_eq!(conflict["reason"], "Conflict");
+        let stored = request(&pipe, Method::Get, &object, b"", 200).await;
+        assert_eq!(stored, next);
+        let dry = request(
+            &pipe,
+            Method::Patch,
+            &format!("{patch}&dryRun=All"),
+            heartbeat(None, dry_time).as_bytes(),
+            200,
+        )
+        .await;
+        assert_eq!(request(&pipe, Method::Get, &object, b"", 200).await, stored);
+
+        let mut expected = semantics(initial);
+        assert_eq!(expected["metadata"]["labels"]["zone"], "west");
+        assert_eq!(expected["spec"]["holderIdentity"], "node-1");
+        assert_eq!(expected["spec"]["leaseDurationSeconds"], 40);
+        let fields = expected["metadata"]["managedFields"].as_array().unwrap();
+        assert_eq!(fields.len(), 1);
+        assert_eq!(fields[0]["manager"], "kubelet");
+        let mut results = Vec::new();
+        for (lease, time) in [(pinned, pinned_time), (next, next_time), (dry, dry_time)] {
+            expected["spec"]["renewTime"] = time.into();
+            let actual = semantics(lease);
+            assert_eq!(actual, expected);
+            results.push(actual);
+        }
+        results
+    }
+
     #[tokio::test]
     async fn lease_renew_merge_patch_fast_path_matches_full_semantics() {
-        let pipe = ApiPipeline::new(rk_mvcc_cacher::MvccCacher::new());
-        let admin = Identity::new("system:node:node-1");
-        let create_body = br#"{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{"name":"node-1","namespace":"kube-node-lease"},"spec":{"holderIdentity":"node-1","leaseDurationSeconds":40,"acquireTime":"2026-12-29T18:00:00.000000Z","renewTime":"2026-12-29T18:00:00.000000Z"}}"#;
-        let created = pipe
-            .handle(&RestRequest {
-                method: Method::Post,
-                target: "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases?fieldManager=kubelet",
-                accept: "application/json",
-                content_type: "application/json",
-                body: create_body,
-                identity: &admin,
-                user_agent: "kubelet/v1.37",
-                raw_items: false,
-                if_none_match: "",
-                accept_encoding: "",
-            })
-            .await;
-        let RestReply::Response(r) = created else {
-            panic!("expected response");
-        };
-        assert_eq!(r.code, 201);
-        let mut ignored = Vec::new();
-        let initial: rk_api_coordination::Lease =
-            rk_wire::decode_json(&r.body, &DecodeOptions::default(), &mut ignored).unwrap();
-        assert_eq!(initial.metadata.managed_fields.len(), 1);
-        let rv1 = initial.metadata.resource_version.clone();
-
-        let patch_body = format!(
-            r#"{{"metadata":{{"resourceVersion":"{rv1}"}},"spec":{{"renewTime":"2026-12-29T18:00:10.500000Z"}}}}"#
-        );
-        let patched = pipe
-            .handle(&RestRequest {
-                method: Method::Patch,
-                target: "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/node-1?fieldManager=kubelet",
-                accept: "application/json",
-                content_type: "application/merge-patch+json",
-                body: patch_body.as_bytes(),
-                identity: &admin,
-                user_agent: "kubelet/v1.37",
-                raw_items: false,
-                if_none_match: "",
-                accept_encoding: "",
-            })
-            .await;
-        let RestReply::Response(r) = patched else {
-            panic!("expected response");
-        };
-        assert_eq!(r.code, 200);
-        let renewed: rk_api_coordination::Lease =
-            rk_wire::decode_json(&r.body, &DecodeOptions::default(), &mut ignored).unwrap();
-        assert_ne!(renewed.metadata.resource_version, rv1);
-        assert_eq!(renewed.spec.holder_identity.as_deref(), Some("node-1"));
-        assert_eq!(renewed.spec.lease_duration_seconds, Some(40));
-        assert_eq!(
-            renewed.spec.renew_time,
-            Some(MicroTime::parse("2026-12-29T18:00:10.500000Z").unwrap())
-        );
-        assert_eq!(renewed.metadata.managed_fields.len(), 1);
-        assert_eq!(renewed.metadata.managed_fields[0].manager, "kubelet");
-
-        let conflict = pipe
-            .handle(&RestRequest {
-                method: Method::Patch,
-                target: "/apis/coordination.k8s.io/v1/namespaces/kube-node-lease/leases/node-1?fieldManager=kubelet",
-                accept: "application/json",
-                content_type: "application/merge-patch+json",
-                body: patch_body.as_bytes(),
-                identity: &admin,
-                user_agent: "kubelet/v1.37",
-                raw_items: false,
-                if_none_match: "",
-                accept_encoding: "",
-            })
-            .await;
-        let RestReply::Response(r) = conflict else {
-            panic!("expected response");
-        };
-        assert_eq!(r.code, 409);
+        let fast = heartbeat_sequence(false).await;
+        let generic = heartbeat_sequence(true).await;
+        assert_eq!(fast, generic);
     }
 }
