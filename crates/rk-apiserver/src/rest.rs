@@ -25,9 +25,9 @@ use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
 use rk_api_meta::{DeleteOptions, ListMeta, Preconditions, Status, StatusDetails, TypeMeta};
 use rk_api_policy::Eviction;
 use rk_client_api::Identity;
-use rk_store_api::{KvStore, Revision, WatchCursor};
+use rk_store_api::{KvStore, Revision};
 use rk_wire::{
-    DecodeOptions, EndpointKind, EventType, FieldValidation, IncludeObject, Method, Negotiated,
+    DecodeOptions, EndpointKind, EventType, FieldValidation, Method, Negotiated,
     NegotiationContext, NonResourcePath, PropagationPolicy, QueryOptions, RequestInfo, RequestKind,
     ResourceVersionMatch, ScratchBuf, ServedFormats, TableOptions, Target, UrlScratch, Verb,
     WireError, WireFormat,
@@ -41,15 +41,15 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, ClientOptions, Clock, DeleteOutcome, ListParams, PatchRetry, UpdateMode,
-    WriteOpts, check_cluster_scope_def, qr, rv_string, scope_ns, scope_ns_def,
+    ApiPipeline, ClientOptions, DeleteOutcome, ListParams, PatchRetry, UpdateMode, WriteOpts,
+    check_cluster_scope_def, qr, rv_string, scope_ns, scope_ns_def,
     unconditional_update_invalid_def, validate_delete_options, validate_list_params,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
 use crate::ssa::{
     ApplyRequest, Tracking, check_patch_options, check_write_options, manager_or_user_agent,
 };
-use crate::watch::{KindWatch, WatchItem, WatchParams, bookmark_object};
+use crate::watch::WatchParams;
 
 /// Served wire formats (JSON + protobuf + YAML, matching upstream `kube-apiserver`).
 pub const SERVED: ServedFormats = ServedFormats::DEFAULT.with(WireFormat::Yaml);
@@ -195,7 +195,7 @@ pub trait RestWatch: Send {
     /// **before** this call: an event that is already queued (it may be at or
     /// below `progress`) is returned first; once the stream is drained the
     /// `BOOKMARK` advances at most to the revision the underlying cursor
-    /// explicitly confirms drained via [`WatchCursor::confirmed_progress`]
+    /// explicitly confirms drained via [`rk_store_api::WatchCursor::confirmed_progress`]
     /// (etcd `progress_notify` / watch-cache bookmark semantics: an idle
     /// collection's bookmark keeps up with the store head, so a resume after
     /// compaction does not `410`, while buffering cursors that cannot confirm
@@ -208,6 +208,13 @@ pub trait RestWatch: Send {
     fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
         let _ = progress;
         self.progress_bookmark()
+    }
+    /// Like [`Self::progress_bookmark_at`], but omits serializing the bookmark
+    /// object body/frame when the caller only needs `resource_version` (e.g.,
+    /// in-process [`crate::loopback::LoopbackWatch`]). Still drains any queued
+    /// non-bookmark event with its full encoded body first.
+    fn progress_bookmark_meta_at(&mut self, progress: Revision) -> Option<WatchOut> {
+        self.progress_bookmark_at(progress)
     }
     /// Whether the initial snapshot (if any) has been fully delivered.
     fn initial_events_done(&self) -> bool {
@@ -453,6 +460,7 @@ fn finish_rest_reply(
     reply
 }
 
+/// Validates JSON syntax of a PATCH body before storage fetch.
 pub(crate) fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
     if core::str::from_utf8(body).is_err() {
         return Err(ApiError::bad_request("invalid JSON patch: invalid UTF-8"));
@@ -1782,7 +1790,7 @@ pub(crate) fn frame_json_in_stage(
 
 /// Encodes and frames a protobuf `WatchEvent` in ONE exact-sized allocation
 /// using thread-local `STAGE`.
-fn frame_proto_in_stage(
+pub(super) fn frame_proto_in_stage(
     event: EventType,
     encode: impl FnOnce(&mut Vec<u8>) -> ApiResult<()>,
 ) -> ApiResult<CachedFrame> {
@@ -1826,7 +1834,7 @@ fn frame_proto_in_stage(
         .ok_or_else(|| ApiError::internal("watch frame too large"))
 }
 
-fn frame_msg_in_stage<M: Message>(
+pub(super) fn frame_msg_in_stage<M: Message>(
     event: EventType,
     m: &M,
     format: WireFormat,
@@ -1867,23 +1875,6 @@ pub(crate) fn frame_partial_in_stage<M: Message>(
     }
 }
 
-/// Erases a typed watch into encoded frames in the negotiated target
-/// (object, `Table`, or `PartialObjectMetadata`).
-///
-/// `Table` events are converted when they are encoded, like upstream's
-/// `watchEmbeddedEncoder.doEncode` (`handlers/response.go:80-99`): ages are
-/// relative to "now" at each event (`table.now_unix` is refreshed from
-/// `clock`), and `columnDefinitions` are sent with the first event only
-/// (`NoHeaders` afterwards).
-struct ErasedWatch<K, W> {
-    inner: KindWatch<K, W>,
-    format: WireFormat,
-    target: Target,
-    table: TableOptions,
-    clock: Arc<dyn Clock>,
-    cache: Arc<WatchFrameCache>,
-}
-
 /// Lifetime of a watch stream from its `timeoutSeconds` (upstream
 /// `handlers/get.go:272-281`): upstream multiplies signed `int64` seconds by
 /// `1e9` (`time.Duration(*opts.TimeoutSeconds) * time.Second`), where signed
@@ -1911,10 +1902,15 @@ pub(crate) fn watch_timeout(timeout_seconds: Option<i64>, jitter: u64) -> Durati
     }
 }
 
+mod lease_fast;
+mod watch_erased;
+
+use self::watch_erased::ErasedWatch;
+
 #[cfg(test)]
 mod watch_timeout_tests;
 
-fn encode_event<M: Message>(
+pub(super) fn encode_event<M: Message>(
     event: EventType,
     m: &M,
     rv: String,
@@ -1937,298 +1933,6 @@ pub(crate) fn error_out_in(e: &ApiError, format: WireFormat) -> WatchOut {
             resource_version: String::new(),
             initial_events_end: false,
         },
-    }
-}
-
-impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
-    fn current_cache_target(
-        &mut self,
-        bookmark: bool,
-        end: bool,
-    ) -> (WatchCacheTarget, IncludeObject) {
-        let now_unix = if self.target == Target::Table {
-            let now = self.clock.now().unix_seconds();
-            self.table.now_unix = now;
-            now
-        } else {
-            0
-        };
-        let table_no_headers = self.table.no_headers;
-        let table_include = if bookmark && end && self.table.include_object == IncludeObject::None {
-            IncludeObject::Metadata
-        } else {
-            self.table.include_object
-        };
-        let cache_target = match self.target {
-            Target::Object => WatchCacheTarget::Object,
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
-                WatchCacheTarget::Partial(self.table.meta_version)
-            }
-            Target::Table => WatchCacheTarget::Table {
-                meta_version: self.table.meta_version,
-                include_object: table_include,
-                no_headers: table_no_headers,
-                now_unix,
-            },
-        };
-        (cache_target, table_include)
-    }
-
-    /// Encodes `o` in the negotiated target using single-pass `STAGE` framing
-    /// and the shared [`WatchFrameCache`]. `o` is the event's own (owned)
-    /// object: once encoded, its `resourceVersion` String moves into the
-    /// frame instead of being cloned.
-    fn encode_obj(
-        &mut self,
-        event: EventType,
-        o: &mut K,
-        bookmark: bool,
-        end: bool,
-        raw_meta: Option<crate::watch::RawWatchMeta>,
-    ) -> WatchOut {
-        let f = self.format;
-        let (cache_target, table_include) = self.current_cache_target(bookmark, end);
-        let raw_cache_key = (!bookmark && event != EventType::Error)
-            .then_some(raw_meta)
-            .flatten()
-            .map(|rm| WatchCacheKey {
-                subject: WatchCacheSubject::BuiltinRaw {
-                    resource: K::DEF.id,
-                    key: rm.key,
-                    entry_mod_rev: rm.entry_mod_rev,
-                    event_rev: rm.event_rev,
-                    service_ip_mode: rm.service_ip_mode,
-                },
-                event,
-                format: f,
-                target: cache_target,
-            });
-        let cache_key = if bookmark {
-            o.meta()
-                .resource_version
-                .parse::<u64>()
-                .ok()
-                .map(|rev| WatchCacheKey {
-                    subject: WatchCacheSubject::BuiltinBookmark {
-                        resource: K::DEF.id,
-                        rev,
-                        initial_events_end: end,
-                    },
-                    event,
-                    format: f,
-                    target: cache_target,
-                })
-        } else if event != EventType::Error {
-            o.meta()
-                .resource_version
-                .parse::<u64>()
-                .ok()
-                .and_then(|mod_rev| {
-                    let (uid, uid_len) = copy_short::<40>(&o.meta().uid)?;
-                    Some(WatchCacheKey {
-                        subject: WatchCacheSubject::Builtin {
-                            resource: K::DEF.id,
-                            uid,
-                            uid_len,
-                            mod_rev,
-                        },
-                        event,
-                        format: f,
-                        target: cache_target,
-                    })
-                })
-        } else {
-            None
-        };
-        if let Some(ref key) = cache_key {
-            if let Some(hit) = self.cache.get(key) {
-                if let Some(rk) = raw_cache_key {
-                    self.cache.insert(rk, hit.clone());
-                }
-                if self.target == Target::Table {
-                    self.table.no_headers = true;
-                }
-                return hit.into_watch_out(
-                    event,
-                    core::mem::take(&mut o.meta_mut().resource_version),
-                    end,
-                );
-            }
-        }
-        let frame = match self.target {
-            Target::Object => frame_msg_in_stage(event, &*o, f),
-            Target::Table => {
-                let t = if bookmark {
-                    // Upstream `asTable` converts the bookmark object itself:
-                    // one row whose object is the bookmark's
-                    // `PartialObjectMetadata` (`resourceVersion` and the
-                    // `k8s.io/initial-events-end` annotation), kept even for
-                    // `includeObject=None` when that annotation is present.
-                    let meta = ListMeta {
-                        resource_version: o.meta().resource_version.clone(),
-                        ..ListMeta::default()
-                    };
-                    let mut opts = self.table;
-                    opts.include_object = table_include;
-                    K::table(core::slice::from_ref(&*o), Some(&meta), &opts)
-                } else {
-                    K::table(core::slice::from_ref(&*o), None, &self.table)
-                };
-                let framed = match t {
-                    Ok(t) => frame_msg_in_stage(event, &t, f),
-                    Err(e) => return error_out_in(&ApiError::wire(&e), f),
-                };
-                self.table.no_headers = true;
-                framed
-            }
-            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
-                frame_partial_in_stage(event, &*o, self.table.meta_version, f)
-            }
-        };
-        match frame {
-            Ok(framed) => {
-                if let Some(rk) = raw_cache_key {
-                    self.cache.insert(rk, framed.clone());
-                } else if let Some(key) = cache_key {
-                    self.cache.insert(key, framed.clone());
-                }
-                framed.into_watch_out(
-                    event,
-                    core::mem::take(&mut o.meta_mut().resource_version),
-                    end,
-                )
-            }
-            Err(e) => error_out_in(&e, f),
-        }
-    }
-
-    fn encode_item(
-        &mut self,
-        item: WatchItem<K>,
-        raw_meta: Option<crate::watch::RawWatchMeta>,
-    ) -> WatchOut {
-        match item {
-            WatchItem::Added(mut o) => {
-                self.encode_obj(EventType::Added, &mut o, false, false, raw_meta)
-            }
-            WatchItem::Modified(mut o) => {
-                self.encode_obj(EventType::Modified, &mut o, false, false, raw_meta)
-            }
-            WatchItem::Deleted(mut o) => {
-                self.encode_obj(EventType::Deleted, &mut o, false, false, raw_meta)
-            }
-            WatchItem::Bookmark {
-                rev,
-                initial_events_end,
-            } => {
-                let mut b = bookmark_object::<K>(rev, initial_events_end);
-                self.encode_obj(EventType::Bookmark, &mut b, true, initial_events_end, None)
-            }
-            WatchItem::Error(s) => {
-                encode_event(EventType::Error, &*s, String::new(), false, self.format)
-            }
-        }
-    }
-
-    /// Polls `self.inner` with a pre-decode [`WatchFrameCache`] probe so
-    /// `(N-1)/N` concurrent `sel.is_everything()` watchers reuse the cached
-    /// frame without decoding `KvEntry` bytes.
-    fn poll_inner_cached(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchOut>> {
-        let target = self.target;
-        let format = self.format;
-        let table = self.table;
-        let clock = &self.clock;
-        let cache = &self.cache;
-        let mut table_hit = false;
-        let polled = self.inner.poll_item_with_probe(cx, |event, rm| {
-            let now_unix = if target == Target::Table {
-                clock.now().unix_seconds()
-            } else {
-                0
-            };
-            let cache_target = match target {
-                Target::Object => WatchCacheTarget::Object,
-                Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
-                    WatchCacheTarget::Partial(table.meta_version)
-                }
-                Target::Table => WatchCacheTarget::Table {
-                    meta_version: table.meta_version,
-                    include_object: table.include_object,
-                    no_headers: table.no_headers,
-                    now_unix,
-                },
-            };
-            let key = WatchCacheKey {
-                subject: WatchCacheSubject::BuiltinRaw {
-                    resource: K::DEF.id,
-                    key: rm.key.clone(),
-                    entry_mod_rev: rm.entry_mod_rev,
-                    event_rev: rm.event_rev,
-                    service_ip_mode: rm.service_ip_mode,
-                },
-                event,
-                format,
-                target: cache_target,
-            };
-            let hit = cache.get(&key)?;
-            if target == Target::Table {
-                table_hit = true;
-            }
-            Some(hit.into_watch_out(event, rm.event_rev.to_string(), false))
-        });
-        if table_hit {
-            self.table.no_headers = true;
-        }
-        match polled {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(None) => Poll::Ready(None),
-            Poll::Ready(Some(crate::watch::PolledWatch::Cached(out))) => Poll::Ready(Some(out)),
-            Poll::Ready(Some(crate::watch::PolledWatch::Item(item, raw_meta))) => {
-                Poll::Ready(Some(self.encode_item(item, raw_meta)))
-            }
-        }
-    }
-}
-
-impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
-    fn poll_out(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchOut>> {
-        self.poll_inner_cached(cx)
-    }
-
-    fn progress_bookmark(&mut self) -> Option<WatchOut> {
-        if !self.inner.bookmarks_allowed() {
-            return None;
-        }
-        let rev = self.inner.last_revision();
-        Some(self.encode_item(
-            WatchItem::Bookmark {
-                rev,
-                initial_events_end: false,
-            },
-            None,
-        ))
-    }
-    fn progress_bookmark_at(&mut self, progress: Revision) -> Option<WatchOut> {
-        if !self.inner.can_observe_progress() {
-            return self.progress_bookmark();
-        }
-        // The pump re-polls with its own waker right after the tick.
-        let mut cx = Context::from_waker(core::task::Waker::noop());
-        match self.poll_inner_cached(&mut cx) {
-            Poll::Ready(Some(out)) => return Some(out),
-            Poll::Ready(None) => return None,
-            Poll::Pending => {}
-        }
-        self.inner.observe_progress(progress);
-        self.progress_bookmark()
-    }
-
-    fn initial_events_done(&self) -> bool {
-        self.inner.initial_events_done()
-    }
-
-    fn is_waiting_fresh(&self) -> bool {
-        self.inner.is_waiting_fresh()
     }
 }
 
@@ -4214,17 +3918,16 @@ where
         } else {
             None
         };
-        let stream: Box<dyn RestWatch> = crate::with_kind!(ops.def.id, |K| {
-            let inner = self.watch_with_min_rev::<K>(ns, &p, linear_rev)?;
-            Box::new(ErasedWatch {
-                inner,
-                format: n.format,
-                target: n.target,
-                table,
-                clock: Arc::clone(&self.clock),
-                cache: Arc::clone(&self.watch_cache),
-            }) as Box<dyn RestWatch>
-        });
+        let core = self.open_watch_core(ops, ns, &p, linear_rev)?;
+        let stream: Box<dyn RestWatch> = Box::new(ErasedWatch::new(
+            core,
+            ops,
+            n.format,
+            n.target,
+            table,
+            Arc::clone(&self.clock),
+            Arc::clone(&self.watch_cache),
+        ));
         let jitter = u64::from_le_bytes(self.random_bytes());
         let timeout = Some(watch_timeout(q.timeout_seconds(), jitter));
         Ok(RestReply::Watch(WatchResponse {
@@ -4341,6 +4044,29 @@ where
         kind: PatchKind,
         mode: UpdateMode,
     ) -> ApiResult<RestReply> {
+        // Fast path for steady-state kubelet Lease heartbeat MergePatches
+        // (`{"metadata":{"resourceVersion":"..."},"spec":{"renewTime":"..."}}`):
+        // strictly validates exact UTF-8 JSON object grammar before falling
+        // through to `validate_json_patch_syntax`, avoiding `serde_json`,
+        // `DynDoc`, `rk_ssa` patch, and `SERVED` descriptor tables on every
+        // 10 s heartbeat while preserving exact 400/RV/validation/admission
+        // and `managedFields` semantics.
+        if ops.def.id == ResourceId::Leases && kind == PatchKind::Merge && mode == UpdateMode::Main
+        {
+            if let Some((patched_rv_opt, renew_time)) =
+                lease_fast::parse_lease_renew_merge_patch(c.req.body)
+            {
+                return Box::pin(self.lease_renew_merge_patch_reply(
+                    ops,
+                    c,
+                    ns,
+                    n,
+                    patched_rv_opt,
+                    renew_time,
+                ))
+                .await;
+            }
+        }
         // Upstream `endpoints/handlers/patch.go`: validate patch JSON syntax
         // before fetching the object so a malformed PATCH on a missing object
         // returns `400 Bad Request` rather than `404 NotFound` (`V3-malformed-patch`).

@@ -103,6 +103,9 @@ pub(crate) trait DynApiObj: Any + Send + Sync + fmt::Debug {
         out: &mut Vec<u8>,
     ) -> Result<(), WireError>;
     fn table_one(&self, opts: &TableOptions) -> Result<Table, WireError>;
+    fn table_bookmark(&self, list_meta: &ListMeta, opts: &TableOptions)
+    -> Result<Table, WireError>;
+    fn field(&self, name: &str) -> Option<Cow<'_, str>>;
 }
 
 impl<K: ApiKind> DynApiObj for K {
@@ -302,6 +305,18 @@ impl<K: ApiKind> DynApiObj for K {
 
     fn table_one(&self, opts: &TableOptions) -> Result<Table, WireError> {
         K::table(core::slice::from_ref(self), None, opts)
+    }
+
+    fn table_bookmark(
+        &self,
+        list_meta: &ListMeta,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        K::table(core::slice::from_ref(self), Some(list_meta), opts)
+    }
+
+    fn field(&self, name: &str) -> Option<Cow<'_, str>> {
+        ApiKind::field(self, name)
     }
 }
 

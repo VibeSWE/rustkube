@@ -394,6 +394,11 @@ impl<C: RkClient> RkClient for ReadOnlyClient<C> {
         Err(self.block("POST", subresource_target(target, subresource)))
     }
 
+    #[inline]
+    fn watch_typed_uses_raw(&self) -> bool {
+        self.inner.watch_typed_uses_raw()
+    }
+
     async fn watch_typed<T: ResourceObject>(
         &self,
         ctx: &RequestContext,

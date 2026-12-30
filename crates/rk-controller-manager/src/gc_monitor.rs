@@ -404,9 +404,10 @@ impl<C: RkClient> Monitor<C> {
     }
 
     fn apply_event(&mut self, ev: ClientWatchEvent<RawObject>) -> EventOutcome {
-        let (raw, deleted) = match ev {
-            ClientWatchEvent::Added(raw) | ClientWatchEvent::Modified(raw) => (raw, false),
-            ClientWatchEvent::Deleted(raw) => (raw, true),
+        let (raw, deleted, is_modified) = match ev {
+            ClientWatchEvent::Added(raw) => (raw, false, false),
+            ClientWatchEvent::Modified(raw) => (raw, false, true),
+            ClientWatchEvent::Deleted(raw) => (raw, true, false),
             ClientWatchEvent::Bookmark {
                 resource_version, ..
             } => {
@@ -469,6 +470,37 @@ impl<C: RkClient> Monitor<C> {
             if stale_by_uid || stale_by_coord {
                 Vec::new()
             } else {
+                // Fast path for steady-state heartbeats (e.g. Node Lease renewals)
+                // whose GC-relevant metadata is unchanged: update RV in place in
+                // both the monitor cache and the graph without cloning `ObjectMeta`
+                // / `GcNode` or running full graph edge reconciliation.
+                let sole_at_coord = matches!(
+                    self.coord_uids(&meta.namespace, &meta.name),
+                    [only] if only.as_str() == meta.uid.as_str()
+                );
+                if is_modified && sole_at_coord {
+                    if let Some(existing) = self.cache.get_mut(&meta.uid) {
+                        if existing.namespace == meta.namespace
+                            && existing.name == meta.name
+                            && existing.owner_references == meta.owner_references
+                            && existing.deletion_timestamp == meta.deletion_timestamp
+                            && existing.finalizers == meta.finalizers
+                        {
+                            let (source_id, api_version) = (self.source_id, &self.api_version);
+                            if self.state.with_graph(|g| {
+                                g.touch_rv_if_sole_observer(
+                                    source_id,
+                                    api_version,
+                                    &meta.uid,
+                                    &meta.resource_version,
+                                )
+                            }) {
+                                existing.resource_version = meta.resource_version;
+                                return EventOutcome::Applied;
+                            }
+                        }
+                    }
+                }
                 let replaced_uids: Vec<String> = self
                     .coord_uids(&meta.namespace, &meta.name)
                     .iter()
@@ -1519,5 +1551,76 @@ mod tests {
         sup.await
             .unwrap_or_else(|e| panic!("supervise panicked: {e}"));
         drop(guard);
+    }
+
+    #[test]
+    fn modified_event_with_unchanged_gc_meta_updates_rv_in_place() {
+        use rk_client_api::mock::MockClient;
+
+        let info = ResourceInfo::new("coordination.k8s.io", "v1", "leases", "Lease", true);
+        let state = GcState::default();
+        let mut mon = Monitor {
+            client: MockClient::default(),
+            request: RequestContext::default(),
+            info,
+            api_version: "coordination.k8s.io/v1".to_owned(),
+            source_id: 7,
+            state: state.clone(),
+            cache: HashMap::new(),
+            by_coord: HashMap::new(),
+            max_seen_rv: None,
+            synced: true,
+        };
+        let raw_meta = |rv: &str, finalizers: Vec<String>| {
+            let item = PartialObjectMetadata {
+                type_meta: rk_api_meta::TypeMeta::new("meta.k8s.io/v1", "PartialObjectMetadata"),
+                metadata: ObjectMeta {
+                    name: "node-1".to_owned(),
+                    namespace: "kube-node-lease".to_owned(),
+                    uid: "uid-lease-1".to_owned(),
+                    resource_version: rv.to_owned(),
+                    finalizers,
+                    ..ObjectMeta::default()
+                },
+            };
+            let body = crate::resource::encode_message(&item, ContentFormat::Json).unwrap();
+            RawObject::from_body(body).with_resource_version(rv)
+        };
+
+        assert!(matches!(
+            mon.apply_event(ClientWatchEvent::Added(raw_meta("10", Vec::new()))),
+            EventOutcome::Applied
+        ));
+        assert!(matches!(
+            mon.apply_event(ClientWatchEvent::Modified(raw_meta("11", Vec::new()))),
+            EventOutcome::Applied
+        ));
+        assert_eq!(
+            mon.cache
+                .get("uid-lease-1")
+                .map(|m| m.resource_version.as_str()),
+            Some("11")
+        );
+        let graph_rv = state.with_graph(|g| {
+            g.node("uid-lease-1")
+                .and_then(|n| n.observations.get_by(7, "coordination.k8s.io/v1").cloned())
+                .map(|o| o.resource_version)
+        });
+        assert_eq!(graph_rv.as_deref(), Some("11"));
+
+        // A subsequent GC-relevant change (finalizer added) still takes the full path.
+        assert!(matches!(
+            mon.apply_event(ClientWatchEvent::Modified(raw_meta(
+                "12",
+                vec!["example.com/keep".to_owned()]
+            ))),
+            EventOutcome::Applied
+        ));
+        assert_eq!(
+            mon.cache
+                .get("uid-lease-1")
+                .map(|m| m.finalizers.as_slice()),
+            Some(&["example.com/keep".to_owned()][..])
+        );
     }
 }

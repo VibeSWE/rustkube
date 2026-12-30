@@ -809,7 +809,8 @@ impl WatchStream for LoopbackWatch {
                     if now >= at {
                         this.next_bookmark =
                             next_bookmark_std(now.max(at), this.deadline, this.bookmark_interval);
-                        if let Some(out) = this.stream.progress_bookmark_at((this.progress)()) {
+                        if let Some(out) = this.stream.progress_bookmark_meta_at((this.progress)())
+                        {
                             return this.map_out(out);
                         }
                     }
@@ -1017,6 +1018,11 @@ where
         opts: &WatchOptions,
     ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
         self.watch_with_accept(ctx, collection, opts, self.metadata_watch_accept())
+    }
+
+    #[inline]
+    fn watch_typed_uses_raw(&self) -> bool {
+        true
     }
 
     fn watch_typed<T: ResourceObject>(

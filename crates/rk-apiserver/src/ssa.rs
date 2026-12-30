@@ -31,6 +31,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
 
 use rk_api_autoscaling::Scale;
+use rk_api_coordination::Lease;
 use rk_api_meta::schema::Message;
 use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
 use rk_api_meta::{ManagedFieldsEntry, Time};
@@ -40,7 +41,7 @@ use rk_wire::{DecodeOptions, FieldValidation};
 
 use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
-use crate::registry::{ResourceDef, SUB_STATUS};
+use crate::registry::{ResourceDef, ResourceId, SUB_STATUS};
 
 /// How a write maintains `metadata.managedFields`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -377,6 +378,187 @@ pub(crate) fn from_dyndoc(doc: &rk_dyndoc::DynDoc) -> Value {
     value_ref_to_smd(doc.root_ref())
 }
 
+/// Returns `true` when canonical `FieldsV1` JSON bytes `raw` contain a
+/// top-level `"f:spec"` object with an `"f:renewTime":{}` leaf entry.
+fn fields_v1_owns_spec_renew_time(raw: &[u8]) -> bool {
+    fn skip_ws(s: &[u8], mut i: usize) -> usize {
+        while let Some(&b) = s.get(i) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                i += 1;
+            } else {
+                break;
+            }
+        }
+        i
+    }
+    fn scan_json_str(s: &[u8], i: usize) -> Option<(&[u8], usize)> {
+        if s.get(i) != Some(&b'"') {
+            return None;
+        }
+        let start = i + 1;
+        let mut j = start;
+        while let Some(&b) = s.get(j) {
+            if b == b'"' {
+                return Some((s.get(start..j)?, j + 1));
+            }
+            if b == b'\\' {
+                j += 2;
+            } else {
+                j += 1;
+            }
+        }
+        None
+    }
+    fn find_object_value<'a>(obj: &'a [u8], want_key: &[u8]) -> Option<&'a [u8]> {
+        let mut i = skip_ws(obj, 0);
+        if obj.get(i) != Some(&b'{') {
+            return None;
+        }
+        i += 1;
+        let mut first = true;
+        loop {
+            i = skip_ws(obj, i);
+            if obj.get(i) == Some(&b'}') {
+                return None;
+            }
+            if !first {
+                if obj.get(i) != Some(&b',') {
+                    return None;
+                }
+                i = skip_ws(obj, i + 1);
+            }
+            first = false;
+            let (key, next) = scan_json_str(obj, i)?;
+            i = skip_ws(obj, next);
+            if obj.get(i) != Some(&b':') {
+                return None;
+            }
+            i = skip_ws(obj, i + 1);
+            let rest = obj.get(i..)?;
+            let val_len = rk_wire::json::value_end(rest)?;
+            let val = rest.get(..val_len)?;
+            if key == want_key {
+                return Some(val);
+            }
+            i += val_len;
+        }
+    }
+
+    if rk_wire::json::value_end(raw) != Some(raw.len()) {
+        return false;
+    }
+    let Some(spec_val) = find_object_value(raw, b"f:spec") else {
+        return false;
+    };
+    let Some(rt_val) = find_object_value(spec_val, b"f:renewTime") else {
+        return false;
+    };
+    let mut i = skip_ws(rt_val, 0);
+    if rt_val.get(i) != Some(&b'{') {
+        return false;
+    }
+    i = skip_ws(rt_val, i + 1);
+    if rt_val.get(i) != Some(&b'}') {
+        return false;
+    }
+    skip_ws(rt_val, i + 1) == rt_val.len()
+}
+
+/// Returns `true` when `old` and `new` Leases agree on every field other than
+/// `metadata.resourceVersion`, `metadata.managedFields`, and `spec.renewTime`.
+fn lease_same_except_renew_time(old: &Lease, new: &Lease) -> bool {
+    old.spec.holder_identity == new.spec.holder_identity
+        && old.spec.lease_duration_seconds == new.spec.lease_duration_seconds
+        && old.spec.acquire_time == new.spec.acquire_time
+        && old.spec.lease_transitions == new.spec.lease_transitions
+        && old.spec.strategy == new.spec.strategy
+        && old.spec.preferred_holder == new.spec.preferred_holder
+        && old.metadata.name == new.metadata.name
+        && old.metadata.generate_name == new.metadata.generate_name
+        && old.metadata.namespace == new.metadata.namespace
+        && old.metadata.uid == new.metadata.uid
+        && old.metadata.generation == new.metadata.generation
+        && old.metadata.creation_timestamp == new.metadata.creation_timestamp
+        && old.metadata.deletion_timestamp == new.metadata.deletion_timestamp
+        && old.metadata.deletion_grace_period_seconds == new.metadata.deletion_grace_period_seconds
+        && old.metadata.labels == new.metadata.labels
+        && old.metadata.annotations == new.metadata.annotations
+        && old.metadata.owner_references == new.metadata.owner_references
+        && old.metadata.finalizers == new.metadata.finalizers
+        && old.metadata.self_link == new.metadata.self_link
+}
+
+/// Zero-SSA fast path for steady-state single-manager `Lease` `spec.renewTime`
+/// heartbeats. Updates the sole manager's timestamp in place without touching
+/// `rk_ssa::smd`, `patch::SERVED`, or `DynDoc` / `smd::Value` conversions;
+/// returns `false` on any other shape so the generic path runs unchanged.
+fn try_fast_track_lease_renew(
+    ops: &crate::erased::KindOps,
+    live: Option<&dyn crate::erased::DynApiObj>,
+    new: &mut dyn crate::erased::DynApiObj,
+    manager: &str,
+    sub: &str,
+    now: Time,
+) -> bool {
+    if ops.def.id != ResourceId::Leases || !sub.is_empty() {
+        return false;
+    }
+    let Some(live) = live else {
+        return false;
+    };
+    let (Some(old_lease), Some(new_lease)) = (
+        live.as_any().downcast_ref::<Lease>(),
+        new.as_any().downcast_ref::<Lease>(),
+    ) else {
+        return false;
+    };
+    if old_lease.metadata.uid.is_empty()
+        || new_lease.metadata.managed_fields != old_lease.metadata.managed_fields
+    {
+        return false;
+    }
+    // Untracked existing Lease (`skipNonAppliedManager`): no-op.
+    if old_lease.metadata.managed_fields.is_empty() {
+        return true;
+    }
+    let [entry] = old_lease.metadata.managed_fields.as_slice() else {
+        return false;
+    };
+    let eff_mgr = if manager.is_empty() {
+        "unknown"
+    } else {
+        manager
+    };
+    if entry.manager != eff_mgr
+        || entry.operation != smd::OPERATION_UPDATE
+        || entry.api_version != ops.def.api_version()
+        || !entry.subresource.is_empty()
+        || entry.fields_type != "FieldsV1"
+    {
+        return false;
+    }
+    let (Some(old_rt), Some(new_rt)) = (old_lease.spec.renew_time, new_lease.spec.renew_time)
+    else {
+        return false;
+    };
+    if old_rt.is_zero() || new_rt.is_zero() || !lease_same_except_renew_time(old_lease, new_lease) {
+        return false;
+    }
+    if !entry
+        .fields_v1
+        .as_ref()
+        .is_some_and(|f| !f.is_zero() && fields_v1_owns_spec_renew_time(f.raw()))
+    {
+        return false;
+    }
+    if old_rt.truncate_to_micros() != new_rt.truncate_to_micros() {
+        if let Some(m) = new.meta_mut().managed_fields.get_mut(0) {
+            m.time = Some(now);
+        }
+    }
+    true
+}
+
 /// Tracks SSA managed fields for a create/update/patch over a type-erased
 /// built-in object, checking the `skipNonApplied` early-exit before converting
 /// `live`/`new` into [`Value`] trees and reusing pre-parsed `DynDoc`s when
@@ -392,6 +574,9 @@ pub(crate) fn track_with_live_doc_erased(
     sub: &str,
     now: Time,
 ) {
+    if try_fast_track_lease_renew(ops, live, new, manager, sub, now) {
+        return;
+    }
     let Some(descriptor) = crate::patch::descriptor_by_id(ops.msg_id) else {
         return;
     };
@@ -1024,5 +1209,101 @@ mod tests {
             e.message()
         );
         assert!(check_write_options("UpdateOptions", &"m".repeat(129)).is_err());
+    }
+
+    #[test]
+    fn fast_track_lease_renew_matches_generic_smd_tracking() {
+        let ops = crate::erased::kind_ops(ResourceId::Leases);
+        let t0 = Time::from_unix_seconds(1_700_000_000);
+        let t1 = Time::from_unix_seconds(1_700_000_010);
+        let mt0 = rk_api_meta::MicroTime::from_unix(1_700_000_000, 0);
+        let mt1 = rk_api_meta::MicroTime::from_unix(1_700_000_010, 500_000);
+
+        let mut live = Lease::default();
+        live.metadata.name = "node-1".to_owned();
+        live.metadata.namespace = "kube-node-lease".to_owned();
+        live.metadata.uid = "lease-uid-1".to_owned();
+        live.spec.holder_identity = Some("node-1".to_owned());
+        live.spec.lease_duration_seconds = Some(40);
+        live.spec.acquire_time = Some(mt0);
+        live.spec.renew_time = Some(mt0);
+
+        // Seed canonical `managedFields` via the generic SMD create path.
+        track_with_live_doc_erased(ops, None, None, None, &mut live, "kubelet", "", t0);
+        assert_eq!(live.metadata.managed_fields.len(), 1);
+        assert!(fields_v1_owns_spec_renew_time(
+            live.metadata.managed_fields[0]
+                .fields_v1
+                .as_ref()
+                .unwrap()
+                .raw()
+        ));
+
+        // 1. Advancing `spec.renewTime` by the sole manager: fast path matches generic SMD.
+        let mut fast = live.clone();
+        fast.spec.renew_time = Some(mt1);
+        assert!(try_fast_track_lease_renew(
+            ops,
+            Some(&live),
+            &mut fast,
+            "kubelet",
+            "",
+            t1
+        ));
+
+        let mut generic = live.clone();
+        generic.spec.renew_time = Some(mt1);
+        let desc = crate::patch::descriptor_by_id(ops.msg_id).unwrap();
+        let target = target_ops(ops, desc, "kubelet", "", t1, None);
+        let lv = to_value_erased(&live).unwrap();
+        let nv = to_value_erased(&generic).unwrap();
+        let smd::Tracked::Managed(expected_mf) = smd::track_update(
+            &target,
+            &smd::UpdateInput {
+                live: &lv,
+                live_managed: &live.metadata.managed_fields,
+                live_uid: &live.metadata.uid,
+                new: &nv,
+                new_managed: &generic.metadata.managed_fields,
+            },
+        ) else {
+            panic!("expected managed fields");
+        };
+        assert_eq!(fast.metadata.managed_fields, expected_mf);
+
+        // 2. Same microsecond `renewTime`: timestamp stays unchanged (no-op).
+        let mut same = live.clone();
+        assert!(try_fast_track_lease_renew(
+            ops,
+            Some(&live),
+            &mut same,
+            "kubelet",
+            "",
+            t1
+        ));
+        assert_eq!(same.metadata.managed_fields, live.metadata.managed_fields);
+
+        // 3. Different manager or extra field change falls back (`false`).
+        let mut other_mgr = live.clone();
+        other_mgr.spec.renew_time = Some(mt1);
+        assert!(!try_fast_track_lease_renew(
+            ops,
+            Some(&live),
+            &mut other_mgr,
+            "other-controller",
+            "",
+            t1
+        ));
+        let mut other_field = live.clone();
+        other_field.spec.renew_time = Some(mt1);
+        other_field.spec.lease_duration_seconds = Some(60);
+        assert!(!try_fast_track_lease_renew(
+            ops,
+            Some(&live),
+            &mut other_field,
+            "kubelet",
+            "",
+            t1
+        ));
     }
 }
