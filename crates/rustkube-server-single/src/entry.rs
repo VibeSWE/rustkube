@@ -329,6 +329,11 @@ note: for a node on this host run `sudo rustkube server`; `--no-agent` picks con
 /// failure) and returns the process exit code.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions) -> ExitCode {
+    // A standalone node can spend longer than the first trim interval in
+    // bootstrap. Start its timer after startup so the one-time cleanup
+    // covers the whole boot. Keep the existing cadence for other modes.
+    let startup_trim =
+        (cfg.ha.is_some() || cfg.disable_agent).then(crate::heap_trim::spawn_periodic_heap_trim);
     // Host checks first: report every missing prerequisite at once, before
     // anything is spawned or any port / data dir is touched.
     if let Err(code) = run_host_preflight(&cfg, opts) {
@@ -464,6 +469,7 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
             return ExitCode::FAILURE;
         }
     };
+    let _trim = startup_trim.unwrap_or_else(|| crate::heap_trim::spawn_single_node_trim(&diag_cfg));
     let state = if let Some(raft_addr) = handle.raft_addr() {
         format!(
             "ha-control-plane listening (raft={raft_addr}; /readyz 200 once quorum+bootstrap converge)"
@@ -496,6 +502,7 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     if diag_cfg.unprivileged_control_plane {
         write_stdout(UNPRIVILEGED_NOTE);
     }
+    drop(diag_cfg);
     if handle.is_ready() && handle.raft_addr().is_none() {
         write_stdout(&format!(
             "next: export KUBECONFIG={} && kubectl get nodes\n",
@@ -513,6 +520,11 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     let managed = managed_rt.is_some();
     #[cfg(not(unix))]
     let managed = false;
+    // This root future stays on the block_on thread. Once it parks waiting
+    // for shutdown, that thread may never allocate again. A background task
+    // on a Tokio worker cannot collect this thread's mimalloc heap.
+    #[cfg(feature = "mimalloc")]
+    crate::heap_trim::trim_heap();
     let cause = wait_for_stop(&mut run_sig, node_shutdown.clone().filter(|_| managed)).await;
     if cause == StopCause::Signal {
         signal_task.abort();
@@ -939,10 +951,7 @@ pub fn run(args: &[String]) -> ExitCode {
             install_heap_trim_hook();
             let (workers, max_blocking) = server_runtime_threads(cfg.memory_profile);
             match build_runtime(workers, max_blocking) {
-                Ok(rt) => rt.block_on(async move {
-                    let _trim = crate::heap_trim::spawn_periodic_heap_trim();
-                    Box::pin(run_single_node(cfg, opts)).await
-                }),
+                Ok(rt) => rt.block_on(Box::pin(run_single_node(cfg, opts))),
                 Err(code) => code,
             }
         }
