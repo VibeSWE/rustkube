@@ -946,6 +946,7 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         Command::StoreDeleteKey(cfg) => run_store_delete_key(&cfg),
         Command::RunSingleNode(cfg) => {
+            crate::heap_trim::keep_heap_on_small_pages();
             raise_nofile_limit();
             install_metrics_cap_warning();
             install_heap_trim_hook();
@@ -962,6 +963,7 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         }
         Command::RunHaVoter(cfg) => {
+            crate::heap_trim::keep_heap_on_small_pages();
             raise_nofile_limit();
             install_metrics_cap_warning();
             install_heap_trim_hook();
