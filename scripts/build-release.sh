@@ -107,7 +107,43 @@ fi
 # Phase-0 spike crates (`rk-*-spike`) are evidence-only and never shipped: keep their
 # binaries (e.g. rk-runtime-spike's rustkube-anchor/rt/launch, rk-wal-spike's
 # rk-wal-spike-bench) out of release artifacts.
-exec "$repo_root/dev" build --locked --workspace \
-    --exclude rk-apigen-spike --exclude rk-proxy-spike --exclude rk-raft-spike \
-    --exclude rk-runtime-spike --exclude rk-wal-spike \
-    --target "$target" --profile "$profile" "${build_std_args[@]}" "$@"
+build=("$repo_root/dev" build --locked --workspace
+    --exclude rk-apigen-spike --exclude rk-proxy-spike --exclude rk-raft-spike
+    --exclude rk-runtime-spike --exclude rk-wal-spike
+    --target "$target" --profile "$profile" "${build_std_args[@]}")
+
+# Idle layout: an idle server calls ~5% of its functions, and every executable trim maps
+# them back along with whatever shares their pages. Build once with symbols, record what
+# an idle server calls, then build again with those functions next to each other. This
+# doubles the build time; RUSTKUBE_IDLE_LAYOUT=0 skips it. The list is made from this very
+# build because Rust symbol hashes change too often for a saved one. PGO sets its own
+# order, and the tracer needs a native x86_64 lld build.
+if [[ "${RUSTKUBE_IDLE_LAYOUT:-1}" == "1" && -z "$pgo_generate$pgo_use" && "$target" == x86_64-unknown-linux-gnu \
+    && "$(uname -sm)" == "Linux x86_64" && "${RUSTKUBE_USE_LLD:-1}" == "1" \
+    && ( $# == 0 || " $* " =~ [\ =]rustkube\  ) ]] && command -v ld.lld >/dev/null 2>&1; then
+    layout_dir=$(realpath -m "$CARGO_TARGET_DIR")/idle-layout
+    if [[ "$layout_dir" == *[[:space:],]* ]]; then
+        echo "The idle layout needs a target path without spaces or commas: $layout_dir (or set RUSTKUBE_IDLE_LAYOUT=0)" >&2
+        exit 1
+    fi
+    mkdir -p "$layout_dir"
+    layout_tool=$repo_root/tools/idle-layout/trace_idle.py
+    server=$layout_dir/../$target/$profile/rustkube
+    echo "==> [idle-layout] 1/4 build with symbols" >&2
+    # Symbol hashes depend on the profile, so CARGO_PROFILE_*_STRIP would rename them all.
+    ( append_rustflag "-Cstrip=none"; "${build[@]}" --bin rustkube )
+    echo "==> [idle-layout] 2/4 trace an idle server (about 100 s)" >&2
+    python3 -B "$layout_tool" --out "$layout_dir/new.order" --bin "$server"
+    # The name holds the content hash, so a different list always relinks.
+    order=$layout_dir/$(sha256sum "$layout_dir/new.order" | cut -c1-16).order
+    mv "$layout_dir/new.order" "$order"
+    append_rustflag "-Clink-arg=-Wl,--symbol-ordering-file=$order"
+    # Other binaries of this build lack most listed functions.
+    append_rustflag "-Clink-arg=-Wl,--no-warn-symbol-ordering"
+    echo "==> [idle-layout] 3/4 build in that order" >&2
+    "${build[@]}" "$@"
+    echo "==> [idle-layout] 4/4 check the result (about 45 s)" >&2
+    exec python3 -B "$layout_tool" --verify --bin "$server"
+fi
+
+exec "${build[@]}" "$@"
