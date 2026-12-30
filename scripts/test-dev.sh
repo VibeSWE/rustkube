@@ -303,10 +303,21 @@ if [[ $(uname -sm) == 'Linux x86_64' ]]; then
     [[ ${layout[1]} == "python3 -B $PWD/tools/idle-layout/trace_idle.py --out "* ]]
     [[ ${layout[2]} == 'forge build '*' --profile release --bin rustkube --bin rk-shadow-mirror' ]]
     [[ ${layout[3]} == "python3 -B $PWD/tools/idle-layout/trace_idle.py --verify --bin "* ]]
-    [[ $(cat "$work"/t/idle-layout/*.order) == traced ]]
-    # No list, no release: a failed trace must stop the build.
-    if invoke PATH="$pybin:$bin:/usr/bin:/bin" CARGO_TARGET_DIR="$work/t" EXPECT_TARGET_DIR="$work/t" TRACE_EXIT=1 ./scripts/build-release.sh > "$work/layout" 2>/dev/null; then exit 1; fi
-    [[ $(grep -c '^forge' "$work/layout") == 1 ]]
+    used=$work/t/idle-layout/x86_64-unknown-linux-gnu.order
+    [[ $(cat "$used") == traced ]]
+    # A saved list repeats the build without tracing, also when it is the file the last build left.
+    order=(PATH="$pybin:$bin:/usr/bin:/bin" CARGO_TARGET_DIR="$work/t" EXPECT_TARGET_DIR="$work/t")
+    invoke "${order[@]}" RUSTKUBE_IDLE_LAYOUT="$used" ./scripts/build-release.sh --bin rustkube > "$work/layout" 2>/dev/null
+    [[ $(cut -d' ' -f1,2 "$work/layout") == $'forge build\npython3 -B' && $(cat "$used") == traced ]]
+    grep -q -- '--verify' "$work/layout"
+    # A list that is missing or cannot be used is an error, not a build without it.
+    if invoke "${order[@]}" RUSTKUBE_IDLE_LAYOUT="$work/none" ./scripts/build-release.sh > "$work/layout" 2>/dev/null; then exit 1; fi
+    if invoke "${order[@]}" RUSTKUBE_IDLE_LAYOUT="$used" RUSTKUBE_USE_LLD=0 ./scripts/build-release.sh >> "$work/layout" 2>/dev/null; then exit 1; fi
+    [[ ! -s $work/layout ]]
+    # No list, no release: a failed trace must stop the build, and leave no older list behind.
+    echo old > "$used"
+    if invoke "${order[@]}" TRACE_EXIT=1 ./scripts/build-release.sh > "$work/layout" 2>/dev/null; then exit 1; fi
+    [[ $(grep -c '^forge' "$work/layout") == 1 && ! -e $used ]]
     rm "$pybin/ld.lld"
 fi
 
