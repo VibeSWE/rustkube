@@ -446,6 +446,7 @@ run_parallel_harness_shell_fallback() {
     spawn_job "harness python syntax batch (26 files)" python3 -m py_compile \
         tools/quickstart-gate/recovery.py \
         tools/forge-pgo/forge_pgo.py tools/forge-pgo/test_unit.py \
+        tools/idle-layout/trace_idle.py tools/idle-layout/test_trace_idle.py \
         tools/bench-cargo-vs-forge/bench.py tools/bench-cargo-vs-forge/report.py tools/bench-cargo-vs-forge/test_unit.py \
         tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py \
         tools/seaweedfs-csi/test_seaweedfs_csi.py tools/seaweedfs-csi/test_unit.py \
@@ -494,6 +495,7 @@ run_parallel_harness_shell_fallback() {
     spawn_job "dashboard collector and bench publisher tests" python3 -m unittest tools/dashboard/test_collect.py tools/dashboard/test_fetch_bench_report.py
     spawn_job "load-test unit tests" python3 -m unittest discover -s tools/load-test -p test_load_test.py
     spawn_job "forge-pgo unit tests" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
+    spawn_job "idle-layout unit tests" python3 -m unittest discover -s tools/idle-layout -p test_trace_idle.py
     spawn_job "bench-cargo-vs-forge unit tests" python3 -m unittest discover -s tools/bench-cargo-vs-forge -p test_unit.py
     spawn_job "Colab job routing and result tests" python3 -m unittest discover -s tools/colab-offload -p test_unit.py
     spawn_job "ClusterLoader2 unit tests" python3 -IB tools/clusterloader2/test_unit.py

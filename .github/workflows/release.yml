@@ -225,6 +225,16 @@ jobs:
         # rk-shadow-mirror soak tool. build-release.sh forwards these to `cargo build --workspace ...`.
         run: scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror
 
+      # Not published. Repeating this exact build needs it: RUSTKUBE_IDLE_LAYOUT=<file>.
+      - name: Keep the idle layout list
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        uses: actions/upload-artifact@v4
+        with:
+          name: idle-layout-${{ matrix.target }}-${{ github.run_attempt }}
+          path: target/idle-layout/${{ matrix.target }}.order
+          if-no-files-found: error
+          retention-days: 90
+
       - name: Stage binaries
         run: |
           set -euo pipefail

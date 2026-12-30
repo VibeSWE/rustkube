@@ -71,6 +71,7 @@ if [[ $2 == */forge_pgo.py ]]; then
     [[ $RUSTKUBE_FORGE_VERSION == "${EXPECT_FORGE_VERSION:-v0.2.3-rk4}" ]] || exit 10
 fi
 echo "python3 $*"
+if [[ $2 == */trace_idle.py && $3 == --out ]]; then echo traced > "$4"; exit "${TRACE_EXIT:-0}"; fi
 EOF
 touch "$home/backend/$plugin" "$home/backend/1.99.1/$plugin" "$up_home/backend/$plugin" "$up_home/backend/1.99.1/$plugin"
 cp "$home/bin/forge" "$up_home/bin/forge"
@@ -291,7 +292,34 @@ expect 'cargo bench' RUSTKUBE_DEV_TOOL=cargo ./dev bench
 expect 'forge bench' CI=true ./dev bench
 expect 'forge bench' RUSTKUBE_RELEASE_PIPELINE=1 ./dev bench
 expect 'cargo publish --dry-run' ./dev publish --dry-run
-[[ $(invoke EXPECT_TARGET_DIR="$PWD/target" ./scripts/build-release.sh) == 'forge build --locked --workspace '*'--profile release' ]]
+[[ $(invoke EXPECT_TARGET_DIR="$PWD/target" RUSTKUBE_IDLE_LAYOUT=0 ./scripts/build-release.sh) == 'forge build --locked --workspace '*'--profile release' ]]
+# Idle layout: build with symbols, trace, then build the requested binaries in that order.
+if [[ $(uname -sm) == 'Linux x86_64' ]]; then
+    printf '#!/bin/sh\n' > "$pybin/ld.lld"
+    chmod +x "$pybin/ld.lld"
+    layout=$(invoke PATH="$pybin:$bin:/usr/bin:/bin" CARGO_TARGET_DIR="$work/t" EXPECT_TARGET_DIR="$work/t" ./scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror 2>/dev/null)
+    mapfile -t layout <<<"$layout"
+    [[ ${#layout[@]} == 4 && ${layout[0]} == 'forge build '*' --profile release --bin rustkube' ]]
+    [[ ${layout[1]} == "python3 -B $PWD/tools/idle-layout/trace_idle.py --out "* ]]
+    [[ ${layout[2]} == 'forge build '*' --profile release --bin rustkube --bin rk-shadow-mirror' ]]
+    [[ ${layout[3]} == "python3 -B $PWD/tools/idle-layout/trace_idle.py --verify --bin "* ]]
+    used=$work/t/idle-layout/x86_64-unknown-linux-gnu.order
+    [[ $(cat "$used") == traced ]]
+    # A saved list repeats the build without tracing, also when it is the file the last build left.
+    order=(PATH="$pybin:$bin:/usr/bin:/bin" CARGO_TARGET_DIR="$work/t" EXPECT_TARGET_DIR="$work/t")
+    invoke "${order[@]}" RUSTKUBE_IDLE_LAYOUT="$used" ./scripts/build-release.sh --bin rustkube > "$work/layout" 2>/dev/null
+    [[ $(cut -d' ' -f1,2 "$work/layout") == $'forge build\npython3 -B' && $(cat "$used") == traced ]]
+    grep -q -- '--verify' "$work/layout"
+    # A list that is missing or cannot be used is an error, not a build without it.
+    if invoke "${order[@]}" RUSTKUBE_IDLE_LAYOUT="$work/none" ./scripts/build-release.sh > "$work/layout" 2>/dev/null; then exit 1; fi
+    if invoke "${order[@]}" RUSTKUBE_IDLE_LAYOUT="$used" RUSTKUBE_USE_LLD=0 ./scripts/build-release.sh >> "$work/layout" 2>/dev/null; then exit 1; fi
+    [[ ! -s $work/layout ]]
+    # No list, no release: a failed trace must stop the build, and leave no older list behind.
+    echo old > "$used"
+    if invoke "${order[@]}" TRACE_EXIT=1 ./scripts/build-release.sh > "$work/layout" 2>/dev/null; then exit 1; fi
+    [[ $(grep -c '^forge' "$work/layout") == 1 && ! -e $used ]]
+    rm "$pybin/ld.lld"
+fi
 
 # Release & load-test binaries: Forge PGO by default (including CI=true), with explicit Cargo control.
 expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge mixed" PATH="$pybin:$bin:/usr/bin:/bin" RUSTKUBE_FORGE_VERSION=v0.2.2 ./dev release mixed
