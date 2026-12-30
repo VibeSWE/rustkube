@@ -126,7 +126,7 @@ zstd = { version = "0.13", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 rustkube-server-managed-rt.workspace = true
-rustix = { workspace = true, features = ["event", "fs", "param", "process", "pty", "termios"] }
+rustix = { workspace = true, features = ["event", "fs", "mm", "param", "process", "pty", "termios"] }
 
 [dev-dependencies]
 # F-170: the integration tests drive the real binary with the test-only fault hooks.

@@ -4960,6 +4960,7 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
     } else {
         rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default()
     };
+    rustkube_server_single::heap_trim::keep_heap_on_small_pages();
     // Soft `RLIMIT_NOFILE` -> hard before the kubelet / proxy open their fds.
     #[cfg(unix)]
     match rustkube_server_single::rlimit::raise_nofile_limit() {

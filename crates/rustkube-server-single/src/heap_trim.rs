@@ -172,6 +172,56 @@ pub fn trim_heap() {
     }
 }
 
+/// Keeps this process's heap on small pages. Call it once, before startup
+/// allocates.
+///
+/// Where the kernel gives every process transparent huge pages
+/// (`transparent_hugepage/enabled = always`), one small object keeps 2 MiB of a
+/// sparse heap resident; the `no_thp` feature of `mimalloc` only stops it from
+/// asking for them. This marks the arena `mimalloc` reserved (1 GiB of address
+/// space), so a heap that outgrows it still gets huge pages.
+///
+/// `PR_SET_THP_DISABLE` (`MIMALLOC_ALLOW_THP=0`) is not used: children inherit
+/// it across `exec`, so it would turn huge pages off inside pods as well. Best
+/// effort; no-op on other targets and allocators.
+pub fn keep_heap_on_small_pages() {
+    #[cfg(all(target_os = "linux", feature = "mimalloc"))]
+    {
+        let probe = Box::new(0u8);
+        let _ = advise_small_pages(core::ptr::from_ref(&*probe).addr());
+    }
+}
+
+/// Applies `MADV_NOHUGEPAGE` to the mapping that contains `addr`; `false` when
+/// it was not found or the kernel refused.
+#[cfg(all(target_os = "linux", any(test, feature = "mimalloc")))]
+fn advise_small_pages(addr: usize) -> bool {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return false;
+    };
+    let Some((start, len)) = mapping_containing(&maps, addr) else {
+        return false;
+    };
+    let start = core::ptr::with_exposed_provenance_mut(start);
+    // SAFETY: `MADV_NOHUGEPAGE` only sets a flag that picks the page size of
+    // later faults. It never changes, moves or unmaps memory, so it is sound for
+    // any range, even one another thread changes meanwhile.
+    #[allow(unsafe_code)]
+    unsafe { rustix::mm::madvise(start, len, rustix::mm::Advice::LinuxNoHugepage) }.is_ok()
+}
+
+/// `(start, len)` of the mapping that contains `addr` in a `/proc/<pid>/maps`
+/// document.
+#[cfg(all(target_os = "linux", any(test, feature = "mimalloc")))]
+fn mapping_containing(maps: &str, addr: usize) -> Option<(usize, usize)> {
+    maps.lines().find_map(|line| {
+        let (start, end) = line.split_once(' ')?.0.split_once('-')?;
+        let start = usize::from_str_radix(start, 16).ok()?;
+        let end = usize::from_str_radix(end, 16).ok()?;
+        (start..end).contains(&addr).then(|| (start, end - start))
+    })
+}
+
 /// Releases clean, read-only file-backed pages of the running executable
 /// (`madvise(MADV_DONTNEED)` via F-096) so cold startup, CLI, migration, and
 /// OpenAPI `.text`/`.rodata` pages drop out of `RssFile` on `rustkube server`
@@ -293,6 +343,28 @@ mod tests {
         }
         // Later growth is measured from the trimmed baseline, not the peak.
         assert!(st.due(1000, 19 * mib));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn small_pages_apply_to_the_mapping_of_the_address_only() {
+        let maps = "1000-3000 rw-p 00000000 00:00 0   [anon:mimalloc]\n\
+                    3000-4000 r--p 00000000 00:00 0\n";
+        assert_eq!(mapping_containing(maps, 0x2fff), Some((0x1000, 0x2000)));
+        assert_eq!(mapping_containing(maps, 0x3000), Some((0x3000, 0x1000)));
+        assert_eq!(mapping_containing(maps, 0x4000), None);
+
+        let heap = vec![1u8; 8 * 1024 * 1024];
+        let addr = heap.as_ptr().addr();
+        assert!(advise_small_pages(addr));
+        let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+        let mapping = smaps
+            .lines()
+            .skip_while(|l| mapping_containing(l, addr).is_none())
+            .find(|l| l.starts_with("VmFlags:"))
+            .unwrap();
+        assert!(mapping.split(' ').any(|f| f == "nh"), "{mapping}");
+        assert!(heap.iter().all(|&b| b == 1), "contents are untouched");
     }
 
     #[test]
