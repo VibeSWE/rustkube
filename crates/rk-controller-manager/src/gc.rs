@@ -1098,6 +1098,39 @@ impl DependencyGraph {
             .1
     }
 
+    /// Fast path for a `Modified` watch event whose GC-relevant metadata
+    /// (`namespace`, `name`, `ownerReferences`, `deletionTimestamp`,
+    /// `finalizers`) is unchanged and whose single observer is
+    /// `(source_id, api_version)`: advances only `resource_version` in place
+    /// without cloning `GcNode`, re-interning strings, or rewiring edges.
+    /// Returns `false` if the full [`Self::observe_from_source`] path must run.
+    pub(crate) fn touch_rv_if_sole_observer(
+        &mut self,
+        source_id: u64,
+        api_version: &str,
+        uid: &str,
+        resource_version: &str,
+    ) -> bool {
+        let Some(node) = self.nodes.get_mut(uid) else {
+            return false;
+        };
+        if !node.observed {
+            return false;
+        }
+        let Observations::One(k, obs) = &mut node.observations else {
+            return false;
+        };
+        if k.source_id != source_id || k.api_version.as_ref() != api_version {
+            return false;
+        }
+        if is_stale_rv(resource_version, &obs.resource_version) {
+            return false;
+        }
+        obs.resource_version.clear();
+        obs.resource_version.push_str(resource_version);
+        true
+    }
+
     /// Withdraws `(source_id, api_version)`'s observation of any OTHER UID
     /// currently indexed at `meta`'s coordinates; returns `None` when `meta`
     /// is older than that existing observation (stale replay).

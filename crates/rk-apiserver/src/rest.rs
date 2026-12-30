@@ -453,6 +453,7 @@ fn finish_rest_reply(
     reply
 }
 
+/// Validates JSON syntax of a PATCH body before storage fetch.
 pub(crate) fn validate_json_patch_syntax(body: &[u8]) -> ApiResult<()> {
     if core::str::from_utf8(body).is_err() {
         return Err(ApiError::bad_request("invalid JSON patch: invalid UTF-8"));
@@ -1910,6 +1911,8 @@ pub(crate) fn watch_timeout(timeout_seconds: Option<i64>, jitter: u64) -> Durati
         min + Duration::from_nanos(u64::try_from(extra).unwrap_or(0))
     }
 }
+
+mod lease_fast;
 
 #[cfg(test)]
 mod watch_timeout_tests;
@@ -4345,6 +4348,27 @@ where
         // before fetching the object so a malformed PATCH on a missing object
         // returns `400 Bad Request` rather than `404 NotFound` (`V3-malformed-patch`).
         validate_json_patch_syntax(c.req.body)?;
+        // Fast path for steady-state kubelet Lease heartbeat MergePatches
+        // (`{"metadata":{"resourceVersion":"..."},"spec":{"renewTime":"..."}}`):
+        // avoids `DynDoc` / `rk_ssa` patch / `SERVED` descriptor tables and JSON
+        // round-tripping on every 10 s heartbeat while preserving exact RV,
+        // validation, admission, and `managedFields` semantics.
+        if ops.def.id == ResourceId::Leases && kind == PatchKind::Merge && mode == UpdateMode::Main
+        {
+            if let Some((patched_rv_opt, renew_time)) =
+                lease_fast::parse_lease_renew_merge_patch(c.req.body)
+            {
+                return Box::pin(self.lease_renew_merge_patch_reply(
+                    ops,
+                    c,
+                    ns,
+                    n,
+                    patched_rv_opt,
+                    renew_time,
+                ))
+                .await;
+            }
+        }
         let fv = c.q().field_validation;
         let opts = DecodeOptions::with_validation(fv);
         let mut budget = PatchRetry::new();
