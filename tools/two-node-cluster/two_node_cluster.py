@@ -2560,11 +2560,35 @@ def check_nodes(nodes: dict, p: Plan) -> str:
     return "; ".join(out)
 
 
+def pod_wait_detail(pod: dict) -> str:
+    """Capture the last observed state before teardown removes the pods and node logs.
+
+    Only report status codes, never free-form messages (e.g. registry URLs or
+    mount arguments). Put the container reason first for truncated CI logs.
+    """
+    st = pod.get("status") or {}
+    reasons = []
+    for field in ("initContainerStatuses", "containerStatuses"):
+        for container in st.get(field) or []:
+            state = container.get("state") or {}
+            for key in ("waiting", "terminated"):
+                detail = state.get(key) or {}
+                if detail:
+                    reasons.append(detail.get("reason") or key)
+    reasons.append(st.get("reason"))
+    reasons.extend(c.get("reason") for c in st.get("conditions") or [] if c.get("status") != "True")
+    codes = dict.fromkeys(r for r in reasons if isinstance(r, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r))
+    return " reasons=" + ",".join(list(codes)[:4]) if codes else ""
+
+
 def check_pod_running(pod: dict | None, name: str, node: str) -> str:
     expect(pod is not None, f"pod {name} missing")
     st = pod.get("status") or {}
-    expect((pod.get("spec") or {}).get("nodeName") == node, f"pod {name} on {(pod.get('spec') or {}).get('nodeName')!r}, want {node}")
-    expect(st.get("phase") == "Running" and _cond(pod, "Ready") == "True", f"pod {name} {st.get('phase')} (Ready={_cond(pod, 'Ready')})")
+    assigned = (pod.get("spec") or {}).get("nodeName")
+    if assigned != node:
+        raise HarnessError(f"pod {name} on {assigned!r}, want {node}{pod_wait_detail(pod)}")
+    if st.get("phase") != "Running" or _cond(pod, "Ready") != "True":
+        raise HarnessError(f"pod {name} {st.get('phase')} (Ready={_cond(pod, 'Ready')}){pod_wait_detail(pod)} on {node}")
     return f"{name}@{node} {st.get('podIP')}"
 
 
@@ -2574,7 +2598,7 @@ def check_pod_succeeded(pod: dict | None, name: str, node: str) -> str | None:
     expect((pod.get("spec") or {}).get("nodeName") == node, f"pod {name} on wrong node")
     phase = (pod.get("status") or {}).get("phase")
     if phase == "Failed":
-        raise FatalCheck(f"pod {name} Failed")
+        raise FatalCheck(f"pod {name} Failed{pod_wait_detail(pod)}")
     return f"{name}@{node} Succeeded" if phase == "Succeeded" else None
 
 

@@ -1205,6 +1205,23 @@ class ReadinessChecks(unittest.TestCase):
         with self.assertRaises(t.HarnessError):
             t.pod_ip({"status": {}})
 
+    def test_timeout_reports_scheduling_and_runtime_reasons_before_teardown(self):
+        p = self.pod("b", phase="Pending", ready="False")
+        p["status"]["containerStatuses"] = [
+            {"state": {"waiting": {"reason": "ImagePullBackOff", "message": "private details"}}},
+            {"state": {"waiting": {"reason": "invalid\nreason"}}},
+        ]
+        p["status"]["conditions"][0]["reason"] = "ContainersNotReady"
+        cl = t.Cluster(plan(), [], runner=object(), source="")
+        with self.assertRaises(t.HarnessError) as fail:
+            cl.wait("sleepers Running", lambda: t.check_pod_running(p, "sleep-a", "b"), timeout=0)
+        self.assertIn("reasons=ImagePullBackOff,ContainersNotReady on b", str(fail.exception))
+        self.assertNotIn("private", str(fail.exception))
+        self.assertNotIn("invalid", str(fail.exception))
+        p = {"status": {"conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]}}
+        with self.assertRaisesRegex(t.HarnessError, "Unschedulable"):
+            t.check_pod_running(p, "sleep-a", "b")
+
     def test_discovery(self):
         self.assertIn("group-versions", t.check_discovery("v1\napps/v1\ncertificates.k8s.io/v1\ncoordination.k8s.io/v1\n"))
         with self.assertRaises(t.HarnessError):
