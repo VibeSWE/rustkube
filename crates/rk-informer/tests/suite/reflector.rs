@@ -198,6 +198,86 @@ async fn list_watch_zero_copy_bookmarks_indexes_and_selectors() {
 }
 
 #[tokio::test]
+async fn watch_list_replacement_respects_staging_capacity() {
+    let mock = MockClient::new();
+    let (first, stream) = MockWatchStream::pair();
+    let pod = |ns, rv, node| TestPod::new(ns, "pod", rv).with_node(Some(node)).to_raw();
+    first.push_event(ClientWatchEvent::Added(pod("a", "9", "old")));
+    first.push_event(ClientWatchEvent::initial_events_end_bookmark("10"));
+    first.push_event(ClientWatchEvent::error(Status::expired("compacted")));
+    mock.enqueue_watch(stream);
+
+    // Same name, different namespaces. Even a queued end bookmark cannot
+    // authorize publication of a snapshot that exceeded the global cap.
+    let (large, stream) = MockWatchStream::pair();
+    large.push_event(ClientWatchEvent::Added(pod("a", "11", "rejected")));
+    large.push_event(ClientWatchEvent::Added(pod("b", "12", "overflow")));
+    large.push_event(ClientWatchEvent::initial_events_end_bookmark("13"));
+    mock.enqueue_watch(stream);
+
+    // Updating a staged key at capacity costs no slot. Deleting it releases
+    // the slot even when the next object belongs to a different namespace.
+    let (retry, stream) = MockWatchStream::pair();
+    retry.push_event(ClientWatchEvent::Added(pod("b", "14", "temporary")));
+    retry.push_event(ClientWatchEvent::Modified(pod("b", "15", "moved")));
+    retry.push_event(ClientWatchEvent::Deleted(pod("b", "16", "moved")));
+    retry.push_event(ClientWatchEvent::Added(pod("a", "17", "new")));
+    mock.enqueue_watch(stream);
+
+    let reached_retry = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&reached_retry);
+    let (cfg, _) = fast_config();
+    let informer = SharedIndexInformer::<TestPod>::with_transform(
+        cfg.with_sync_mode(SyncMode::WatchList).with_max_objects(1),
+        Arc::new(move |p| {
+            if p.meta.resource_version == "17" {
+                signal.notify_one();
+            }
+        }),
+    )
+    .unwrap();
+    informer
+        .add_index(IndexDef::single("node", |p: &TestPod| p.node_name.clone()).unwrap())
+        .unwrap();
+    let lister = informer.lister();
+    let mut sub = informer.add_event_handler(8).unwrap();
+    let shutdown = ShutdownController::new();
+    let inf = informer.clone();
+    let sig = shutdown.signal();
+    let task = tokio::spawn(async move { inf.run(&mock, sig).await });
+
+    tokio::time::timeout(Duration::from_secs(2), reached_retry.notified())
+        .await
+        .expect("retry reached the replacement");
+    assert_eq!(informer.stats().capacity_rejections, 1);
+    assert_eq!(informer.stats().bookmarks_received, 1);
+    assert_eq!(informer.initial_dispatch_rv(), Some("10"));
+    assert_eq!(lister.last_resource_version(), "10");
+    assert_eq!(lister.index_keys("node").unwrap(), ["old"]);
+    let cached = lister.get("a", "pod").unwrap();
+    assert!(matches!(sub.try_recv(), Ok(InformerEvent::Added(p)) if Arc::ptr_eq(&p, &cached)));
+    assert!(sub.try_recv().is_err());
+
+    retry.push_event(ClientWatchEvent::initial_events_end_bookmark("18"));
+    let delta = tokio::time::timeout(Duration::from_secs(2), sub.recv()).await;
+    shutdown.shutdown();
+    task.await.unwrap().unwrap();
+    let Some(InformerEvent::Modified { old, new }) = delta.expect("replacement committed") else {
+        panic!("expected one modification of the original pod");
+    };
+    assert!(Arc::ptr_eq(&old, &cached));
+    assert!(Arc::ptr_eq(&new, &lister.get("a", "pod").unwrap()));
+    assert_eq!(new.meta.resource_version, "17");
+    assert_eq!(lister.last_resource_version(), "18");
+    assert_eq!(informer.initial_dispatch_rv(), Some("10"));
+    assert_eq!(lister.index_keys("node").unwrap(), ["new"]);
+    assert_eq!(lister.len(), 1);
+    assert!(sub.try_recv().is_err());
+    assert_eq!(informer.stats().watches, 3);
+    assert_eq!(informer.stats().lists, 0);
+}
+
+#[tokio::test]
 async fn watch_list_initial_sync_and_early_eof_recovery() {
     let mock = MockClient::new();
 
@@ -4915,4 +4995,79 @@ async fn relist_incremental_soa_tracks_selectors_turnover_and_shrink() {
 
     shut.shutdown();
     run_task.await.unwrap().expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn watch_list_reconnects_from_progress_until_expiry() {
+    let mock = MockClient::new();
+    let (initial, stream) = MockWatchStream::pair();
+    initial.push_event(ClientWatchEvent::initial_events_end_bookmark("10"));
+    initial.push_event(ClientWatchEvent::Added(
+        TestPod::new("default", "old", "11").to_raw(),
+    ));
+    initial.push_event(ClientWatchEvent::bookmark("opaque-checkpoint"));
+    initial.push_event(ClientWatchEvent::bookmark("0"));
+    initial.close();
+    mock.enqueue_watch(stream);
+
+    let (limited, stream) = MockWatchStream::pair();
+    limited.push_error(ClientError::from_status(Status::too_many_requests(
+        "slow down",
+        3,
+    )));
+    mock.enqueue_watch(stream);
+    let (expired, stream) = MockWatchStream::pair();
+    expired.push_event(ClientWatchEvent::error(Status::expired("compacted")));
+    mock.enqueue_watch(stream);
+
+    // The fresh snapshot is empty. Its end bookmark becomes the next cursor.
+    let (fresh, stream) = MockWatchStream::pair();
+    fresh.push_event(ClientWatchEvent::initial_events_end_bookmark("20"));
+    fresh.close();
+    mock.enqueue_watch(stream);
+    let (live, stream) = MockWatchStream::pair();
+    live.push_event(ClientWatchEvent::Added(
+        TestPod::new("default", "new", "21").to_raw(),
+    ));
+    mock.enqueue_watch(stream);
+
+    let client = WatchListCapableMock::new(mock);
+    let (cfg, clock) = fast_config();
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).unwrap();
+    let mut sub = informer.subscribe(SubscriptionConfig::new(8)).unwrap();
+    let shutdown = ShutdownController::new();
+    let inf = informer.clone();
+    let c = client.clone();
+    let signal = shutdown.signal();
+    let task = tokio::spawn(async move { inf.run(&c, signal).await });
+    let events = tokio::time::timeout(Duration::from_secs(2), async {
+        (sub.recv().await, sub.recv().await, sub.recv().await)
+    })
+    .await;
+    shutdown.shutdown();
+    task.await.unwrap().unwrap();
+
+    let (added, removed, resumed) = events.expect("reconnected watch must deliver the new object");
+    assert!(matches!(added, Some(InformerEvent::Added(p)) if p.meta.name == "old"));
+    assert!(matches!(removed, Some(InformerEvent::Deleted(p)) if p.meta.name == "old"));
+    assert!(matches!(resumed, Some(InformerEvent::Added(p)) if p.meta.name == "new"));
+    let opts = client.recorded_watch_opts();
+    let requests: Vec<_> = opts
+        .iter()
+        .map(|o| (o.send_initial_events, o.resource_version.as_str()))
+        .collect();
+    assert_eq!(
+        requests,
+        [
+            (Some(true), ""),
+            (None, "opaque-checkpoint"),
+            (None, "opaque-checkpoint"),
+            (Some(true), ""),
+            (None, "20"),
+        ]
+    );
+    assert_eq!(informer.stats().lists, 0);
+    assert_eq!(informer.stats().relists, 1);
+    assert_eq!(informer.lister().last_resource_version(), "21");
+    assert!(clock.recorded_sleeps().contains(&Duration::from_secs(3)));
 }
