@@ -367,7 +367,7 @@ async fn node_status_put_racing_a_taint_change_refetches_like_a_conflict() {
         .await
         .expect("register");
 
-    api.inject_fault(FakeVerb::PatchStatus, "nodes", forbidden_taint_change());
+    api.inject_fault(FakeVerb::UpdateStatus, "nodes", forbidden_taint_change());
     let mut reporter = NodeStatusReporter::default();
     let now = base_wall() + Duration::from_secs(1);
     assert_eq!(
@@ -384,7 +384,7 @@ async fn node_status_put_racing_a_taint_change_refetches_like_a_conflict() {
     );
 
     for _ in 0..5 {
-        api.inject_fault(FakeVerb::PatchStatus, "nodes", forbidden_taint_change());
+        api.inject_fault(FakeVerb::UpdateStatus, "nodes", forbidden_taint_change());
     }
     let mut fresh = NodeStatusReporter::default();
     let later = base_wall() + Duration::from_secs(2);
@@ -547,6 +547,147 @@ async fn node_status_skipped_ticks_issue_zero_gets_and_patch_reduces_bytes() {
     assert_eq!(
         api.count(FakeVerb::PatchStatus, "nodes"),
         patches_before + 2
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn compact_node_periodic_heartbeat_uses_typed_put_with_zero_gets_and_zero_patches() {
+    use rk_api_meta::wellknown::{Format, Quantity};
+    use rk_kubelet::Clock as _;
+
+    let clock = ManualClock::new(base_wall());
+    let shared: SharedClock = Arc::new(clock.clone());
+    let api = FakeApiServer::new(Arc::clone(&shared));
+    let cfg = config();
+    let ready = HealthSnapshot {
+        runtime_ready: true,
+        network_ready: true,
+        ..HealthSnapshot::default()
+    };
+    let mut node = register_node(&api, &ctx(), &cfg, ready, base_wall())
+        .await
+        .expect("register");
+    node.spec.taints.push(v1::Taint {
+        key: "role".to_owned(),
+        value: "edge".to_owned(),
+        effect: "NoSchedule".to_owned(),
+        time_added: None,
+    });
+    api.force_update(&node).expect("add taint");
+    node.status
+        .capacity
+        .get_or_insert_with(Default::default)
+        .insert(
+            "example.com/fpga".to_owned(),
+            Quantity::new(1, Format::DecimalSI),
+        );
+    node.status
+        .allocatable
+        .get_or_insert_with(Default::default)
+        .insert(
+            "example.com/fpga".to_owned(),
+            Quantity::new(1, Format::DecimalSI),
+        );
+    node.status.conditions.push(v1::NodeCondition {
+        type_: "KernelDeadlock".to_owned(),
+        status: "False".to_owned(),
+        reason: "KernelHasNoDeadlock".to_owned(),
+        message: "ok".to_owned(),
+        ..v1::NodeCondition::default()
+    });
+    node.status.addresses.push(v1::NodeAddress {
+        type_: "ExternalIP".to_owned(),
+        address: "198.51.100.5".to_owned(),
+    });
+    api.force_update_status(&node).expect("seed status");
+
+    let mut reporter = NodeStatusReporter::default();
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        reporter
+            .sync(&api, &ctx(), &cfg, ready, clock.now())
+            .await
+            .expect("initial compact sync"),
+        NodeStatusOutcome::Updated
+    );
+    assert_eq!(api.count(FakeVerb::UpdateStatus, "nodes"), 1);
+    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 0);
+
+    let first_ready = api
+        .get::<v1::Node>("", NODE)
+        .expect("node after first sync")
+        .status
+        .conditions
+        .into_iter()
+        .find(|c| c.type_ == "Ready")
+        .expect("Ready condition");
+
+    // 29 skipped 10s ticks (< 300s): 0 GETs, 0 PUTs, 0 PATCHes.
+    let gets_before = api.count(FakeVerb::Get, "nodes");
+    let puts_before = api.count(FakeVerb::UpdateStatus, "nodes");
+    for _ in 0..29 {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(
+            reporter
+                .sync(&api, &ctx(), &cfg, ready, clock.now())
+                .await
+                .expect("skipped tick"),
+            NodeStatusOutcome::Skipped
+        );
+    }
+    assert_eq!(api.count(FakeVerb::Get, "nodes"), gets_before);
+    assert_eq!(api.count(FakeVerb::UpdateStatus, "nodes"), puts_before);
+    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 0);
+
+    // At 300s, periodic heartbeat refreshes via typed PUT with 0 GETs and 0 PATCHes.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    clock.advance(Duration::from_secs(300));
+    assert_eq!(
+        reporter
+            .sync(&api, &ctx(), &cfg, ready, clock.now())
+            .await
+            .expect("periodic 300s heartbeat"),
+        NodeStatusOutcome::Updated
+    );
+    assert_eq!(api.count(FakeVerb::Get, "nodes"), gets_before);
+    assert_eq!(api.count(FakeVerb::UpdateStatus, "nodes"), puts_before + 1);
+    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 0);
+
+    let after = api.get::<v1::Node>("", NODE).expect("node after 300s sync");
+    let second_ready = after
+        .status
+        .conditions
+        .iter()
+        .find(|c| c.type_ == "Ready")
+        .expect("Ready condition");
+    assert_eq!(second_ready.status, "True");
+    assert_eq!(
+        second_ready.last_transition_time,
+        first_ready.last_transition_time
+    );
+    assert!(second_ready.last_heartbeat_time > first_ready.last_heartbeat_time);
+    assert!(
+        after
+            .status
+            .conditions
+            .iter()
+            .any(|c| c.type_ == "KernelDeadlock")
+    );
+    assert!(
+        after
+            .status
+            .addresses
+            .iter()
+            .any(|a| a.type_ == "ExternalIP" && a.address == "198.51.100.5")
+    );
+    assert_eq!(after.spec.taints.len(), 1);
+    assert!(
+        after
+            .status
+            .allocatable
+            .as_ref()
+            .is_some_and(|a| a.contains_key("example.com/fpga"))
     );
 }
 
