@@ -4,9 +4,8 @@
 //!
 //! 1. Probe `PIDFD_INFO_EXIT` ([`exitinfo::probe`]); `< 6.15` selects the anchor-waitid
 //!    fallback.
-//! 2. Open the journal (`<run_dir>/journal/events.journal`): the durable sandbox /
-//!    container state and the event `seq` continue exactly where the last generation
-//!    stopped.
+//! 2. Open `<run_dir>/journal/events.journal` to resume the previous generation's
+//!    sandbox and container state and event sequence (`seq`).
 //! 3. Connect to the anchor, `Hello`, adopt every replayed `Entry` (pidfd + stdout/stderr
 //!    read ends) and reconcile against the journal. `Reaped` notes that the anchor
 //!    interleaves with the replay (an exit while replay was paused on `EAGAIN`) are

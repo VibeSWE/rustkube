@@ -2731,11 +2731,19 @@ mod tests {
 
     #[test]
     fn release_idle_buffers_drops_oversized_frame_buffers() {
-        let (sock, srv) = scripted_rt("idle-bufs", vec![(1, 100)], |_, req| serve_lists(req));
+        // The receive buffer grows to fit the datagram, so send a list larger
+        // than the idle limit instead of relying on a MAX_FRAME allocation.
+        const SANDBOXES: usize = 256;
+        let (sock, srv) = scripted_rt("idle-bufs", vec![(1, 100)], |_, req| match req {
+            Request::ListSandboxesV2 => Some(Response::SandboxesV2 {
+                list: vec![userns_sandbox(); SANDBOXES],
+                more: false,
+            }),
+            _ => None,
+        });
         let mut client = Client::connect(&sock).unwrap();
-        // Calling a normal RPC grows `buf` to `MAX_FRAME` (128 KiB).
-        let _ = client.list_sandboxes().unwrap();
-        assert!(client.buf.capacity() > IDLE_BUF_CAP);
+        assert_eq!(client.list_sandboxes().unwrap().len(), SANDBOXES);
+        assert!(client.buf.len() > IDLE_BUF_CAP);
         client.scratch.resize(64 * 1024, 0);
         assert!(client.scratch.capacity() > IDLE_BUF_CAP);
 

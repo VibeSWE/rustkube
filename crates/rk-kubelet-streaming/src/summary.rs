@@ -766,7 +766,7 @@ pub fn parse_net_dev(text: &str) -> Vec<InterfaceStats> {
         .collect()
 }
 
-/// [`NetworkStats`] of `ifaces` (sorted by name): the default interface is
+/// Pod [`NetworkStats`] of `ifaces` (sorted by name): the default interface is
 /// [`DEFAULT_INTERFACE`] when present, else the busiest one (most bytes), so
 /// the inline fields consumers read (`kubeletstats` reads only them by
 /// default) describe the real uplink.
@@ -792,6 +792,18 @@ pub fn network_stats(mut ifaces: Vec<InterfaceStats>, time: i64) -> Option<Netwo
         default,
         interfaces: ifaces,
     })
+}
+
+/// Node [`NetworkStats`] of `ifaces`. Like upstream
+/// `cadvisorInfoToNetworkStats`, only [`DEFAULT_INTERFACE`] fills the inline
+/// fields: on a host without it they stay empty (`"name":""`, no counters) and
+/// the uplink is found in `interfaces`.
+fn node_network_stats(ifaces: Vec<InterfaceStats>, time: i64) -> Option<NetworkStats> {
+    let mut net = network_stats(ifaces, time)?;
+    if net.default.name != DEFAULT_INTERFACE {
+        net.default = InterfaceStats::default();
+    }
+    Some(net)
 }
 
 /// `fstatvfs` of the already-opened directory `dir` as [`FsStats`]
@@ -1693,7 +1705,7 @@ impl SummaryCollector {
                                 .any(|p| i.name.starts_with(p))
                         })
                         .collect();
-                    network_stats(ifaces, now)
+                    node_network_stats(ifaces, now)
                 });
             node.fs = roots.node_fs;
             node.runtime = roots.container_fs.map(|f| RuntimeStats {
@@ -2015,7 +2027,7 @@ mod tests {
         only_cpu_and_memory: true,
     };
 
-    const NET_DEV: &str = "Inter-|   Receive                                                |  Transmit\n \
+    pub(super) const NET_DEV: &str = "Inter-|   Receive                                                |  Transmit\n \
          face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed\n    \
          lo:     100       1    0    0    0     0          0         0      100       1    0    0    0     0       0          0\n  \
          eth0:    5000      50    1    0    0     0          0         0     7000      70    2    0    0     0       0          0\n\

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -11,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import tomllib
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
@@ -333,6 +335,79 @@ class ProofTests(unittest.TestCase):
                                         env=env, capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
                 self.assertEqual(output.read_text(), f"verdict={verdict or 'FAIL'}\n")
+
+    def test_standalone_build_prerequisites(self):
+        workflow = (REPO / ".github/workflows/conformance-proof.yml").read_text()
+        before_build = workflow.split("tools/certify/build.sh source", 1)[0]
+        channel = tomllib.loads((REPO / "rust-toolchain.toml").read_text())["toolchain"]["channel"]
+        self.assertIn(f"uses: dtolnay/rust-toolchain@{channel}\n", before_build)
+        self.assertIn("sudo apt-get install -y --no-install-recommends lld", before_build)
+        self.assertIn("ld.lld --version", before_build)
+
+    def test_workflow_verify_replays_pinned_junit_paths(self):
+        # Exercise the verify job's actual replay shell against the real proof.py and pinned layout.
+        workflow = (REPO / ".github/workflows/conformance-proof.yml").read_text()
+        self.assertNotIn("v1.37", workflow)
+        step = workflow.split("      - name: Recheck both reports and replay the release gates\n", 1)[1].split(
+            "\n      - ", 1
+        )[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        self.assertNotRegex(script, r"/v\d+\.\d+/rustkube/junit_01\.xml")
+        self.assertNotIn("v*", script)
+        versions = sq.load_json(sq.VERSIONS_FILE)
+        self.assertEqual(versions["kubernetes_version"], c.K8S_VERSION)
+        self.assertEqual(p.SUB.as_posix(), f"{c.K8S_MINOR_DIR}/rustkube")
+        self.assertEqual((TOTAL, rc.CONFORMANCE_TOTAL, c.load_product()["conformance_specs"]), (467, 467, 467))
+
+        runner_temp = self.root / "runner-temp"
+        proof_root = runner_temp / "proof"
+        proof_root.mkdir(parents=True)
+        for name in ("candidate", "first", "second"):
+            (self.root / name).rename(proof_root / name)
+
+        calls_log = self.root / "cargo-calls.jsonl"
+        summary = self.root / "step-summary.md"
+        stub_bin = self.root / "bin"
+        stub_bin.mkdir()
+        stub_cargo = stub_bin / "cargo"
+        stub_cargo.write_text(textwrap.dedent(f"""\
+            #!{sys.executable}
+            import json, os, pathlib, sys
+            args = sys.argv[1:]
+            for flag in ("--ledger", "--baseline", "--junit-xml"):
+                if flag in args:
+                    target = pathlib.Path(args[args.index(flag) + 1])
+                    if not target.is_file() or target.stat().st_size == 0:
+                        sys.exit(f"missing or empty {{flag}} file: {{target}}")
+            with open(os.environ["CALLS_LOG"], "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(args) + "\\n")
+        """))
+        stub_cargo.chmod(0o755)
+
+        env = dict(
+            os.environ,
+            RUNNER_TEMP=str(runner_temp),
+            COMMIT=COMMIT,
+            MANIFEST=sq.sha256_file(proof_root / "candidate/manifest.json"),
+            GITHUB_STEP_SUMMARY=str(summary),
+            CALLS_LOG=str(calls_log),
+            PATH=f"{stub_bin}:{os.environ['PATH']}",
+        )
+        result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=REPO,
+                                env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
+
+        calls = [json.loads(line) for line in calls_log.read_text(encoding="utf-8").splitlines()]
+        ledger = str(proof_root / "qualification/ledger-proposed.toml")
+        expected_calls = [
+            ["xtask", "ledger-check", "--ledger", ledger, "--baseline", str(proof_root / "candidate/ledger.toml")],
+            ["xtask", "conformance-ratchet", "verify", "--ledger", ledger,
+             "--junit-xml", str(proof_root / "first" / p.SUB / "junit_01.xml")],
+            ["xtask", "conformance-ratchet", "verify", "--ledger", ledger,
+             "--junit-xml", str(proof_root / "second" / p.SUB / "junit_01.xml")],
+        ]
+        self.assertEqual(calls, expected_calls)
+        self.assertIn(f"Two serial {TOTAL}/{TOTAL} passes for `{COMMIT}`.", summary.read_text(encoding="utf-8"))
 
     def test_workflow_order_and_disposable_jobs(self):
         workflow = (REPO / ".github/workflows/conformance-proof.yml").read_text()
