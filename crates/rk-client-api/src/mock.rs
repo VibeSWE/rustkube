@@ -678,6 +678,11 @@ impl RkClient for MockClient {
         ready(res)
     }
 
+    #[inline]
+    fn watch_typed_uses_raw(&self) -> bool {
+        true
+    }
+
     fn watch_typed<T: ResourceObject>(
         &self,
         ctx: &RequestContext,

@@ -888,6 +888,43 @@ fn meta_version_of(mav: &str) -> rk_wire::MetaVersion {
     }
 }
 
+impl<W: WatchCursor + Send> CrWatch<W> {
+    fn progress_bookmark_rev(&self) -> Option<Revision> {
+        if !(self.allow_bookmarks && self.initial_done)
+            || self.rev_open
+            || self
+                .cursor
+                .as_ref()
+                .is_none_or(|c| c.is_closed() || c.rev_has_more())
+            || self.pending_error.is_some()
+            || self.wait_fresh.is_some()
+            || self.last_rev < self.min_rev
+        {
+            return None;
+        }
+        if self
+            .converting
+            .as_ref()
+            .is_some_and(|(ev, _, _, _)| ev.rev() <= self.last_rev.max(self.last_emitted_rv))
+        {
+            return None;
+        }
+        let rev = self.last_rev;
+        (rev >= self.last_emitted_rv).then_some(rev)
+    }
+
+    fn progress_bookmark_meta(&self) -> Option<WatchOut> {
+        let rev = self.progress_bookmark_rev()?;
+        Some(WatchOut {
+            event: EventType::Bookmark,
+            body: bytes::Bytes::new(),
+            framed: bytes::Bytes::new(),
+            resource_version: rv_string(rev),
+            initial_events_end: false,
+        })
+    }
+}
+
 impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
     fn poll_out(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchOut>> {
         loop {
@@ -1060,6 +1097,38 @@ impl<W: WatchCursor + Send> RestWatch for CrWatch<W> {
             self.last_rev = self.last_rev.max(confirmed.min(progress));
         }
         self.progress_bookmark()
+    }
+
+    fn progress_bookmark_meta_at(&mut self, progress: Revision) -> Option<WatchOut> {
+        if !self.allow_bookmarks
+            || !self.initial_done
+            || self.wait_fresh.is_some()
+            || self.pending_error.is_some()
+            || self.cursor.as_ref().is_none_or(WatchCursor::is_closed)
+        {
+            return None;
+        }
+        if self.converting.is_some() || !self.binding.is_serving() {
+            return self.progress_bookmark_meta();
+        }
+        let mut cx = Context::from_waker(core::task::Waker::noop());
+        match self.poll_out(&mut cx) {
+            Poll::Ready(Some(ev)) => return Some(ev),
+            Poll::Ready(None) => return None,
+            Poll::Pending => {}
+        }
+        if self.converting.is_some() || !self.binding.is_serving() || self.pending_error.is_some() {
+            return self.progress_bookmark_meta();
+        }
+        if let Some(confirmed) = self
+            .cursor
+            .as_ref()
+            .filter(|c| !c.rev_has_more() && !c.is_closed())
+            .and_then(|c| c.confirmed_progress(progress))
+        {
+            self.last_rev = self.last_rev.max(confirmed.min(progress));
+        }
+        self.progress_bookmark_meta()
     }
 
     fn initial_events_done(&self) -> bool {

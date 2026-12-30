@@ -117,6 +117,22 @@ impl FieldSelector {
         })
     }
 
+    /// Type-erased equivalent of [`Self::matches`].
+    #[must_use]
+    pub(crate) fn matches_erased(&self, obj: &dyn crate::erased::DynApiObj) -> bool {
+        self.terms.iter().all(|t| {
+            let v = match t.field.as_str() {
+                "metadata.name" => Some(std::borrow::Cow::Borrowed(obj.meta().name.as_str())),
+                "metadata.namespace" => {
+                    Some(std::borrow::Cow::Borrowed(obj.meta().namespace.as_str()))
+                }
+                label => obj.field(label),
+            };
+            let eq = v.as_deref() == Some(t.value.as_str());
+            eq != t.negate
+        })
+    }
+
     /// True when every term selects only on `metadata.name` or
     /// `metadata.namespace`, so full spec/status decoding is unnecessary.
     #[must_use]
@@ -341,9 +357,9 @@ impl Selectors {
         Ok(self)
     }
 
-    /// Every selector of a typed watch.
-    pub(crate) fn of_watch<K: ApiKind>(p: &crate::watch::WatchParams) -> ApiResult<Self> {
-        Self::parse::<K>(&p.label_selector, &p.field_selector)?.with_shard(&p.shard_selector)
+    /// Every selector of a watch (type-erased over [`KindOps`]).
+    pub(crate) fn of_watch_ops(ops: &KindOps, p: &crate::watch::WatchParams) -> ApiResult<Self> {
+        Self::parse_ops(ops, &p.label_selector, &p.field_selector)?.with_shard(&p.shard_selector)
     }
 
     /// Selects everything.
@@ -358,6 +374,16 @@ impl Selectors {
             .as_ref()
             .is_none_or(|l| l.matches_with(label_lookup(obj.meta())))
             && self.fields.matches(obj)
+            && crate::sharding::matches_meta(self.shard.as_ref(), obj.meta())
+    }
+
+    /// Type-erased equivalent of [`Self::matches`].
+    #[must_use]
+    pub(crate) fn matches_erased(&self, obj: &dyn crate::erased::DynApiObj) -> bool {
+        self.labels
+            .as_ref()
+            .is_none_or(|l| l.matches_with(label_lookup(obj.meta())))
+            && self.fields.matches_erased(obj)
             && crate::sharding::matches_meta(self.shard.as_ref(), obj.meta())
     }
 
