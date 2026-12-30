@@ -755,6 +755,23 @@ mod tests {
             .unwrap()
     }
 
+    /// Binds `sock` again after its server was aborted. A connection task that
+    /// is still finishing on another worker keeps the lock for a moment, so
+    /// only that refusal is retried, for up to 5 s.
+    async fn bind_after_stop(sock: &Path) -> ControlServer {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            match ControlServer::bind(sock) {
+                Ok(server) => return server,
+                Err(e) => assert!(
+                    e.contains("already holds") && tokio::time::Instant::now() < deadline,
+                    "{e}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// End to end over a real socket: `0600`, drain with the agent default,
     /// a second drain refused while one runs, a rejoin cancelling the
     /// drain in flight, a stale socket replaced and a live one refused,
@@ -810,7 +827,7 @@ mod tests {
         // Stale socket file left by a crashed agent.
         let stale = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         drop(stale);
-        let server = ControlServer::bind(&sock).unwrap();
+        let server = bind_after_stop(&sock).await;
         let serving = tokio::spawn(server.serve(Arc::clone(&slow), periods(7, 0)));
         let first = {
             let sock = sock.clone();
