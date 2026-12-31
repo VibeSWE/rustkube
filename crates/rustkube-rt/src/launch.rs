@@ -7,7 +7,8 @@
 //!   original cgroup for rollback), `setns`es into the pod sandbox's pinned
 //!   `net`/`ipc`/`uts` namespaces, `unshare(CLONE_NEWPID)`, creates the stdout/stderr
 //!   pipes plus a `CLOEXEC` status pipe, and spawns `/proc/self/exe init …` as pid 1
-//!   of the new pid namespace. `init` builds the container (below) and `execve`s the
+//!   of the new pid namespace. The launcher leaves the limited leaf before
+//!   releasing `init` to build the container (below) and `execve` the
 //!   payload; the status pipe reads EOF exactly when that `execve` succeeded (the
 //!   `CLOEXEC` write end vanishes), or carries the setup error text. The launcher
 //!   then sends `Launched{pid, applied}` + `SCM_RIGHTS[pidfd, stdout_r, stderr_r]`
@@ -1719,6 +1720,7 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
             vroot.as_ref(),
             (mount_fds, device_fds),
             pid_target.as_ref(),
+            leaf.as_ref(),
         )
     });
     if res.is_err() {
@@ -2712,6 +2714,7 @@ fn launch_payload(
     vroot: Option<&PinnedVolumeRoot>,
     (mount_fds, device_fds): (Vec<Option<OwnedFd>>, Vec<OwnedFd>),
     pid_target: Option<&(i32, OwnedFd)>,
+    leaf: Option<&LeafGuard>,
 ) -> io::Result<()> {
     if spec.readonly_rootfs && spec.rootfs.is_none() {
         return Err(bad("readonly_rootfs requires a rootfs"));
@@ -2817,6 +2820,24 @@ fn launch_payload(
         .stderr(err_w);
     let mut child = step("spawn init", cmd.spawn())?;
     drop(cmd); // closes our copies of every write end (and of a pty slave)
+    // init inherited the limited leaf. Move only the launcher back before
+    // releasing init, otherwise an early group OOM kills the launcher too
+    // and the runtime loses the commit ACK instead of reporting OOMKilled.
+    if let Some(guard) = leaf {
+        let release = || -> io::Result<()> {
+            let orig = guard
+                .original
+                .as_deref()
+                .ok_or_else(|| bad("missing original cgroup"))?;
+            let home = cgroup::open_cgroup_dir(orig)?;
+            cgroup::join_procs(&home)?;
+            rustix::io::write(&st_r, b"C")?;
+            Ok(())
+        };
+        if let Err(e) = step("leave container cgroup before init", release()) {
+            return Err(kill_child(&mut child, e));
+        }
+    }
     if let Some(v) = vroot {
         let handoff = Msg::for_id(VOLUME_ROOT_HANDOFF, id, 0);
         if let Err(e) = step(
@@ -7151,6 +7172,10 @@ fn prepare_init(
     if let Some(name) = spec.apparmor_profile.as_deref() {
         apply_apparmor_onexec(spec, name)?;
     }
+    if spec.cgroup.is_some() {
+        let sock = status.ok_or_else(|| bad("missing init status socket"))?;
+        recv_sync_byte(sock.as_fd(), b'C', "launcher cgroup departure")?;
+    }
     // Trusted host procfs handle of THIS thread, opened before `build_mounts`
     // unshares / pivots: in `pid_target` mode the container's `/proc` is the
     // TARGET's procfs and `init` stays in the host PID namespace, so every
@@ -8198,7 +8223,7 @@ fn recv_sync_byte(sock: BorrowedFd<'_>, expected: u8, what: &str) -> io::Result<
     if !wait_readable(Some(sock), INIT_STATUS_TIMEOUT_SECS * 1000) {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("sandbox-userns handshake timed out waiting for {what}"),
+            format!("launcher handshake timed out waiting for {what}"),
         ));
     }
     let mut buf = [0u8; 512];
@@ -8214,11 +8239,11 @@ fn recv_sync_byte(sock: BorrowedFd<'_>, expected: u8, what: &str) -> io::Result<
     if n == 0 {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
-            format!("sandbox-userns exited while waiting for {what}"),
+            format!("peer exited while waiting for {what}"),
         ));
     }
     Err(io::Error::other(format!(
-        "sandbox-userns failed during {what}: {}",
+        "peer failed during {what}: {}",
         String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).trim()
     )))
 }

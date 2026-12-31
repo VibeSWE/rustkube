@@ -167,7 +167,9 @@ fn ec2_exit_codes_oom_cleanup() {
         "dd if=/dev/zero of=/dev/null bs=64M count=4; echo survived",
         |sp| {
             sp.memory_max = 8 << 20;
-            sp.pids_max = 64;
+            // Only the shell and dd fit. The launcher must leave before
+            // the shell forks dd and the group OOM kills the workload.
+            sp.pids_max = 2;
         },
     );
     let ev_oom = wait_exit(&mut ev, oom, Duration::from_secs(20));
