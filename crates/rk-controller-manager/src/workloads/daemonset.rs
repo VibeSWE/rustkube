@@ -645,7 +645,7 @@ where
         nodes: &[Arc<NodeObj>],
         by_node: &BTreeMap<String, Vec<Arc<PodObj>>>,
         hash: &str,
-    ) -> (Plan, Option<Duration>) {
+    ) -> (Plan, Option<RuntimeInstant>) {
         let mut plan = Plan::default();
         let mut wake: Option<Duration> = None;
         let now = self.ctx.clock.now_monotonic();
@@ -710,7 +710,7 @@ where
                 );
             }
         }
-        (plan, wake)
+        (plan, wake.map(|delay| now.saturating_add(delay)))
     }
 
     /// Upstream `rollingUpdate` (both the `maxSurge == 0` and the surge
@@ -1077,7 +1077,11 @@ where
                 .await?;
         }
         result?;
-        for d in [wake, backoff_wake].into_iter().flatten() {
+        // Async writes can outlast the backoff. Keep its original deadline.
+        if let Some(at) = backoff_wake {
+            self.timer.schedule_at_ref(key, at);
+        }
+        if let Some(d) = wake {
             self.timer.schedule_after_ref(key, d);
         }
         Ok(

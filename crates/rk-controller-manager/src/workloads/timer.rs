@@ -122,6 +122,11 @@ where
     /// moved earlier in place) never clones it.
     pub fn schedule_after_ref(&self, key: &K, after: Duration) {
         let at = self.shared.clock.now_monotonic().saturating_add(after);
+        self.schedule_at_ref(key, at);
+    }
+
+    /// Preserve an absolute deadline across asynchronous work.
+    pub(super) fn schedule_at_ref(&self, key: &K, at: RuntimeInstant) {
         let changed = {
             let mut pending = self.lock();
             match pending.get_mut(key) {
@@ -256,6 +261,21 @@ mod tests {
         clock.advance(Duration::from_secs(2));
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn elapsed_deadline_is_due_even_if_registered_late() {
+        let clock = ManualRuntimeClock::paused();
+        let runtime = RuntimeClock::Manual(Arc::clone(&clock));
+        let at = runtime
+            .now_monotonic()
+            .saturating_add(Duration::from_secs(1));
+        let timer = DeadlineTimer::new(runtime);
+        clock.advance(Duration::from_secs(2));
+        timer.schedule_at_ref(&42, at);
+        let mut due = Vec::new();
+        assert_eq!(timer.take_due(&mut due), None);
+        assert_eq!(due, [42]);
     }
 
     /// `schedule_after_ref` keeps exactly the deadlines `schedule_after`
