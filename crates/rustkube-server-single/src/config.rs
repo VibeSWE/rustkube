@@ -2143,21 +2143,8 @@ fn choose_host_ipv4() -> Option<Ipv4Addr> {
     None
 }
 
-/// RFC 1123 subdomain (Kubernetes object names; matches upstream
-/// `apimachinery/pkg/util/validation.IsDNS1123Subdomain`).
-#[must_use]
-pub fn is_dns1123_subdomain(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 253
-        && s.split('.').all(|label| {
-            let b = label.as_bytes();
-            !b.is_empty()
-                && b.iter()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-                && b.first().is_some_and(u8::is_ascii_alphanumeric)
-                && b.last().is_some_and(u8::is_ascii_alphanumeric)
-        })
-}
+mod dns;
+pub use dns::is_dns1123_subdomain;
 
 /// What the split-out managed runtime (`crate::managed_rt`) reads from the
 /// server configuration.
