@@ -401,10 +401,39 @@ fn encode_registry(
                 )?;
                 w.write_gauge_sample("process_resident_memory_bytes", &[], rss)?;
             }
+            #[cfg(target_os = "linux")]
+            if let Some(memory) = crate::heap_trim::AnonMemory::read() {
+                write_anon_memory(w, memory)?;
+            }
             Ok(())
         })
         .expect("writing to Vec<u8> is infallible");
     body
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn write_anon_memory<S: FlushSink>(
+    w: &mut MetricWriter<'_, S>,
+    memory: crate::heap_trim::AnonMemory,
+) -> Result<(), S::Error> {
+    for (name, help, value) in [
+        (
+            "process_anonymous_resident_memory_bytes",
+            "Resident anonymous memory in bytes.",
+            Some(memory.resident),
+        ),
+        (
+            "process_swap_memory_bytes",
+            "Swapped private anonymous memory in bytes.",
+            memory.swap,
+        ),
+    ] {
+        if let Some(bytes) = value.and_then(|v| i64::try_from(v).ok()) {
+            w.write_header(name, help, MetricType::Gauge)?;
+            w.write_gauge_sample(name, &[], bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// Sums regular file sizes in `<storage_dir>/wal` and `<storage_dir>/checkpoints`
@@ -665,6 +694,36 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_memory_gauges_distinguish_missing_swap_from_zero() {
+        for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+            for swap in [None, Some(0), Some(8192)] {
+                let mut body = Vec::new();
+                MetricsEncoder::new()
+                    .with_format(format)
+                    .encode_custom_to_io(&mut body, |w| {
+                        write_anon_memory(
+                            w,
+                            crate::heap_trim::AnonMemory {
+                                resident: 4096,
+                                swap,
+                            },
+                        )
+                    })
+                    .unwrap();
+                let body = String::from_utf8(body).unwrap();
+                assert!(body.contains("# TYPE process_anonymous_resident_memory_bytes gauge\n"));
+                assert!(body.contains("\nprocess_anonymous_resident_memory_bytes 4096\n"));
+                if let Some(bytes) = swap {
+                    assert!(body.contains("# TYPE process_swap_memory_bytes gauge\n"));
+                    assert!(body.contains(&format!("\nprocess_swap_memory_bytes {bytes}\n")));
+                } else {
+                    assert!(!body.contains("process_swap_memory_bytes"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn endpoint_includes_build_and_process_in_one_exposition() {
         for format in [Format::PrometheusText004, Format::OpenMetrics100] {
             let body = String::from_utf8(encode(
@@ -685,6 +744,18 @@ mod tests {
             );
             if format == Format::OpenMetrics100 {
                 assert!(body.ends_with("# EOF\n"));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(memory) = crate::heap_trim::AnonMemory::read() {
+                assert_eq!(
+                    body.matches("\nprocess_anonymous_resident_memory_bytes ")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    body.matches("\nprocess_swap_memory_bytes ").count(),
+                    usize::from(memory.swap.is_some())
+                );
             }
             #[cfg(target_os = "linux")]
             if process_sample().is_some() {

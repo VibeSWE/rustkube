@@ -16,7 +16,11 @@
 //!   runs only after startup and when memory grew materially above the settled
 //!   baseline and stabilized (or crossed the high-water force threshold).
 //!
-//! The gate samples anonymous memory only. Executable pages refault right after
+//! The gate estimates anonymous footprint as RssAnon + VmSwap. This includes
+//! non-heap mappings and excludes file and shared RSS. Only free heap pages
+//! can be reclaimed. Live allocations, fragmentation and other threads'
+//! mimalloc heaps may limit reclamation. Trimming cannot clear swap.
+//! Executable pages refault right after
 //! [`trim_exe_pages`]; counting them would read as heap growth that no heap trim
 //! can reclaim.
 
@@ -58,29 +62,16 @@ const TRIM_ANON_DELTA_BYTES: u64 = 4 * 1024 * 1024;
 #[cfg(any(test, target_os = "linux"))]
 const TRIM_FORCE_DELTA_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Adaptive decision state for periodic heap trimming, fed with anonymous
-/// resident bytes.
-///
-/// Fires once at [`STARTUP_SETTLED_TICK`]: the first sample is taken while memory
-/// freed by startup is still resident, so without that trim the baseline would
-/// hide it for good. Afterwards skips trimming while the process is idle/steady
-/// or mid-burst, firing once memory stabilizes above the settled baseline (or
-/// exceeds the force cap).
+/// History for one comparable series of anonymous memory estimates.
 #[cfg(any(test, target_os = "linux"))]
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-struct AdaptiveTrimState {
+struct TrimBaseline {
     settled_anon: u64,
     prev_anon: u64,
 }
 
 #[cfg(any(test, target_os = "linux"))]
-impl AdaptiveTrimState {
-    /// Records the anonymous-memory sample of periodic tick `tick` and returns
-    /// `true` when [`trim_heap`] should run on it.
-    fn due(&mut self, tick: u64, anon_bytes: u64) -> bool {
-        self.grew_and_settled(anon_bytes) || tick == STARTUP_SETTLED_TICK
-    }
-
+impl TrimBaseline {
     /// Records a sample (in bytes) and returns `true` when it holds steady well
     /// above the settled baseline or crossed the force cap.
     fn grew_and_settled(&mut self, anon_bytes: u64) -> bool {
@@ -120,27 +111,118 @@ fn anon_pages(statm: &str) -> Option<u64> {
     let mut fields = statm.split_whitespace().skip(1);
     let resident: u64 = fields.next()?.parse().ok()?;
     let shared: u64 = fields.next()?.parse().ok()?;
-    Some(resident.saturating_sub(shared))
+    resident.checked_sub(shared)
 }
 
-/// Reads this process's anonymous resident bytes (0 when unavailable).
-#[cfg(target_os = "linux")]
-fn read_process_anon_bytes() -> u64 {
-    let pages = std::fs::read_to_string("/proc/self/statm")
-        .ok()
-        .and_then(|raw| anon_pages(&raw))
-        .unwrap_or(0);
-    let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
-    pages.saturating_mul(page_size)
+/// Bytes from one status snapshot, or resident-only statm fallback.
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct AnonMemory {
+    pub(crate) resident: u64,
+    pub(crate) swap: Option<u64>,
 }
 
-/// Evaluates [`AdaptiveTrimState`] for periodic tick `tick` and invokes
-/// [`trim_heap`] only when warranted.
+#[cfg(any(test, target_os = "linux"))]
+impl AnonMemory {
+    fn from_status(status: &str) -> Option<Self> {
+        fn bytes(value: &str) -> Option<u64> {
+            let mut fields = value.split_ascii_whitespace();
+            let n = fields.next()?;
+            if !n.bytes().all(|b| b.is_ascii_digit())
+                || fields.next()? != "kB"
+                || fields.next().is_some()
+            {
+                return None;
+            }
+            n.parse::<u64>().ok()?.checked_mul(1024)
+        }
+
+        let mut resident = None;
+        let mut swap = None;
+        for line in status.strip_suffix('\n')?.lines() {
+            let (field, value) = match line.split_once(':') {
+                Some(("RssAnon", value)) => (&mut resident, value),
+                Some(("VmSwap", value)) => (&mut swap, value),
+                _ => continue,
+            };
+            if field.replace(bytes(value)?).is_some() {
+                return None;
+            }
+        }
+        let resident = resident?;
+        resident.checked_add(swap?)?;
+        Some(Self { resident, swap })
+    }
+
+    fn from_statm(statm: &str, page_size: u64) -> Option<Self> {
+        Some(Self {
+            resident: anon_pages(statm.strip_suffix('\n')?)?.checked_mul(page_size)?,
+            swap: None,
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn read() -> Option<Self> {
+        std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|raw| Self::from_status(&raw))
+            .or_else(|| {
+                let raw = std::fs::read_to_string("/proc/self/statm").ok()?;
+                Self::from_statm(&raw, u64::try_from(rustix::param::page_size()).ok()?)
+            })
+    }
+}
+
+/// Fires once at [`STARTUP_SETTLED_TICK`]: the first sample is taken while memory
+/// freed by startup is still resident, so without that trim the baseline would
+/// hide it for good. Afterwards skips trimming while the process is idle/steady
+/// or mid-burst, firing once memory stabilizes above the settled baseline (or
+/// exceeds the force cap).
+#[cfg(any(test, target_os = "linux"))]
+#[derive(Default)]
+struct AdaptiveTrimState {
+    footprint: TrimBaseline,
+    fallback: TrimBaseline,
+}
+
+#[cfg(any(test, target_os = "linux"))]
+impl AdaptiveTrimState {
+    // Never compare resident-only samples with totals. Keep the last good
+    // footprint through outages, and start each statm run independently.
+    fn series(&mut self, sample: AnonMemory) -> (&mut TrimBaseline, u64) {
+        if let Some(swap) = sample.swap {
+            self.fallback = TrimBaseline::default();
+            (&mut self.footprint, sample.resident.saturating_add(swap))
+        } else {
+            (&mut self.fallback, sample.resident)
+        }
+    }
+
+    fn due(&mut self, tick: u64, sample: Option<AnonMemory>) -> bool {
+        let startup = tick == STARTUP_SETTLED_TICK;
+        let Some(sample) = sample else { return startup };
+        let (history, bytes) = self.series(sample);
+        if history.grew_and_settled(bytes) || startup {
+            // A failed post-trim read must not retrigger the same burst.
+            history.record_post_trim(bytes);
+            return true;
+        }
+        false
+    }
+
+    fn record_post_trim(&mut self, sample: Option<AnonMemory>) {
+        if let Some(sample) = sample {
+            let (history, bytes) = self.series(sample);
+            history.record_post_trim(bytes);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn maybe_trim_heap_adaptive(state: &mut AdaptiveTrimState, tick: u64) {
-    if state.due(tick, read_process_anon_bytes()) {
+    if state.due(tick, AnonMemory::read()) {
         trim_heap();
-        state.record_post_trim(read_process_anon_bytes());
+        state.record_post_trim(AnonMemory::read());
     }
 }
 
@@ -354,7 +436,7 @@ mod tests {
     #[test]
     fn adaptive_trim_skips_steady_and_mid_surge_then_trims_when_settled() {
         let mib = 1024 * 1024;
-        let mut st = AdaptiveTrimState::default();
+        let mut st = TrimBaseline::default();
 
         // First observation establishes baseline without trimming.
         assert!(!st.grew_and_settled(20 * mib));
@@ -371,21 +453,118 @@ mod tests {
         assert!(st.grew_and_settled(60 * mib));
     }
 
+    fn sample(resident: u64, swap: u64) -> Option<AnonMemory> {
+        Some(AnonMemory {
+            resident: resident << 20,
+            swap: Some(swap << 20),
+        })
+    }
+
+    #[test]
+    fn status_reports_only_anonymous_and_swap_kibibytes() {
+        assert_eq!(
+            AnonMemory::from_status(
+                "VmSwap:  12 kB\nRssFile: 999 kB\nRssShmem: 888 kB\nRssAnon:\t 7 kB\n"
+            ),
+            Some(AnonMemory {
+                resident: 7168,
+                swap: Some(12288)
+            })
+        );
+        assert_eq!(
+            AnonMemory::from_status("RssAnon: 1024 kB\nVmSwap: 0 kB\n"),
+            sample(1, 0)
+        );
+        assert_eq!(AnonMemory::from_statm("200 100 1", 4096), None);
+        for bad in [
+            "",
+            "RssAnon: 1 kB\n",
+            "VmSwap: 0 kB\n",
+            "RssAnon: 1 kB\nVmSwap: 0 kB",
+            "RssAnon: 1 kB\nRssAnon: 2 kB\nVmSwap: 0 kB\n",
+            "RssAnon: 1 kB\nVmSwap: 0 kB\nVmSwap: 1 kB\n",
+            "RssAnon: 18014398509481983 kB\nVmSwap: 1 kB\n",
+        ] {
+            assert_eq!(AnonMemory::from_status(bad), None);
+        }
+        for value in [
+            "1",
+            "1 MB",
+            "1 KB",
+            "-1 kB",
+            "+1 kB",
+            "3 kB extra",
+            "18446744073709551616 kB",
+            "18014398509481984 kB",
+        ] {
+            assert_eq!(
+                AnonMemory::from_status(&format!("RssAnon: 1 kB\nVmSwap: {value}\n")),
+                None
+            );
+        }
+        assert_eq!(
+            AnonMemory::from_statm("1 18446744073709551615 0\n", 4096),
+            None
+        );
+    }
+
+    #[test]
+    fn falling_rss_masks_growth_only_for_the_old_gate() {
+        let mut old = TrimBaseline::default();
+        let mut st = AdaptiveTrimState::default();
+        for (tick, rss, swap, due) in [
+            (3, 100, 0, false),
+            (4, 80, 30, false),
+            (5, 70, 40, true),
+            (6, 65, 45, false),
+            (7, 60, 82, true),
+        ] {
+            assert!(!old.grew_and_settled(rss << 20));
+            assert_eq!(st.due(tick, sample(rss, swap)), due);
+        }
+        // Failed reclamation followed by migration at a flat total.
+        st.record_post_trim(sample(60, 82));
+        assert!(!st.due(8, sample(60, 82)));
+        for tick in 9..1000 {
+            let rss = if tick % 2 == 0 { 5 } else { 60 };
+            assert!(!st.due(tick, sample(rss, 142 - rss)));
+        }
+    }
+
+    #[test]
+    fn outages_keep_comparable_baselines_and_startup() {
+        let mut st = AdaptiveTrimState::default();
+        let fallback = |rss: u64| AnonMemory::from_statm(&format!("200 {rss} 0\n"), 1 << 20);
+        assert!(!st.due(1, None));
+        assert!(st.due(2, None));
+        assert!(!st.due(3, sample(50, 100)));
+        assert!(!st.due(4, fallback(10)));
+        assert!(!st.due(5, None));
+        assert!(!st.due(6, sample(10, 140)));
+        assert!(!st.due(7, fallback(80)));
+        assert!(st.due(8, sample(10, 172)));
+        st.record_post_trim(fallback(10));
+        assert!(!st.due(9, sample(10, 172)));
+        assert!(!st.due(10, fallback(10)));
+        assert!(st.due(11, fallback(42)));
+        st.record_post_trim(None);
+        assert!(!st.due(12, fallback(42)));
+    }
+
     #[test]
     fn startup_garbage_is_trimmed_once_and_not_kept_as_the_baseline() {
-        let mib = 1024 * 1024;
         let mut st = AdaptiveTrimState::default();
         // 15 s: freed startup memory is still resident and becomes the baseline.
-        assert!(!st.due(1, 20 * mib));
+        assert!(!st.due(1, sample(20, 0)));
         // 30 s: nothing grew, yet the startup trim runs.
-        assert!(st.due(STARTUP_SETTLED_TICK, 20 * mib));
-        st.record_post_trim(14 * mib);
+        assert!(st.due(STARTUP_SETTLED_TICK, sample(20, 0)));
+        st.record_post_trim(sample(14, 0));
         // A steady idle process is never trimmed again.
         for tick in STARTUP_SETTLED_TICK + 1..1000 {
-            assert!(!st.due(tick, 15 * mib), "tick {tick}");
+            assert!(!st.due(tick, sample(15, 0)), "tick {tick}");
         }
         // Later growth is measured from the trimmed baseline, not the peak.
-        assert!(st.due(1000, 19 * mib));
+        assert!(st.due(1000, sample(19, 0)));
     }
 
     #[cfg(target_os = "linux")]
