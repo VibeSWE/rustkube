@@ -1918,7 +1918,8 @@ async fn uncertain_write_committed_then_error_reconciles_lease_metadata() {
         })
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Code::DeadlineExceeded);
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "etcdserver: request timed out");
 
     // 1. Range must return the key WITH its real lease 88!
     let range = client
@@ -1978,7 +1979,8 @@ async fn uncertain_write_committed_then_error_reconciles_lease_metadata() {
         })
         .await
         .unwrap_err();
-    assert_eq!(txn_err.code(), Code::DeadlineExceeded);
+    assert_eq!(txn_err.code(), Code::Unavailable);
+    assert_eq!(txn_err.message(), "etcdserver: request timed out");
     let r_txn = client
         .range(RangeRequest {
             key: b"/uncertain/txn".to_vec(),
