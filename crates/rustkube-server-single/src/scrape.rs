@@ -309,6 +309,24 @@ pub(crate) fn encode_with_apf_and_storage(
     storage_controller: Option<&rk_metrics::StorageSnapshot>,
     store_ctx: &ScrapeStoreContext,
 ) -> Vec<u8> {
+    encode_registry(
+        rk_metrics::global(),
+        format,
+        snapshot,
+        apf,
+        storage_controller,
+        store_ctx,
+    )
+}
+
+fn encode_registry(
+    reg: &rk_metrics::MetricsRegistry,
+    format: Format,
+    snapshot: &Snapshot,
+    apf: Option<&rk_apf::ApfController>,
+    storage_controller: Option<&rk_metrics::StorageSnapshot>,
+    store_ctx: &ScrapeStoreContext,
+) -> Vec<u8> {
     let rows = collect_storage_rows(snapshot);
     let live_bytes = rows
         .iter()
@@ -324,7 +342,6 @@ pub(crate) fn encode_with_apf_and_storage(
         cacher_bytes
     };
 
-    let reg = rk_metrics::global();
     reg.etcd()
         .set_db_size_bytes(i64::try_from(db_bytes).unwrap_or(i64::MAX));
     let cacher_i64 = i64::try_from(cacher_bytes).unwrap_or(i64::MAX);
@@ -727,22 +744,24 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == "Vary" && v == "Accept-Encoding")
         );
-        let stable_lines = |raw: &[u8]| -> Vec<String> {
-            String::from_utf8(raw.to_vec())
+        // Other tests update the global counters between requests. Check the
+        // async payload against the same build, then round-trip one fixed scrape.
+        let decoded = rk_apiserver::httpcache::gunzip(&gz.body, 4 * 1024 * 1024);
+        let build = |body: &[u8]| {
+            std::str::from_utf8(body)
                 .unwrap()
                 .lines()
-                .filter(|l| {
-                    !l.starts_with("process_cpu_seconds_total ")
-                        && !l.starts_with("process_resident_memory_bytes ")
-                        && !l.starts_with("apiserver_watch_cache_initializations_total{")
-                        && !l.starts_with("rustkube_memory_bytes{subsystem=\"apiserver\"} ")
-                })
-                .map(str::to_owned)
-                .collect()
+                .find(|line| line.starts_with("kubernetes_build_info{"))
+                .expect("missing build info")
+                .to_owned()
         };
+        assert_eq!(build(&decoded), build(&plain.body));
+        let mut replay = plain;
+        let expected = replay.body.clone();
+        apply_metrics_encoding(&mut replay, "gzip", "text/plain");
         assert_eq!(
-            stable_lines(&rk_apiserver::httpcache::gunzip(&gz.body, 4 * 1024 * 1024)),
-            stable_lines(&plain.body)
+            rk_apiserver::httpcache::gunzip(&replay.body, 4 * 1024 * 1024),
+            expected
         );
 
         let rejected = metrics_rest_response_async(
@@ -954,7 +973,10 @@ mod tests {
         std::fs::write(dir.path().join("wal/seg-0001.wal"), vec![0u8; 4096]).unwrap();
         std::fs::write(dir.path().join("checkpoints/ckpt-1.bin"), vec![1u8; 1024]).unwrap();
 
-        let body = String::from_utf8(encode_with_apf_and_storage(
+        // A concurrent scrape must not overwrite the fixture's storage gauges.
+        static REGISTRY: rk_metrics::MetricsRegistry = rk_metrics::MetricsRegistry::new();
+        let body = String::from_utf8(encode_registry(
+            &REGISTRY,
             Format::PrometheusText004,
             &snap,
             None,
