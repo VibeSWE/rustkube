@@ -15,10 +15,7 @@ use rk_csi_node::csi::{
 
 use crate::common::{MIB, create, ino, portable, publish_req, stage_req};
 
-#[test]
-fn node_lifecycle_idempotency_and_errors() {
-    let tmp = tempfile::tempdir().unwrap();
-    let d = portable(tmp.path());
+fn assert_node_capabilities(d: &LocalDriver) {
     let caps: Vec<NodeRpcType> = d
         .node_get_capabilities()
         .capabilities
@@ -35,6 +32,13 @@ fn node_lifecycle_idempotency_and_errors() {
             NodeRpcType::SingleNodeMultiWriter,
         ]
     );
+}
+
+#[test]
+fn node_lifecycle_idempotency_and_errors() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    assert_node_capabilities(&d);
     create(&d, "v", MIB);
     create(&d, "w", MIB);
     let vol = d.volume("v").unwrap().path;

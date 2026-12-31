@@ -1879,7 +1879,7 @@ fn raw_block_images_keep_mode_and_data_across_restore_and_restart() {
                 volume_id: "source".into(),
                 volume_capability: Some(cap()),
                 capacity_range: Some(CapacityRange {
-                    required_bytes: required_bytes as i64,
+                    required_bytes: i64::try_from(required_bytes).unwrap(),
                     limit_bytes: 0,
                 }),
                 ..Default::default()
