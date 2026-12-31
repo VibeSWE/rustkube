@@ -280,6 +280,26 @@ options:
                                   the part of it kept for critical pods (default: a third)
   --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
                                   per-priority budgets instead (e.g. 2000000000=10,0=20)
+  --eviction-hard <EXPR>          hard eviction thresholds, kubelet syntax; replaces the
+                                  default (memory.available<100Mi,nodefs.available<10%,
+                                  nodefs.inodesFree<5%,imagefs.available<15%,
+                                  imagefs.inodesFree<5%)
+  --eviction-soft <EXPR>          soft eviction thresholds (need a grace period each)
+  --eviction-soft-grace-period <EXPR>
+                                  their grace periods (memory.available=1m30s)
+  --eviction-minimum-reclaim <EXPR>
+                                  minimum reclaim per signal (memory.available=100Mi)
+  --eviction-pressure-transition-period <DURATION>
+                                  how long a pressure condition outlives its threshold
+                                  (default: 5m)
+  --eviction-max-pod-grace-period <SECS>
+                                  max pod grace period for soft evictions (default: 0)
+  --eviction-monitoring-period <DURATION>
+                                  eviction housekeeping interval (default: 10s)
+  --eviction-psi-accelerate <EXPR>
+                                  PSI some avg10 % accelerating soft eviction
+                                  (default: memory=20,io=20)
+  --eviction-psi-min <EXPR>       minimum PSI some avg10 % required to evict (default: off)
   --no-local-csi                  do not run the built-in local.csi.rustkube.io node
                                   driver (its volumes then fail; external drivers still work)
   --adopt-k3s-local-path          serve K3s local-path volumes (Retain only) from an
@@ -693,6 +713,8 @@ pub struct AgentConfig {
     /// see [`rk_kubelet::node_shutdown::DEFAULT_GRACE_PERIOD`]); armed over
     /// systemd-logind with a real runtime only.
     pub node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig,
+    /// Node-pressure eviction (`--eviction-*`; default: upstream's).
+    pub eviction: rk_kubelet::eviction::EvictionConfig,
     /// Drain before the host sleeps (logind `PrepareForSleep`) and rejoin on
     /// resume (`--no-drain-on-sleep` turns it off); needs
     /// [`Self::node_shutdown`] on.
@@ -768,6 +790,7 @@ impl AgentConfig {
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             fallback_servers: Vec::new(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
+            eviction: rk_kubelet::eviction::EvictionConfig::default(),
             drain_on_sleep: true,
             device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
             clear_device_plugin_sockets: false,
@@ -1010,6 +1033,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cluster_cidr = None;
     let mut node_cidr_mask = None;
     let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
+    let mut eviction = rk_kubelet::eviction::EvictionFlags::default();
     let mut drain_on_sleep = true;
     let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
     let mut clear_device_plugin_sockets = false;
@@ -1265,10 +1289,17 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                         format!("invalid --cert-expiration-secs: {e}")
                     })?));
             }
-            other => return Err(format!("unrecognized flag {other:?}")),
+            other => {
+                if !eviction.apply(other, &value).map_err(|e| e.to_string())? {
+                    return Err(format!("unrecognized flag {other:?}"));
+                }
+            }
         }
         i += 1;
     }
+    let eviction = eviction
+        .build()
+        .map_err(|e| format!("invalid --eviction-* flags: {e}"))?;
     let node_shutdown = rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags(
         shutdown.0, shutdown.1, shutdown.2,
     )
@@ -1295,6 +1326,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         let node_name = node_name.ok_or("missing --node-name")?;
         let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(k), node_name);
         cfg.node_shutdown = node_shutdown;
+        cfg.eviction = eviction;
         cfg.drain_on_sleep = drain_on_sleep;
         cfg.device_plugin_dir = device_plugin_dir;
         cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
@@ -1374,6 +1406,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cfg = AgentConfig::new(bootstrap, node_name);
     cfg.fallback_servers = servers.collect();
     cfg.node_shutdown = node_shutdown;
+    cfg.eviction = eviction;
     cfg.drain_on_sleep = drain_on_sleep;
     cfg.device_plugin_dir = device_plugin_dir;
     cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
@@ -3040,6 +3073,7 @@ impl AgentKubelet {
         kcfg.cluster_domain.clone_from(&cfg.cluster_domain);
         kcfg.resolv_conf_path.clone_from(&cfg.resolv_conf);
         kcfg.node_shutdown.clone_from(&cfg.node_shutdown);
+        kcfg.eviction.clone_from(&cfg.eviction);
         if let Some(every) = cfg.lease_renew_interval {
             kcfg.lease_renew_interval = every;
         }
@@ -6005,6 +6039,54 @@ mod tests {
         );
         assert!(parse(&["--shutdown-grace-period=abc"]).is_err());
         assert!(USAGE.contains("--shutdown-grace-period-critical-pods <DUR>"));
+    }
+
+    #[test]
+    #[allow(clippy::unreachable)]
+    fn parses_eviction_flags_in_kubelet_syntax() {
+        use rk_kubelet::eviction::{EvictionConfig, EvictionFlags};
+        for base in [
+            ["--bootstrap-kubeconfig", "k", "--node-name", "w"],
+            ["--kubeconfig", "k", "--node-name", "w"],
+        ] {
+            let parse = |extra: &[&str]| {
+                let mut a = base.to_vec();
+                a.extend_from_slice(extra);
+                parse_args(&args(&a)).map(|c| match c {
+                    AgentCommand::Run(cfg) => cfg.eviction,
+                    other => unreachable!("unexpected parse result: {other:?}"),
+                })
+            };
+            assert_eq!(parse(&[]), Ok(EvictionConfig::default()));
+            let hard = "memory.available<100Mi,nodefs.available<5%,imagefs.available<5%";
+            let want = EvictionFlags {
+                hard: Some(hard.to_owned()),
+                minimum_reclaim: "imagefs.available=1Gi".to_owned(),
+                pressure_transition_period: Some("20s".to_owned()),
+                max_pod_grace_period: Some(5),
+                ..EvictionFlags::default()
+            };
+            let inline = format!("--eviction-hard={hard}");
+            for hard_args in [vec![inline.as_str()], vec!["--eviction-hard", hard]] {
+                let mut flags = hard_args;
+                flags.extend([
+                    "--eviction-minimum-reclaim=imagefs.available=1Gi",
+                    "--eviction-pressure-transition-period=20s",
+                    "--eviction-max-pod-grace-period=5",
+                ]);
+                assert_eq!(parse(&flags), Ok(want.build().unwrap()));
+            }
+            for bad in [
+                "--eviction-hard=disk.bogus<5%",
+                "--eviction-soft=memory.available<1Gi",
+                "--eviction-max-pod-grace-period=-1",
+                "--eviction-pressure-transition-period=soon",
+                "--eviction-bogus=1",
+            ] {
+                assert!(parse(&[bad]).is_err(), "{bad} was accepted");
+            }
+        }
+        assert!(USAGE.contains("--eviction-hard <EXPR>"));
     }
 
     mod device_plugin_tests;
