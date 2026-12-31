@@ -292,6 +292,19 @@ def junit(path, cases):
 
 
 class CompareTest(unittest.TestCase):
+    def test_storage_coverage_keeps_both_in_tree_sides(self):
+        spec = "[sig-storage] In-tree Volumes [Driver: iscsi] case"
+        with tempfile.TemporaryDirectory() as d:
+            rows, _, _ = compare.compare([spec], {spec: "skip"}, {})
+            compare.write_storage_coverage(d, rows, {spec: "Requires 3 zones"}, {})
+            with open(os.path.join(d, "storage-coverage.tsv")) as report:
+                _, rk, up = report.read().splitlines()
+            self.assertIn("rustkube\tiscsi\tskip\tmulti-zone topology\tRequires 3 zones", rk)
+            self.assertIn("upstream\tiscsi\tmissing\t\tno matching JUnit result", up)
+            self.assertEqual(compare.prerequisite(spec, "skipping test until flakiness is resolved"),
+                             "upstream-disabled")
+
+
     def test_skip_parity_requires_evidence_and_never_counts_a_pass(self):
         name = "[sig-network] example"
         cases = [(name, "skip")]

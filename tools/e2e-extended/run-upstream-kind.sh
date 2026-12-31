@@ -125,6 +125,13 @@ kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kube
 k() { kubectl --kubeconfig "$KC" "$@"; }
 k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
 k wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
+if [[ ${RK_EMULATE_LOCAL_SSD:-0} == 1 ]] && grep -qF gce-localssd-scsi-fs "${FOCUS_FILE%.focus}.txt"; then
+  nodes=$(kind get nodes --name "$NAME")
+  [[ $(wc -w <<< "$nodes") == "$NODES" ]] || exit 4
+  for n in $nodes; do
+    docker exec -i "$n" bash -s -- --disposable-node < "$(dirname "$0")/guest-local-volume.sh" || exit 4
+  done
+fi
 CPK_PID=""
 if [ "$FEATURES" = 1 ]; then
   say "cloud-provider-kind $CPK_VER"

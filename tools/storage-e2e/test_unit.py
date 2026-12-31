@@ -3,7 +3,9 @@
 
 Run: python3 -I tools/storage-e2e/test_unit.py
 """
+import csv
 import importlib.util
+from unittest.mock import patch
 import json
 import os
 import pathlib
@@ -311,7 +313,79 @@ class PlanTest(unittest.TestCase):
         self.assertFalse([n for n in names if n.startswith("External Storage")])
 
 
+class PairedFixtureTest(unittest.TestCase):
+    fixtures = load(os.path.join(HERE, "fixtures.py"), "storage_fixtures")
+
+    def test_matching_profiles(self):
+        for profile in self.fixtures.PROFILES:
+            local, host = self.fixtures.pair(profile)
+            self.assertIn("Name: local.csi.rustkube.io", local)
+            self.assertIn("Name: hostpath.csi.k8s.io", host)
+            for driver in (local, host):
+                self.assertEqual("block: true" in driver, profile in ("block", "performance"))
+                self.assertEqual("SnapshotClass:" in driver, profile in ("block", "snapshot"))
+                self.assertEqual("VolumeAttributesClass:" in driver, profile == "modify")
+                self.assertEqual("PerformanceTestOptions:" in driver, profile == "performance")
+                if profile == "performance":
+                    self.assertIn("FromName: true", driver)
+                    self.assertIn("ProvisioningOptions:", driver)
+
+    def test_mismatched_capabilities(self):
+        local, host = self.fixtures.pair("filesystem")
+        with patch.object(self.fixtures, "template", side_effect=[local, host.replace("block: false", "block: true")]):
+            with self.assertRaisesRegex(ValueError, "mismatch"):
+                self.fixtures.pair("filesystem")
+
+
 class CompareTest(unittest.TestCase):
+    def test_driver_mapping_is_only_at_external_prefix(self):
+        for name in ("[sig-storage] In-tree Volumes [Driver: old] x",
+                     "External Storage [Driver: other] x [Driver: old]"):
+            self.assertEqual(plan.to_baseline(name, "old", "new"), name)
+            self.assertEqual(compare.mapper("old", "new")(name), name)
+
+    def test_paired_storage_coverage(self):
+        external = "External Storage [Driver: local] volume-modify"
+        local = "[sig-storage] PersistentVolumes-local [LocalVolumeType: gce-localssd-scsi-fs] x"
+        iscsi = "[sig-storage] In-tree Volumes [Driver: iscsi] x"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "plan").write_text(json.dumps({
+                "driver": "local", "baseline_driver": "reference",
+                "shards": [{"id": "s00", "names": [external, local, iscsi]}]}))
+            for side, driver, reason in (("rk", "local", "no VolumeAttributesClass"),
+                                         ("up", "reference", "unsupported feature")):
+                file = root / side / "s00" / "junit_01.xml"
+                file.parent.mkdir(parents=True)
+                file.write_text(f'<testsuite><testcase name="[It] {external.replace("local", driver)}">'
+                                f'<skipped message="skipped - {reason}&#10;here"/></testcase>'
+                                f'<testcase name="[It] {local}"><skipped>Requires localSSD</skipped>'
+                                '</testcase></testsuite>')
+            args = ["--plan", str(root / "plan"), "--rk", str(root / "rk"), "--up", str(root / "up"),
+                    "--out", tmp, "--fail-on-gap"]
+            self.assertEqual(compare.main(args), 1)
+            with (root / "storage-coverage.tsv").open() as f:
+                rows = {(r["spec"], r["side"]): r for r in csv.DictReader(f, delimiter="\t")}
+            self.assertEqual(len(rows), 6)
+            self.assertEqual(rows[external, "upstream"]["driver"], "reference")
+            self.assertEqual(rows[external, "rustkube"]["reason"], "no VolumeAttributesClass here")
+            self.assertEqual(rows[external, "upstream"]["prerequisite"], "unsupported by driver")
+            for side in ("rustkube", "upstream"):
+                self.assertEqual(rows[local, side]["reason"], "Requires localSSD")
+                self.assertEqual(rows[iscsi, side]["state"], "missing")
+                self.assertEqual(rows[iscsi, side]["driver"], "iscsi")
+            upstream = root / "up/s00/junit_01.xml"
+            junit(upstream, [(external, "pass", "")])
+            self.assertEqual(compare.main(args), 1)
+            counts = json.loads((root / "counts.json").read_text())
+            self.assertEqual(counts["unmatched"], 1)
+            self.assertFalse(counts["upstream_run"])
+            upstream.write_text("<broken")
+            self.assertEqual(compare.main(args), 1)
+            self.assertFalse(json.loads((root / "counts.json").read_text())["upstream_run"])
+            self.assertEqual((root / "rk-pass.txt").read_text(), "")
+
+
     def test_baseline_driver_names_map_onto_rustkube(self):
         m = compare.mapper("hostpath.csi.k8s.io", "local.csi.rustkube.io")
         self.assertEqual(m("External Storage [Driver: hostpath.csi.k8s.io] [Testpattern: x] y"),

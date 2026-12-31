@@ -128,8 +128,29 @@ fn node_lifecycle_idempotency_and_errors() {
         .code(),
         Code::NotFound
     );
-    // Data survived the whole node lifecycle.
-    assert_eq!(std::fs::read(vol.join("f")).unwrap().len(), 1000);
+    // Reopen the driver, attach at a different pod and reclaim the backing directory.
+    drop(d);
+    let d = portable(tmp.path());
+    let next = k.join("second/v/mount");
+    std::fs::create_dir_all(next.parent().unwrap()).unwrap();
+    d.node_stage_volume(&stage_req("v", &staging, &ctx))
+        .unwrap();
+    d.node_publish_volume(&publish_req("v", &staging, &next, &ctx))
+        .unwrap();
+    assert_eq!(std::fs::read(next.join("f")).unwrap(), vec![0; 1000]);
+    d.node_unpublish_volume(&NodeUnpublishVolumeRequest {
+        volume_id: "v".into(),
+        target_path: next.to_string_lossy().into_owned(),
+    })
+    .unwrap();
+    d.node_unstage_volume(&unstage).unwrap();
+    d.delete_volume(&DeleteVolumeRequest {
+        volume_id: "v".into(),
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!vol.try_exists().unwrap());
+    assert!(d.volume("v").is_none());
 }
 
 #[test]
@@ -404,6 +425,13 @@ fn node_expand_validates_target_and_range() {
         }),
         ..NodeExpandVolumeRequest::default()
     };
+    let mut wrong_mode = req("v", 2 << 20, 0);
+    wrong_mode.volume_capability = Some(VolumeCapability::block(AccessModeKind::SingleNodeWriter));
+    assert_eq!(
+        d.node_expand_volume(&wrong_mode).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert_eq!(d.volume("v").unwrap().capacity_bytes, MIB);
     // `volume_path` must be a publication of `volume_id`.
     assert_eq!(
         d.node_expand_volume(&req("w", 2 << 20, 0))
