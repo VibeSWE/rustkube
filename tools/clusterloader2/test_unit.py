@@ -317,6 +317,24 @@ class EvaluateTest(unittest.TestCase):
             self.assertIsNone(data["slo_violations"])
             self.assertEqual(any(x.startswith("quantile_over_time") for x in seen), duration > 300)
 
+    def test_scale_and_workload_must_match(self) -> None:
+        side = {"target": "rustkube", "config": "load", "duration_s": 900, "cl2_exit": 0,
+                "cl2": {"steps": [{"name": "load", "time_s": 1}]},
+                "cluster": {"nodes_ready": 50, "nodes_wanted": 50},
+                "api": {cl2report.SLI_METRIC: {"present": True, "measured_calls": 1, "slo_violations": []}}}
+        self.assertEqual(cl2report.assess(side)["status"], "passed")
+        for change in [{"config": "density"}, {"cluster": {"nodes_ready": 5, "nodes_wanted": 5}}]:
+            with tempfile.TemporaryDirectory() as d:
+                root = pathlib.Path(d)
+                (root / "rk").write_text(json.dumps(side))
+                (root / "up").write_text(json.dumps({**side, "target": "upstream", **change}))
+                self.assertEqual(cl2report.main(["compare", "--rk", str(root / "rk"),
+                                                "--up", str(root / "up"), "--out", d]), 5)
+                self.assertEqual(json.loads((root / "compare.json").read_text())["rows"], [])
+                self.assertIn("Comparison withheld", (root / "summary.txt").read_text())
+        side["cluster"]["nodes_ready"] = 49
+        self.assertEqual(cl2report.assess(side)["status"], "failed")
+
     def test_compare_fails_closed_and_keeps_artifacts(self) -> None:
         ok = {"target": "rustkube", "duration_s": 900, "cl2_exit": 0, "config": "load",
               "cl2": {"steps": [{"name": "run", "time_s": 1}], "failures": []}}

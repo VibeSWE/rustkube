@@ -651,6 +651,32 @@ fn is_overcommit_allowed(name: &str) -> bool {
     (!name.contains('/') || name.contains("kubernetes.io/")) && !name.starts_with("hugepages-")
 }
 
+// Aggregation can only introduce keys from a regular or init container.
+// When all supported keys already have both pod values, no default can
+// change the pod. Include hugepages even when CPU and memory are complete.
+fn pod_resources_complete(spec: &PodSpec) -> bool {
+    let Some(pod) = spec.resources.as_deref() else {
+        return false;
+    };
+    let (Some(requests), Some(limits)) = (&pod.requests, &pod.limits) else {
+        return false;
+    };
+    std::iter::once(pod)
+        .chain(
+            spec.containers
+                .iter()
+                .flatten()
+                .chain(&spec.init_containers)
+                .map(|c| &c.resources),
+        )
+        .flat_map(|r| r.requests.iter().chain(&r.limits))
+        .flat_map(BTreeMap::keys)
+        .all(|key| {
+            !is_supported_pod_level_resource(key)
+                || (requests.contains_key(key) && limits.contains_key(key))
+        })
+}
+
 /// Upstream `podutil.DefaultPodLevelResources`
 /// (`PodLevelResources` + `PodLevelResourcesFixDefaulting`, both GA and locked
 /// on in v1.38), run when a Pod is created and when it is resized, after the
@@ -663,7 +689,7 @@ fn is_overcommit_allowed(name: &str) -> bool {
 ///    `max(pod request, aggregated container limit)` when every container has
 ///    a limit for that resource.
 pub fn default_pod_level_resources(pod: &mut Pod) {
-    if !is_pod_level_resources_set(&pod.spec) {
+    if !is_pod_level_resources_set(&pod.spec) || pod_resources_complete(&pod.spec) {
         return;
     }
     // Totals too large to represent are refused by validation.
@@ -677,8 +703,8 @@ pub fn default_pod_level_resources(pod: &mut Pod) {
     let Some(res) = pod.spec.resources.as_deref_mut() else {
         return;
     };
-    let mut requests = res.requests.clone();
-    let mut limits = res.limits.clone();
+    let requests = &mut res.requests;
+    let limits = &mut res.limits;
 
     // 1. Hugepage pod-level limits from aggregated container limits, when no
     //    pod-level request exists for that hugepage resource.
@@ -697,14 +723,12 @@ pub fn default_pod_level_resources(pod: &mut Pod) {
 
     // 2a. Pod-level requests from aggregated container requests for
     //     overcommittable resources.
-    for (key, val) in &aggr_reqs {
-        if is_supported_pod_level_resource(key)
-            && is_overcommit_allowed(key)
-            && !requests.as_ref().is_some_and(|r| r.contains_key(key))
+    for (key, val) in aggr_reqs {
+        if is_supported_pod_level_resource(&key)
+            && is_overcommit_allowed(&key)
+            && !requests.as_ref().is_some_and(|r| r.contains_key(&key))
         {
-            requests
-                .get_or_insert_with(BTreeMap::new)
-                .insert(key.clone(), val.clone());
+            requests.get_or_insert_with(BTreeMap::new).insert(key, val);
         }
     }
     // 2b. Missing pod-level requests mirror existing pod-level limits.
@@ -722,50 +746,37 @@ pub fn default_pod_level_resources(pod: &mut Pod) {
 
     // 3. Missing pod-level limits = max(pod request, aggregated container
     //    limits) when all regular/init containers specify a limit.
-    if let Some(reqs) = requests.as_ref() {
-        let mut candidates: std::collections::BTreeSet<String> = reqs
-            .keys()
-            .filter(|key| {
-                is_supported_pod_level_resource(key)
-                    && !limits.as_ref().is_some_and(|l| l.contains_key(*key))
+    let Some(reqs) = requests.as_ref() else {
+        return;
+    };
+    for (key, aggregate) in aggr_lims {
+        if !is_supported_pod_level_resource(&key)
+            || limits.as_ref().is_some_and(|l| l.contains_key(&key))
+        {
+            continue;
+        }
+        let Some(req) = reqs.get(&key) else { continue };
+        if pod
+            .spec
+            .containers
+            .iter()
+            .flatten()
+            .chain(&pod.spec.init_containers)
+            .all(|c| {
+                c.resources
+                    .limits
+                    .as_ref()
+                    .is_some_and(|l| l.contains_key(&key))
             })
-            .cloned()
-            .collect();
-        if !candidates.is_empty() {
-            for c in pod
-                .spec
-                .containers
-                .iter()
-                .flatten()
-                .chain(&pod.spec.init_containers)
-            {
-                candidates.retain(|key| {
-                    c.resources
-                        .limits
-                        .as_ref()
-                        .is_some_and(|l| l.contains_key(key))
-                });
-                if candidates.is_empty() {
-                    break;
-                }
-            }
-            for key in candidates {
-                let Some(aggr) = aggr_lims.get(&key) else {
-                    continue;
-                };
-                let mut val = aggr.clone();
-                if let Some(req) = reqs.get(&key) {
-                    if *req > val {
-                        val = req.clone();
-                    }
-                }
-                limits.get_or_insert_with(BTreeMap::new).insert(key, val);
-            }
+        {
+            let val = if req > &aggregate {
+                req.clone()
+            } else {
+                aggregate
+            };
+            limits.get_or_insert_with(BTreeMap::new).insert(key, val);
         }
     }
-
-    res.requests = requests;
-    res.limits = limits;
 }
 
 /// `service.ExternallyAccessible`.
@@ -854,20 +865,34 @@ pub fn apply_service_ip_family_policy_default(svc: &mut Service, old: Option<&Se
 /// `SetDefaults_Namespace` (`namespace.metadataNameLabel`) and
 /// `SetDefaults_NamespaceStatus`.
 pub fn apply_defaults_namespace(ns: &mut Namespace) {
-    if !ns.metadata.name.is_empty() {
-        ns.metadata
-            .labels
-            .get_or_insert_with(BTreeMap::new)
-            .insert(LABEL_METADATA_NAME.to_owned(), ns.metadata.name.clone());
-    }
+    ensure_namespace_name_label(ns);
     set_if_empty(&mut ns.status.phase, "Active");
 }
 
-/// The namespace registry strategy's `PrepareForCreate`: phase `Active` and
-/// the `kubernetes` finalizer (create only; finalization removes it later,
+/// Namespace defaulting and the registry's post-generateName canonicalization
+/// must both keep the name label in sync, including after a collision retry.
+pub fn ensure_namespace_name_label(ns: &mut Namespace) {
+    let name = &ns.metadata.name;
+    if name.is_empty() {
+        return;
+    }
+    let labels = ns.metadata.labels.get_or_insert_with(BTreeMap::new);
+    if let Some(value) = labels.get_mut(LABEL_METADATA_NAME) {
+        if value != name {
+            value.clone_from(name);
+        }
+    } else {
+        labels.insert(LABEL_METADATA_NAME.to_owned(), name.clone());
+    }
+}
+
+/// The namespace registry strategy's `PrepareForCreate`: the status is reset to
+/// phase `Active` (client-sent `status.conditions` are dropped) and the
+/// `kubernetes` finalizer is added (create only; finalization removes it later,
 /// so this is deliberately not part of [`apply_defaults_namespace`]).
 pub fn prepare_namespace_for_create(ns: &mut Namespace) {
     "Active".clone_into(&mut ns.status.phase);
+    ns.status.conditions.clear();
     if !ns.spec.finalizers.iter().any(|f| f == FINALIZER_KUBERNETES) {
         ns.spec.finalizers.push(FINALIZER_KUBERNETES.to_owned());
     }

@@ -1658,3 +1658,408 @@ fn protobuf_rv_splice_is_zero_alloc() {
         black_box(buf.as_slice());
     });
 }
+
+/// A headerless table retains only its type metadata, row vector, one
+/// cell vector per row and the canonical bytes of each scalar.
+#[test]
+fn headerless_table_allocates_only_for_retained_scalars() {
+    use rk_wire::TableOptions;
+    use rk_wire::table::{NAME, col, table_for_list_with};
+    use rk_wire::url::IncludeObject;
+
+    let mut opts = TableOptions::at(0);
+    opts.no_headers = true;
+    opts.include_object = IncludeObject::None;
+    let list = ListMeta::default();
+    let columns = [
+        NAME,
+        col("Count", "integer", "Count of items"),
+        col("Ready", "boolean", "Whether ready"),
+        col("Phase", "string", "Current phase"),
+        col("Reason", "string", "Current reason"),
+    ];
+    let pods = vec![Pod::default(); 128];
+    let render = |items: &[Pod]| {
+        table_for_list_with(items, &list, &columns, &opts, |_, _, row| {
+            row.push_str("pod-name");
+            row.push_int(i64::MIN);
+            row.push_bool(true);
+            row.push_str("<none>");
+            row.push_str("");
+        })
+        .unwrap()
+    };
+    let (empty, base, _) = measure_allocs(|| render(&[]));
+    assert!(empty.column_definitions.is_none());
+    assert_eq!(base, 2, "only apiVersion and kind");
+    let (table, calls, _) = measure_allocs(|| render(&pods));
+    assert_eq!(table.rows.as_deref().unwrap().len(), pods.len());
+    assert_eq!(calls, base + 1 + pods.len() * (1 + columns.len()));
+}
+
+#[test]
+fn map_only_selector_allocates_only_the_output() {
+    let sel = rk_api_meta::LabelSelector {
+        match_labels: Some(
+            [
+                ("app".into(), "web".into()),
+                ("env".into(), "production".into()),
+                ("app.kubernetes.io/name".into(), "server".into()),
+            ]
+            .into(),
+        ),
+        ..Default::default()
+    };
+    let (text, calls, _) = measure_allocs(|| rk_wire::table::selector_string(Some(&sel)).unwrap());
+    assert_eq!(text, "app=web,app.kubernetes.io/name=server,env=production");
+    assert_eq!(calls, 1);
+}
+
+/// Filling the root GVK on a list item should cost only the output buffer
+/// that encoding an already typed object would require.
+#[test]
+fn table_embeds_object_without_a_second_json_buffer() {
+    use rk_api_meta::TypeMeta;
+    use rk_wire::TableOptions;
+    use rk_wire::url::IncludeObject;
+
+    let mut pod = Pod::default();
+    "worker".clone_into(&mut pod.metadata.name);
+    let mut opts = TableOptions::at(0);
+    opts.no_headers = true;
+    opts.include_object = IncludeObject::None;
+    let (_, base, _) = measure_allocs(|| rk_wire::table_for_object(&pod, &opts).unwrap());
+
+    let mut stamped = pod.clone();
+    stamped.type_meta = TypeMeta::new("v1", "Pod");
+    let (expected, encoding, _) = measure_allocs(|| {
+        let mut bytes = Vec::new();
+        encode_json(&stamped, &mut bytes).unwrap();
+        bytes
+    });
+    opts.include_object = IncludeObject::Object;
+    for obj in [&pod, &stamped] {
+        let (table, calls, _) = measure_allocs(|| rk_wire::table_for_object(obj, &opts).unwrap());
+        let row = table.rows.as_deref().unwrap().first().unwrap();
+        assert_eq!(row.object.raw(), Some(expected.as_slice()));
+        assert!(calls <= base + encoding, "{calls} > {base} + {encoding}");
+    }
+}
+
+#[test]
+fn singleton_event_table_avoids_cloning_source_and_time() {
+    use rk_wire::table::EVENT_COLUMNS;
+    let mut opts = rk_wire::TableOptions::at(123);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let mut event = rk_api_core::Event {
+        reporting_component: "example.com/controller".into(),
+        reporting_instance: "node-1".into(),
+        event_time: rk_api_meta::MicroTime::from_unix(93, 0),
+        ..Default::default()
+    };
+    event.involved_object.kind = "ConfigMap".into();
+    event.involved_object.name = "demo".into();
+    let items = vec![event; 128];
+    let list = ListMeta::default();
+    let (table, calls, _) =
+        measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+    assert_eq!(table.rows.as_deref().unwrap().len(), items.len());
+    // GVK and rows vector, then the cell vector, retained cells, one
+    // duration, one target and at most two allocations for the source.
+    assert!(
+        calls <= 3 + items.len() * (1 + EVENT_COLUMNS.len() + 4),
+        "{calls}"
+    );
+}
+
+#[test]
+fn configmap_age_allocates_only_the_retained_cell() {
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let list = ListMeta::default();
+    let mut items = vec![rk_api_core::ConfigMap::default(); 1000];
+    for (i, item) in items.iter_mut().enumerate() {
+        item.metadata.creation_timestamp = match i % 4 {
+            0 => rk_api_meta::Time::ZERO,
+            1 => rk_api_meta::Time::from_unix_seconds(0),
+            2 => rk_api_meta::Time::from_unix_seconds(130),
+            _ => rk_api_meta::Time::from_unix_seconds(-3600 * 5),
+        };
+    }
+    let (table, calls, _) =
+        measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+    assert_eq!(table.rows.as_deref().unwrap().len(), items.len());
+    // GVK, rows vector, then one vector and three retained cells per row.
+    assert_eq!(calls, 3 + items.len() * 4);
+}
+
+#[test]
+fn service_table_borrows_single_addresses_and_inlines_short_selectors() {
+    use rk_api_core::{LoadBalancerIngress, Service};
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let list = ListMeta::default();
+    let mut items = vec![Service::default(); 1000];
+    for (i, svc) in items.iter_mut().enumerate() {
+        if i % 2 == 0 {
+            svc.spec.selector =
+                Some([("app".into(), "web".into()), ("zone".into(), "west".into())].into());
+        }
+        svc.spec.type_ = match i % 5 {
+            0 => "ClusterIP",
+            1 => {
+                svc.spec.external_ips.push("192.0.2.1".into());
+                "NodePort"
+            }
+            2 => {
+                svc.status.load_balancer.ingress.push(LoadBalancerIngress {
+                    hostname: "lb.example.com".into(),
+                    ..Default::default()
+                });
+                "LoadBalancer"
+            }
+            3 => "LoadBalancer",
+            _ => {
+                svc.spec.external_name = "app.example.com".into();
+                "ExternalName"
+            }
+        }
+        .into();
+    }
+    let (table, calls, _) =
+        measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+    assert_eq!(table.rows.as_deref().unwrap().len(), items.len());
+    // GVK, rows vector, then one vector and seven retained cells per row.
+    assert_eq!(calls, 3 + items.len() * 8);
+}
+
+#[test]
+fn endpoint_slice_table_uses_one_buffer_per_summary() {
+    use rk_api_discovery::{Endpoint, EndpointPort, EndpointSlice};
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let list = ListMeta::default();
+    let item = EndpointSlice {
+        address_type: "IPv6".into(),
+        endpoints: Some(
+            (0..10)
+                .map(|i| Endpoint {
+                    addresses: Some(vec![format!("2001:db8:1234:5678:90ab:cdef:1111:{i}")]),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ports: Some(
+            [80, 443, 8080, 8443]
+                .into_iter()
+                .map(|port| EndpointPort {
+                    port: Some(port),
+                    ..Default::default()
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let items = vec![item; 1000];
+    let (table, calls, _) =
+        measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+    assert_eq!(table.rows.as_deref().unwrap().len(), items.len());
+    // GVK, rows vector, then a vector, five cells and two summary buffers.
+    assert!(calls <= 3 + items.len() * 8, "{calls}");
+}
+
+#[test]
+fn pod_table_readiness_and_restarts_allocate_only_retained_cells() {
+    use rk_api_core::{ContainerStateTerminated, PodReadinessGate};
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let mut pod = Pod::default();
+    pod.status.phase = "Running".into();
+    pod.metadata.name = "example".into();
+    pod.spec.readiness_gates.push(PodReadinessGate {
+        condition_type: "example.com/ready".into(),
+    });
+    pod.status.container_statuses.push(ContainerStatus {
+        restart_count: 12,
+        last_state: ContainerState {
+            terminated: Some(Box::new(ContainerStateTerminated {
+                finished_at: Time::from_unix_seconds(60),
+                ..Default::default()
+            })),
+            ..Default::default()
+        },
+        ..Default::default()
+    });
+    let list = ListMeta::default();
+    let items = vec![pod; 1000];
+    let (table, calls, _) =
+        measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+    let rows = table.rows.unwrap();
+    assert_eq!(rows.len(), items.len());
+    let cells = rows[0].cells.as_ref().unwrap();
+    assert_eq!(cells[3].as_json(), br#""12 (65s ago)""#);
+    assert_eq!(cells[8].as_json(), br#""0/1""#);
+    // Two GVK strings, the rows vector, and per Pod one vector + nine cells.
+    assert_eq!(calls, 3 + items.len() * 10);
+}
+
+#[test]
+fn binding_table_short_subject_lists_allocate_only_retained_cells() {
+    use rk_api_rbac::rbac_v1::{RoleBinding, Subject};
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let mut binding = RoleBinding::default();
+    binding.metadata.name = "viewer".into();
+    binding.role_ref.kind = "ClusterRole".into();
+    binding.role_ref.name = "view".into();
+    binding.subjects = ["User", "Group", "ServiceAccount", "User", "ServiceAccount"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, kind)| Subject {
+            kind: kind.into(),
+            namespace: "default".into(),
+            name: format!("name-{i}"),
+            ..Default::default()
+        })
+        .collect();
+    let items = vec![binding; 1000];
+    let list = ListMeta::default();
+    let (table, calls, _) =
+        measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+    let rows = table.rows.unwrap();
+    let cells = rows[0].cells.as_ref().unwrap();
+    assert_eq!(cells[3].as_json(), br#""name-0, name-3""#);
+    assert_eq!(cells[4].as_json(), br#""name-1""#);
+    assert_eq!(cells[5].as_json(), br#""default/name-2, default/name-4""#);
+    assert_eq!(calls, 3 + items.len() * 7);
+}
+
+#[test]
+fn node_table_merges_roles_and_formats_status_without_temporary_allocations() {
+    use rk_api_core::{Node, NodeCondition};
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let mut node = Node::default();
+    node.spec.unschedulable = true;
+    node.status.conditions.push(NodeCondition {
+        type_: "Ready".into(),
+        status: "True".into(),
+        ..Default::default()
+    });
+    node.status.node_info.kernel_version = "6.8.0".into();
+    node.status.node_info.architecture = "amd64".into();
+    node.metadata.labels = Some(
+        ["control-plane", "worker", ""]
+            .into_iter()
+            .map(|role| (format!("node-role.kubernetes.io/{role}"), String::new()))
+            .collect(),
+    );
+    let list = ListMeta::default();
+    for (legacy, expected) in [
+        ("worker", br#""control-plane,worker""#.as_slice()),
+        ("infra", br#""control-plane,infra,worker""#),
+        ("admin", br#""admin,control-plane,worker""#),
+        ("zone", br#""control-plane,worker,zone""#),
+    ] {
+        node.metadata
+            .labels
+            .as_mut()
+            .unwrap()
+            .insert("kubernetes.io/role".into(), legacy.into());
+        let items = vec![node.clone(); 10];
+        let (table, calls, _) =
+            measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+        let rows = table.rows.unwrap();
+        let cells = rows[0].cells.as_ref().unwrap();
+        assert_eq!(cells[1].as_json(), br#""Ready,SchedulingDisabled""#);
+        assert_eq!(cells[2].as_json(), expected);
+        assert_eq!(cells[8].as_json(), br#""6.8.0 (amd64)""#);
+        assert_eq!(calls, 3 + items.len() * 11);
+    }
+}
+
+#[test]
+fn service_table_short_ports_and_ingress_allocate_only_retained_cells() {
+    use rk_api_core::{LoadBalancerIngress, Service, ServicePort};
+    let mut svc = Service::default();
+    svc.spec.type_ = "LoadBalancer".into();
+    svc.spec.ports = [(80, 30080, "TCP"), (53, 0, "UDP")]
+        .into_iter()
+        .map(|(port, node_port, protocol)| ServicePort {
+            port,
+            node_port,
+            protocol: protocol.into(),
+            ..Default::default()
+        })
+        .collect();
+    svc.spec.external_ips = vec!["10.0.0.2".into(), "10.0.0.1".into()];
+    svc.status.load_balancer.ingress = ["10.0.0.2", "10.0.0.1", "10.0.0.2"]
+        .into_iter()
+        .map(|ip| LoadBalancerIngress {
+            ip: ip.into(),
+            ..Default::default()
+        })
+        .collect();
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let list = ListMeta::default();
+    let items = vec![svc; 10];
+    let (table, calls, _) =
+        measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+    let rows = table.rows.unwrap();
+    let cells = rows[0].cells.as_ref().unwrap();
+    assert_eq!(
+        cells[3].as_json(),
+        br#""10.0.0.1,10.0.0.2,10.0.0.2,10.0.0.1""#
+    );
+    assert_eq!(cells[4].as_json(), br#""80:30080/TCP,53/UDP""#);
+    assert_eq!(calls, 3 + items.len() * 8);
+}
+
+#[test]
+fn pod_table_defers_formatting_exit_codes_until_the_final_status_is_known() {
+    use rk_api_core::{Container, ContainerStateTerminated};
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let list = ListMeta::default();
+    let check = |pod: &Pod, expected: &[u8]| {
+        let items = vec![pod.clone(); 10];
+        let (table, calls, _) =
+            measure_allocs(|| rk_wire::table_for_list(&items, &list, &opts).unwrap());
+        let rows = table.rows.unwrap();
+        assert_eq!(rows[0].cells.as_ref().unwrap()[2].as_json(), expected);
+        assert_eq!(calls, 3 + items.len() * 10);
+    };
+    let mut pod = Pod::default();
+    let mut status = ContainerStatus::default();
+    status.state.terminated = Some(Box::new(ContainerStateTerminated {
+        exit_code: 137,
+        ..Default::default()
+    }));
+    pod.status.container_statuses = vec![status.clone(); 4];
+    check(&pod, br#""ExitCode:137""#);
+    status.state.terminated.as_mut().unwrap().signal = 9;
+    pod.status.container_statuses[1] = status.clone();
+    let first = pod.status.container_statuses[0]
+        .state
+        .terminated
+        .as_mut()
+        .unwrap();
+    first.exit_code = 0;
+    first.reason = "Completed".into();
+    check(&pod, br#""Signal:9""#);
+    pod.spec.init_containers.push(Container::default());
+    pod.status.init_container_statuses.push(status);
+    check(&pod, br#""Init:Signal:9""#);
+    pod.status.init_container_statuses[0].state = ContainerState::default();
+    check(&pod, br#""Init:0/1""#);
+}

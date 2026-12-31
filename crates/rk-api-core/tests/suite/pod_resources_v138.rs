@@ -488,3 +488,22 @@ fn http_probe_protocol_is_defaulted_on_pods_only() {
     let e = &p.spec.ephemeral_containers[0].ephemeral_container_common;
     assert_eq!(protocol(&e.liveness_probe), http1);
 }
+
+#[test]
+fn pod_level_defaults_include_init_container_hugepages_with_complete_cpu_and_memory() {
+    let both: List<'_> = &[("cpu", "100m"), ("memory", "100Mi")];
+    let pages: List<'_> = &[("hugepages-2Mi", "4Mi")];
+    let mut p = pod(vec![ctr("main", &[], &[])]);
+    p.spec.resources = Some(Box::new(reqs(both, both)));
+    p.spec.init_containers = vec![ctr("init", pages, pages)];
+    default_pod_level_resources(&mut p);
+    let expected: List<'_> = &[
+        ("cpu", "100m"),
+        ("memory", "100Mi"),
+        ("hugepages-2Mi", "4Mi"),
+    ];
+    assert_eq!(p.spec.resources.as_deref(), Some(&reqs(expected, expected)));
+    let once = p.clone();
+    default_pod_level_resources(&mut p);
+    assert_eq!(p, once);
+}

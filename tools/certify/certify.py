@@ -123,7 +123,11 @@ def read_e2e_members(tarball: pathlib.Path) -> dict[str, bytes]:
     except (tarfile.TarError, OSError, EOFError) as exc:
         raise CertifyError(f"cannot read results tarball {tarball}: {exc}") from None
     if set(out) != set(want.values()):
-        raise CertifyError(f"{tarball}: missing e2e report or log")
+        missing = sorted(set(want.values()) - set(out))
+        raise CertifyError(f"{tarball}: missing e2e files: {', '.join(missing)}")
+    for name, data in out.items():
+        if not data.strip():
+            raise CertifyError(f"{tarball}: empty e2e file: {name}")
     return out
 
 
@@ -326,10 +330,14 @@ def run(a: argparse.Namespace, stage: pathlib.Path) -> None:
         capture("sonobuoy", "retrieve", str(stage), "--filename", "sonobuoy-results.tar.gz", timeout=900)
         tarball = stage / "sonobuoy-results.tar.gz"
         prov["results_tarball_sha256"] = sq.sha256_file(tarball)
+        # Keep a digest even on incomplete runs. Do not stage a submission
+        # directory or emit a passing checksum file until both files exist.
+        save_json(out / "provenance.json", prov)
+        members = read_e2e_members(tarball)
         # Never publish the raw dump of namespace resources, logs, or a kubeconfig.
         sub = out / K8S_MINOR_DIR / "rustkube"
         sub.mkdir(parents=True)
-        for name, data in read_e2e_members(tarball).items():
+        for name, data in members.items():
             (sub / name).write_bytes(data)
         (sub / "PRODUCT.yaml").write_text(render_product_yaml(product))
         (sub / "README.md").write_text(render_readme(prov, plan))

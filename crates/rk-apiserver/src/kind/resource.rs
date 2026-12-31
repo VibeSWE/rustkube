@@ -140,43 +140,6 @@ fn dra_unique<K: Ord + AsRef<str>>(
     }
 }
 
-/// `validatePodResourceClaimStatuses` (`pkg/apis/core/validation/validation.go:6279`):
-/// every status entry must reference an existing `spec.resourceClaims` slot, slot
-/// names must be unique, and any present `resourceClaimName` must be a valid
-/// DNS-1123 subdomain (rejecting explicitly empty or malformed names).
-pub(super) fn validate_pod_resource_claim_statuses(
-    statuses: &[rk_api_core::PodResourceClaimStatus],
-    pod_claims: &[rk_api_core::PodResourceClaim],
-    path: &FieldPath,
-) -> ErrorList {
-    let mut errs = ErrorList::default();
-    let mut seen = BTreeSet::new();
-    for (i, status) in statuses.iter().enumerate() {
-        let idx_path = path.index(i);
-        if !pod_claims.iter().any(|c| c.name == status.name) {
-            errs.push(FieldError::invalid(
-                &idx_path.child("name"),
-                status.name.as_str(),
-                "must match the name of an entry in `spec.resourceClaims`",
-            ));
-        }
-        if !seen.insert(status.name.as_str()) {
-            errs.push(FieldError::duplicate(
-                &idx_path.child("name"),
-                status.name.as_str(),
-            ));
-        }
-        if let Some(claim_name) = status.resource_claim_name.as_deref() {
-            errs.append(invalid_each(
-                &idx_path.child("resourceClaimName"),
-                claim_name,
-                name_is_dns_subdomain(claim_name, false),
-            ));
-        }
-    }
-    errs
-}
-
 /// `validateDriverName` (`corevalidation.ValidateCSIDriverName`).
 fn dra_driver_name(name: &str, path: &FieldPath, errs: &mut ErrorList) {
     if name.is_empty() {

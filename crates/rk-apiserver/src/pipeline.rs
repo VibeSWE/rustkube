@@ -3670,9 +3670,7 @@ impl<S: KvStore> ApiPipeline<S> {
                         &mut *out,
                     );
                     Box::pin(after).await?;
-                    if mode == UpdateMode::Main {
-                        dedup_warnings.extend((ops.warnings_on_update)(&out, &old));
-                    }
+                    dedup_warnings.extend((ops.warnings_on_update)(&out, &old, mode));
                     return Ok((out, false, dedup_warnings));
                 }
                 Commit::Changed if is_put => {}

@@ -45,7 +45,7 @@
         "rustkube"
       ],
       "upstream": "kube-apiserver (--bind-address 127.0.0.1 --secure-port 6443 --service-cluster-ip-range 10.0.0.0/24) + kube-controller-manager as separate processes",
-      "here": "one `rustkube server --no-agent --bind-addr 127.0.0.1:6443 --service-cidr 10.0.0.0/24` as an ordinary user: in-process controllers AND scheduler (upstream test-cmd runs no scheduler; with no schedulable node pods stay Pending either way). Controller readiness = the default ServiceAccount exists (upstream waits for the KCM /healthz)",
+      "here": "one `rustkube server --no-agent --disable-scheduler --bind-addr 127.0.0.1:6443 --service-cidr 10.0.0.0/24` as an ordinary user: in-process controllers with scheduling disabled to match upstream test-cmd. Controller readiness = the default ServiceAccount exists (upstream waits for the KCM /healthz)",
       "why": "the single binary is the product; there is no separate controller-manager to start"
     },
     {

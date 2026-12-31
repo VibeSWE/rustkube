@@ -85,27 +85,27 @@ fn status_err(code: i32, reason: &str, message: &str) -> ControllerError {
 /// `generateScalingRules(pods, podsPeriod, percent, percentPeriod, window)`.
 fn rules(a: [i32; 5]) -> HPAScalingRules {
     let [pods, pods_period, percent, percent_period, window] = a;
-    let mut r = HPAScalingRules {
-        stabilization_window_seconds: Some(window),
-        select_policy: Some("Max".to_owned()),
-        policies: Vec::new(),
-        tolerance: None,
-    };
+    let mut policies = Vec::new();
     if pods != 0 {
-        r.policies.push(HPAScalingPolicy {
+        policies.push(HPAScalingPolicy {
             type_: "Pods".to_owned(),
             value: pods,
             period_seconds: pods_period,
         });
     }
     if percent != 0 {
-        r.policies.push(HPAScalingPolicy {
+        policies.push(HPAScalingPolicy {
             type_: "Percent".to_owned(),
             value: percent,
             period_seconds: percent_period,
         });
     }
-    r
+    HPAScalingRules {
+        stabilization_window_seconds: Some(window),
+        select_policy: Some("Max".to_owned()),
+        policies: Some(policies),
+        tolerance: None,
+    }
 }
 
 /// `generateEventsUniformDistribution`.

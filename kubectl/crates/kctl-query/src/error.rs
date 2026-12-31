@@ -29,6 +29,8 @@ pub enum QueryErrorKind {
     InvalidColumns,
     /// A node identifier was invalid for the document or list operation.
     InvalidNode,
+    /// A requested field or map key was not found when missing keys are disallowed.
+    MissingKey,
     /// A requested feature is not supported.
     Unsupported,
     /// Internal scratch state was unavailable.
@@ -50,6 +52,7 @@ impl QueryErrorKind {
             Self::InvalidSlice => "invalid array slice",
             Self::InvalidColumns => "invalid custom-columns specification",
             Self::InvalidNode => "invalid node id",
+            Self::MissingKey => "missing key",
             Self::Unsupported => "unsupported query feature",
             Self::State => "scratch state unavailable",
         }

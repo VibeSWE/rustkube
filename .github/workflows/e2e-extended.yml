@@ -42,6 +42,10 @@ on:
         description: "ginkgo --procs inside each shard ([Serial] specs always run alone)"
         type: string
         default: "4"
+      strict:
+        description: "Fail on any skipped, failed or missing RustKube spec and on missing upstream results when enabled"
+        type: boolean
+        default: false
       upstream:
         description: "Also run the same shards on upstream v1.38.0 (kind) and diff"
         type: boolean
@@ -403,6 +407,8 @@ jobs:
 
       - name: Diff
         env:
+          STRICT: ${{ inputs.strict }}
+          EXPECT_UPSTREAM: ${{ inputs.upstream }}
           NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
         run: |
           set -euo pipefail
@@ -412,7 +418,11 @@ jobs:
           # A checked-in pass list (one spec per line), once there is one, turns drops into regressions.
           extra=(); base=conformance/extended-e2e-pass.txt
           if [ -s "$base" ]; then extra=(--baseline "$base"); fi
-          rc=0  # a regression or an unmatched spec name fails the job, after the report is shown
+          if [[ "$STRICT" == true ]]; then
+            extra+=(--fail-on-incomplete --fail-on-regression)
+            if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap); fi
+          fi
+          rc=0  # Show and upload the comparison before propagating failure.
           python3 -I tools/e2e-extended/compare.py --plan dl/e2e-ext-plan/plan.json --rk rk --up up \
             --note "$NOTE" --out report "${extra[@]}" || rc=$?
           cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"

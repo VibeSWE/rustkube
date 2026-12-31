@@ -820,6 +820,47 @@ fn deployment_status_counts_are_bounded_by_replicas() {
 const TABLE: &str = "application/json;as=Table;v=v1;g=meta.k8s.io";
 
 #[test]
+fn csi_storage_capacity_table_distinguishes_unset_zero_and_canonical_quantity() {
+    let a = api();
+    let path = "/apis/storage.k8s.io/v1/namespaces/ns/csistoragecapacities";
+    let get_table = |url: &str| {
+        let (code, table) = json_of(call_raw(&a, Method::Get, url, &[], "", TABLE));
+        assert_eq!(code, 200, "{table}");
+        assert_eq!(table["kind"], "Table");
+        table
+    };
+    for (name, capacity, expected) in [
+        ("a", None, "<unset>"),
+        ("b", Some("0"), "0"),
+        ("c", Some("1.5Gi"), "1536Mi"),
+    ] {
+        let mut value = json!({
+            "apiVersion": "storage.k8s.io/v1", "kind": "CSIStorageCapacity",
+            "metadata": {"name":name}, "storageClassName":"fast",
+        });
+        if let Some(quantity) = capacity {
+            value["capacity"] = json!(quantity);
+        }
+        let (code, reply) = req(&a, Method::Post, path, value);
+        assert_eq!(code, 201, "{reply}");
+        let table = get_table(&format!("{path}/{name}"));
+        assert_eq!(table["rows"][0]["cells"], json!([name, "fast", expected]));
+    }
+    let list = get_table(path);
+    let columns = list["columnDefinitions"].as_array().unwrap();
+    assert_eq!(
+        columns
+            .iter()
+            .map(|c| c["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["Name", "StorageClassName", "Capacity"]
+    );
+    assert_eq!(columns[0]["format"], "name");
+    assert_eq!(list["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(list["rows"][2]["cells"], json!(["c", "fast", "1536Mi"]));
+}
+
+#[test]
 fn table_watch_bookmarks_keep_initial_events_end() {
     let a = api();
     assert_eq!(req(&a, Method::Post, CMS, cm("a")).0, 201);
@@ -984,4 +1025,128 @@ fn legacy_secret_string_data_is_normalized_on_read_and_patch() {
     assert_eq!(o["data"]["other"], b64("x"));
     let (_, o) = req(&a, Method::Get, path, Value::Null);
     assert_eq!(o["data"]["k"], b64("new"));
+}
+
+fn printed_table<K: rk_apiserver::ApiKind>(object: &K) -> (Vec<String>, Value) {
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let t = K::table(std::slice::from_ref(object), None, &opts).unwrap();
+    let columns = t
+        .column_definitions
+        .unwrap()
+        .into_iter()
+        .map(|c| c.name)
+        .collect();
+    let cells = t
+        .rows
+        .unwrap()
+        .pop()
+        .unwrap()
+        .cells
+        .unwrap()
+        .into_iter()
+        .map(|c| serde_json::from_slice(c.as_json()).unwrap())
+        .collect();
+    (columns, Value::Array(cells))
+}
+
+#[test]
+fn admission_tables_use_counts_kinds_and_parameter_references() {
+    use rk_api_admissionregistration::{
+        MutatingAdmissionPolicy, MutatingAdmissionPolicyBinding, MutatingWebhookConfiguration,
+        ParamKind, ParamRef, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyBinding,
+        ValidatingWebhookConfiguration,
+    };
+    let mut webhook = MutatingWebhookConfiguration::default();
+    webhook.webhooks.resize_with(2, Default::default);
+    let (columns, cells) = printed_table(&webhook);
+    assert_eq!(columns, ["Name", "Webhooks", "Age"]);
+    assert_eq!(cells, json!(["", 2, "<unknown>"]));
+    assert_eq!(
+        printed_table(&ValidatingWebhookConfiguration::default()).1[1],
+        0
+    );
+    let mut policy = ValidatingAdmissionPolicy::default();
+    policy.spec.validations.resize_with(3, Default::default);
+    policy.spec.param_kind = Some(Box::new(ParamKind {
+        api_version: "example.com/v1".into(),
+        kind: "Limit".into(),
+    }));
+    let (columns, cells) = printed_table(&policy);
+    assert_eq!(columns, ["Name", "Validations", "ParamKind", "Age"]);
+    assert_eq!(cells, json!(["", 3, "example.com/v1/Limit", "<unknown>"]));
+    let (columns, cells) = printed_table(&MutatingAdmissionPolicy::default());
+    assert_eq!(columns[1], "Mutations");
+    assert_eq!(cells[2], "<unset>");
+    let mut binding = ValidatingAdmissionPolicyBinding::default();
+    binding.spec.policy_name = "guard".into();
+    binding.spec.param_ref = Some(Box::new(ParamRef {
+        name: "limits".into(),
+        ..Default::default()
+    }));
+    let (columns, cells) = printed_table(&binding);
+    assert_eq!(columns, ["Name", "PolicyName", "ParamRef", "Age"]);
+    assert_eq!(cells[1], "guard");
+    assert_eq!(cells[2], "*/limits");
+    let mut mb = MutatingAdmissionPolicyBinding::default();
+    mb.spec.param_ref = binding.spec.param_ref;
+    mb.spec.param_ref.as_mut().unwrap().namespace = "ns".into();
+    assert_eq!(printed_table(&mb).1[2], "ns/limits");
+    let param = mb.spec.param_ref.as_mut().unwrap();
+    param.name.clear();
+    let selector = param.selector.get_or_insert_default();
+    selector.match_labels = Some([("env".into(), "dev".into())].into());
+    selector
+        .match_expressions
+        .push(rk_api_meta::LabelSelectorRequirement {
+            key: "zone".into(),
+            operator: "In".into(),
+            values: vec!["a".into(), "b".into()],
+        });
+    assert_eq!(
+        printed_table(&mb).1[2],
+        "&LabelSelector{MatchLabels:map[string]string{env: dev,},MatchExpressions:[]LabelSelectorRequirement{LabelSelectorRequirement{Key:zone,Operator:In,Values:[a b],},},}"
+    );
+}
+
+#[test]
+fn resource_and_migration_tables_select_driver_pool_and_last_true_condition() {
+    use rk_api_resource::{ResourceClaimTemplate, ResourceSlice};
+    use rk_api_storagemigration::StorageVersionMigration;
+    let mut template = ResourceClaimTemplate::default();
+    template.metadata.creation_timestamp = rk_api_meta::Time::from_unix_seconds(65);
+    let (columns, cells) = printed_table(&template);
+    assert_eq!(columns, ["Name", "Age"]);
+    assert_eq!(cells[1], "60s");
+    let mut slice = ResourceSlice::default();
+    slice.spec.driver = "test.io".into();
+    slice.spec.pool.name = "pool-a".into();
+    let (columns, cells) = printed_table(&slice);
+    assert_eq!(columns, ["Name", "Node", "Driver", "Pool", "Age"]);
+    assert_eq!(cells, json!(["", "", "test.io", "pool-a", "<unknown>"]));
+    slice.spec.node_name = Some("node-a".into());
+    assert_eq!(printed_table(&slice).1[1], "node-a");
+    let mut migration = StorageVersionMigration::default();
+    migration.spec.resource.resource = "pods".into();
+    let (columns, cells) = printed_table(&migration);
+    assert_eq!(columns, ["Name", "Resource", "Status"]);
+    assert_eq!(cells, json!(["", "pods", "Unknown"]));
+    migration.spec.resource.resource = "deployments".into();
+    migration.spec.resource.group = "apps".into();
+    for (kind, status) in [
+        ("Running", "True"),
+        ("Succeeded", "True"),
+        ("Failed", "False"),
+        ("Other", "True"),
+    ] {
+        migration.status.conditions.push(rk_api_meta::Condition {
+            type_: kind.into(),
+            status: status.into(),
+            ..Default::default()
+        });
+    }
+    assert_eq!(
+        printed_table(&migration).1,
+        json!(["", "deployments.apps", "Succeeded"])
+    );
 }

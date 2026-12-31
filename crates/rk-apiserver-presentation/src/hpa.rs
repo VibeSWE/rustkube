@@ -322,17 +322,15 @@ fn rules_internal(r: Option<&v2::HPAScalingRules>) -> String {
         return "null".to_owned();
     };
     let null = || "null".to_owned();
-    let policies = if r.policies.is_empty() {
-        null()
-    } else {
-        array(r.policies.iter().map(|p| {
+    let policies = r.policies.as_ref().map_or_else(null, |policies| {
+        array(policies.iter().map(|p| {
             let mut o = Obj::new();
             o.str("Type", &p.type_)
                 .raw("Value", &p.value.to_string())
                 .raw("PeriodSeconds", &p.period_seconds.to_string());
             o.finish()
         }))
-    };
+    });
     let mut o = Obj::new();
     o.raw(
         "StabilizationWindowSeconds",
@@ -706,19 +704,20 @@ fn metric_status_v2(m: Rd<'_>) -> v2::MetricStatus {
 
 fn rules_v2(o: Rd<'_>) -> Box<v2::HPAScalingRules> {
     let policies = match o.get("Policies") {
-        None => Vec::new(),
-        Some(Value::Array(ps)) => ps
-            .iter()
-            .map(|p| {
-                let p = Rd::of(p, o.bad);
-                v2::HPAScalingPolicy {
-                    type_: p.str("Type"),
-                    value: p.i32("Value").unwrap_or(0),
-                    period_seconds: p.i32("PeriodSeconds").unwrap_or(0),
-                }
-            })
-            .collect(),
-        Some(_) => o.fail().unwrap_or_default(),
+        None => None,
+        Some(Value::Array(ps)) => Some(
+            ps.iter()
+                .map(|p| {
+                    let p = Rd::of(p, o.bad);
+                    v2::HPAScalingPolicy {
+                        type_: p.str("Type"),
+                        value: p.i32("Value").unwrap_or(0),
+                        period_seconds: p.i32("PeriodSeconds").unwrap_or(0),
+                    }
+                })
+                .collect(),
+        ),
+        Some(_) => o.fail(),
     };
     Box::new(v2::HPAScalingRules {
         stabilization_window_seconds: o.i32("StabilizationWindowSeconds"),
@@ -763,14 +762,16 @@ fn parse_list<T>(
     (!bad.get()).then_some(out)
 }
 
-/// `Convert_v1_HorizontalPodAutoscaler_To_autoscaling_HorizontalPodAutoscaler`.
-pub fn v1_to_v2(hpa: &HpaV1) -> v2::HorizontalPodAutoscaler {
-    let mut metadata = hpa.metadata.clone();
-    let annotations: BTreeMap<String, String> = metadata.annotations.take().unwrap_or_default();
+/// Decode only the metric fields needed by both API conversion and Table
+/// output. A malformed annotation is ignored as a whole in both paths.
+pub(crate) fn metrics_from_v1(
+    hpa: &HpaV1,
+    annotations: &BTreeMap<String, String>,
+) -> (Vec<v2::MetricSpec>, Option<Vec<v2::MetricStatus>>) {
     // The annotation metrics come first and the CPU target last
     // (`outMetrics[len(otherMetrics)] = out.Spec.Metrics[0]`).
     let mut metrics =
-        parse_list(&annotations, METRIC_SPECS_ANNOTATION, metric_spec_v2).unwrap_or_default();
+        parse_list(annotations, METRIC_SPECS_ANNOTATION, metric_spec_v2).unwrap_or_default();
     if let Some(cpu) = hpa.spec.target_cpu_utilization_percentage {
         metrics.push(cpu_utilization_metric(cpu));
     }
@@ -778,23 +779,9 @@ pub fn v1_to_v2(hpa: &HpaV1) -> v2::HorizontalPodAutoscaler {
     if metrics.is_empty() {
         metrics.push(cpu_utilization_metric(DEFAULT_CPU_UTILIZATION));
     }
-    let behavior = annotations
-        .get(BEHAVIOR_ANNOTATION)
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-        .and_then(|parsed| {
-            let bad = Cell::new(false);
-            let o = Rd::of(&parsed, &bad);
-            let behavior = v2::HorizontalPodAutoscalerBehavior {
-                scale_up: o.obj("ScaleUp").map(rules_v2),
-                scale_down: o.obj("ScaleDown").map(rules_v2),
-            };
-            // `behavior != (autoscaling.HorizontalPodAutoscalerBehavior{})`.
-            (!bad.get() && (behavior.scale_up.is_some() || behavior.scale_down.is_some()))
-                .then(|| Box::new(behavior))
-        });
     // The annotation has more information than the v1 status field.
     let current_metrics =
-        match parse_list(&annotations, METRIC_STATUSES_ANNOTATION, metric_status_v2) {
+        match parse_list(annotations, METRIC_STATUSES_ANNOTATION, metric_status_v2) {
             Some(current) => Some(current),
             None => hpa.status.current_cpu_utilization_percentage.map(|cpu| {
                 vec![v2::MetricStatus {
@@ -811,6 +798,28 @@ pub fn v1_to_v2(hpa: &HpaV1) -> v2::HorizontalPodAutoscaler {
             }),
         }
         .filter(|current| !current.is_empty());
+    (metrics, current_metrics)
+}
+
+/// `Convert_v1_HorizontalPodAutoscaler_To_autoscaling_HorizontalPodAutoscaler`.
+pub fn v1_to_v2(hpa: &HpaV1) -> v2::HorizontalPodAutoscaler {
+    let mut metadata = hpa.metadata.clone();
+    let annotations: BTreeMap<String, String> = metadata.annotations.take().unwrap_or_default();
+    let (metrics, current_metrics) = metrics_from_v1(hpa, &annotations);
+    let behavior = annotations
+        .get(BEHAVIOR_ANNOTATION)
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|parsed| {
+            let bad = Cell::new(false);
+            let o = Rd::of(&parsed, &bad);
+            let behavior = v2::HorizontalPodAutoscalerBehavior {
+                scale_up: o.obj("ScaleUp").map(rules_v2),
+                scale_down: o.obj("ScaleDown").map(rules_v2),
+            };
+            // `behavior != (autoscaling.HorizontalPodAutoscalerBehavior{})`.
+            (!bad.get() && (behavior.scale_up.is_some() || behavior.scale_down.is_some()))
+                .then(|| Box::new(behavior))
+        });
     let conditions = parse_list(&annotations, CONDITIONS_ANNOTATION, |c| {
         v2::HorizontalPodAutoscalerCondition {
             type_: c.str("type"),
@@ -913,11 +922,11 @@ mod tests {
             scale_up: Some(Box::new(v2::HPAScalingRules {
                 stabilization_window_seconds: Some(0),
                 select_policy: Some("Max".to_owned()),
-                policies: vec![v2::HPAScalingPolicy {
+                policies: Some(vec![v2::HPAScalingPolicy {
                     type_: "Pods".to_owned(),
                     value: 4,
                     period_seconds: 15,
-                }],
+                }]),
                 tolerance: q("50m"),
             })),
             scale_down: None,
@@ -975,6 +984,22 @@ mod tests {
             r#"[{"type":"AbleToScale","status":"True","lastTransitionTime":"2023-11-14T22:13:20Z","reason":"ReadyForNewScale","message":"recommended size matches current size"}]"#
         );
         assert_eq!(v1_to_v2(&v1), hpa);
+    }
+
+    #[test]
+    fn behavior_annotation_preserves_null_and_empty_policies() {
+        for (policies, json) in [(None, "null"), (Some(Vec::new()), "[]")] {
+            let mut hpa = sample_v2();
+            let behavior = hpa.spec.behavior.as_mut().unwrap();
+            behavior.scale_up.as_mut().unwrap().policies = policies;
+            let v1 = v2_to_v1(&hpa);
+            let annotation = &v1.metadata.annotations.as_ref().unwrap()[BEHAVIOR_ANNOTATION];
+            assert!(
+                annotation.contains(&format!(r#""Policies":{json}"#)),
+                "{annotation}"
+            );
+            assert_eq!(v1_to_v2(&v1), hpa);
+        }
     }
 
     /// `TestHorizontalPodAutoscalerAnnotations`-style rows: a plain v1 HPA

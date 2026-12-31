@@ -14,12 +14,13 @@ use rk_api_meta::validation::{
 };
 
 use super::resources::{
-    is_huge_page, is_native_resource, validate_container_resource_name, validate_resource_name,
+    is_huge_page, is_native_resource, validate_container_resource_name, validate_quantity_at,
+    validate_resource_name,
 };
 use super::{MAX_SECRET_SIZE, validate_non_special_ip, validate_protocol};
 use crate::core_v1::{
-    Binding, ConfigMap, EndpointAddress, EndpointPort, Endpoints, LimitRange, Namespace, Node,
-    Secret, ServiceAccount, Taint, Toleration,
+    Binding, ConfigMap, EndpointAddress, EndpointPort, EndpointSubset, Endpoints, LimitRange,
+    Namespace, Node, Secret, ServiceAccount, Taint, Toleration,
 };
 use crate::resource::is_limit_only_resource;
 
@@ -28,11 +29,6 @@ const IMMUTABLE_WHEN_SET: &str = "field is immutable when `immutable` is set";
 
 fn metadata_path() -> FieldPath {
     FieldPath::new("metadata")
-}
-
-/// Go `%q` for the ASCII strings these values hold.
-fn go_quote(s: &str) -> String {
-    format!("{s:?}")
 }
 
 // ---------------------------------------------------------------------------
@@ -50,21 +46,6 @@ pub fn validate_taint_effect(effect: &str, allow_empty: bool, path: &FieldPath) 
     } else {
         FieldError::not_supported(path, effect, &TAINT_EFFECTS).into()
     }
-}
-
-/// `%#v` of a `core.Toleration` (a set `tolerationSeconds` pointer has no
-/// stable rendering, so the value is omitted then).
-fn toleration_go_syntax(t: &Toleration) -> BadValue {
-    if t.toleration_seconds.is_some() {
-        return BadValue::Omitted;
-    }
-    BadValue::GoSyntax(format!(
-        "core.Toleration{{Key:{}, Operator:{}, Value:{}, Effect:{}, TolerationSeconds:(*int64)(nil)}}",
-        go_quote(&t.key),
-        go_quote(&t.operator),
-        go_quote(&t.value),
-        go_quote(&t.effect)
-    ))
 }
 
 fn validate_toleration(t: &Toleration, path: &FieldPath) -> ErrorList {
@@ -88,20 +69,28 @@ fn validate_toleration(t: &Toleration, path: &FieldPath) -> ErrorList {
         ));
     }
     match t.operator.as_str() {
-        "Equal" | "" => errs.append(invalid_each(
-            &op_path,
-            &t.value,
-            is_valid_label_value(&t.value),
-        )),
+        "Equal" | "" => {
+            let messages = is_valid_label_value(&t.value);
+            if !messages.is_empty() {
+                errs.push(FieldError::invalid(&op_path, &t.value, messages.join(";")));
+            }
+        }
         "Exists" => {
             if !t.value.is_empty() {
                 errs.push(FieldError::invalid(
                     &op_path,
-                    toleration_go_syntax(t),
+                    &t.value,
                     "value must be empty when `operator` is 'Exists'",
                 ));
             }
         }
+        // With TaintTolerationComparisonOperators disabled, upstream still
+        // lists both recognized comparison operators for this specific error.
+        "Lt" | "Gt" => errs.push(FieldError::not_supported(
+            &op_path,
+            &t.operator,
+            &["Equal", "Exists", "Lt", "Gt"],
+        )),
         other => errs.push(FieldError::not_supported(
             &op_path,
             other,
@@ -128,16 +117,20 @@ pub fn validate_tolerations(tolerations: &[Toleration], path: &FieldPath) -> Err
     errs
 }
 
-/// `%#v` of a `core.Taint` (value omitted when `timeAdded` is set).
-fn taint_go_syntax(t: &Taint) -> BadValue {
-    if t.time_added.is_some() {
-        return BadValue::Omitted;
-    }
+/// ErrorBody uses JSON for the internal, untagged core.Taint.
+#[cold]
+#[inline(never)]
+fn taint_bad_value(t: &Taint) -> BadValue {
+    let mut time = Vec::with_capacity(22);
+    t.time_added
+        .unwrap_or(rk_api_meta::Time::ZERO)
+        .write_json(&mut time);
     BadValue::GoSyntax(format!(
-        "core.Taint{{Key:{}, Value:{}, Effect:{}, TimeAdded:(*v1.Time)(nil)}}",
-        go_quote(&t.key),
-        go_quote(&t.value),
-        go_quote(&t.effect)
+        "{{\"Key\":{},\"Value\":{},\"Effect\":{},\"TimeAdded\":{}}}",
+        json_quote(&t.key),
+        json_quote(&t.value),
+        json_quote(&t.effect),
+        String::from_utf8_lossy(&time),
     ))
 }
 
@@ -158,7 +151,7 @@ fn validate_node_taints(taints: &[Taint], path: &FieldPath) -> ErrorList {
         }
         errs.append(validate_taint_effect(&t.effect, false, &ip.child("effect")));
         if !seen.insert((t.effect.as_str(), t.key.as_str())) {
-            let mut dup = FieldError::duplicate(&ip, taint_go_syntax(t));
+            let mut dup = FieldError::duplicate(&ip, taint_bad_value(t));
             "taints must be unique by key and effect pair".clone_into(&mut dup.detail);
             errs.push(dup);
         }
@@ -278,39 +271,32 @@ const SECRET_REDACTED: &str = "<secret contents redacted>";
 /// payload that is not a JSON object (`null` decodes into a nil map and is
 /// accepted, like upstream). Returns `None` when the payload is accepted.
 ///
-/// Well-formedness uses [`rk_api_meta::is_valid_json_utf8`]; the detail
-/// reproduces Go's message for empty input, a bad first byte and the
-/// non-object value kinds, and is `invalid JSON` otherwise.
+/// Like Go, stray non-UTF-8 bytes inside strings are accepted, and a number
+/// outside the finite `float64` range is rejected.
 fn docker_config_json_error(raw: &[u8]) -> Option<String> {
-    const MAP: &str = "Go value of type map[string]interface {}";
+    let parsed = rk_api_meta::validate_json_any(raw);
     let first = raw
         .iter()
-        .copied()
         .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'));
-    if !rk_api_meta::is_valid_json_utf8(raw) {
-        let starts_value = |c: u8| {
-            matches!(
-                c,
-                b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
-            )
-        };
-        return Some(match first {
-            None => "unexpected end of JSON input".to_owned(),
-            Some(c) if !starts_value(c) && c.is_ascii_graphic() && c != b'\'' => format!(
-                "invalid character '{}' looking for beginning of value",
-                char::from(c)
-            ),
-            Some(_) => "invalid JSON".to_owned(),
-        });
-    }
     let kind = match first {
-        Some(b'{' | b'n') | None => return None,
+        // Avoid echoing the literal number from a float overflow in a Secret.
+        Some(b'{') if parsed.is_err() && rk_api_meta::is_valid_json(raw) => {
+            return Some("json: cannot unmarshal number into Go value of type float64".to_owned());
+        }
+        Some(b'{' | b'n') | None => return parsed.err(),
         Some(b'[') => "array",
         Some(b'"') => "string",
         Some(b't' | b'f') => "bool",
         Some(_) => "number",
     };
-    Some(format!("json: cannot unmarshal {kind} into {MAP}"))
+    // Go reports syntax errors first, then the top-level kind; it never
+    // converts the numbers of a value it cannot store in the map.
+    match parsed {
+        Err(syntax) if !rk_api_meta::is_valid_json(raw) => Some(syntax),
+        _ => Some(format!(
+            "json: cannot unmarshal {kind} into Go value of type map[string]interface {{}}"
+        )),
+    }
 }
 
 /// `.dockercfg` / `.dockerconfigjson`: the key is required and its payload
@@ -531,11 +517,66 @@ fn validate_pod_preemption_policy(new: &Node, old: Option<&Node>) -> ErrorList {
     errs
 }
 
-/// `ValidateNode`: DNS-subdomain name, cluster-scoped, taints (reported
-/// under `metadata.taints`, like upstream), `podCIDRs` and
-/// `podPreemptionPolicy`.
-///
-/// Deviation: node status resource lists are not validated here.
+/// `ValidateNodeResources` uses child paths even for resource names
+/// containing a slash. Capacity and allocatable are independently optional.
+fn validate_node_resources(node: &Node, errs: &mut ErrorList) {
+    for (field, resources) in [
+        ("status.capacity", &node.status.capacity),
+        ("status.allocatable", &node.status.allocatable),
+    ] {
+        for (name, value) in resources.iter().flatten() {
+            errs.append(validate_quantity_at(name, value, || {
+                FieldPath::new(field).child(name)
+            }));
+        }
+    }
+}
+
+/// `nodeDeclaredFeatureRegexp`: upper-case first letter, then optional
+/// slash-separated segments starting with a letter of either case.
+fn valid_declared_feature(name: &str) -> bool {
+    name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+        && name.split('/').all(|segment| {
+            let mut bytes = segment.bytes();
+            bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+                && bytes.all(|b| b.is_ascii_alphanumeric())
+        })
+}
+
+fn validate_declared_features(features: &[String], errs: &mut ErrorList) {
+    let path = |i| FieldPath::new("status.declaredFeatures").index(i);
+    for (i, name) in features.iter().enumerate() {
+        let detail = if name.len() > 253 {
+            Some("must be no more than 253 characters")
+        } else if !valid_declared_feature(name) {
+            Some(
+                "must start with an UpperCamelCase segment, with subsequent segments separated by '/' (e.g., MyFeature or MyFeature/mySubFeature), and contain only alphanumeric characters and slashes",
+            )
+        } else {
+            None
+        };
+        if let Some(message) = detail {
+            errs.push(FieldError::invalid(
+                &path(i),
+                name,
+                format!("invalid feature name {name:?}: {message}"),
+            ));
+        }
+        if let Some(next) = features.get(i + 1) {
+            match name.cmp(next) {
+                std::cmp::Ordering::Equal => errs.push(FieldError::duplicate(&path(i + 1), next)),
+                std::cmp::Ordering::Greater => errs.push(FieldError::invalid(
+                    &path(i + 1),
+                    next,
+                    "list must be sorted alphabetically",
+                )),
+                std::cmp::Ordering::Less => {}
+            }
+        }
+    }
+}
+
+/// `ValidateNode`: initial node registration may include status.
 #[must_use]
 pub fn validate_node(node: &Node) -> ErrorList {
     let mut errs = validate_node_base(node);
@@ -549,6 +590,22 @@ fn validate_node_base(node: &Node) -> ErrorList {
     if !node.spec.taints.is_empty() {
         errs.append(validate_node_taints(&node.spec.taints, &mp.child("taints")));
     }
+    validate_node_resources(node, &mut errs);
+    if let Some(capacity) = node
+        .status
+        .node_info
+        .swap
+        .as_deref()
+        .and_then(|s| s.capacity)
+        .filter(|v| *v <= 0)
+    {
+        errs.push(FieldError::invalid(
+            &mp.child("nodeSwapStatus").child("capacity"),
+            capacity,
+            "must be greater than zero",
+        ));
+    }
+    validate_declared_features(&node.status.declared_features, &mut errs);
     if !node.spec.pod_cidrs.is_empty() {
         errs.append(validate_pod_cidrs(&node.spec.pod_cidrs));
     }
@@ -560,16 +617,22 @@ fn validate_node_base(node: &Node) -> ErrorList {
 /// status addresses, taints).
 #[must_use]
 pub fn validate_node_update(new: &Node, old: &Node) -> ErrorList {
+    let mut errs = validate_node_base(new);
+    errs.append(validate_pod_preemption_policy(new, Some(old)));
+    errs.append(validate_node_status_update(new, old));
+    errs
+}
+
+/// Upstream `ValidateNodeUpdate` runs by itself on the status subresource.
+/// Ordinary updates also run `ValidateNode` before this second pass.
+#[must_use]
+pub fn validate_node_status_update(new: &Node, old: &Node) -> ErrorList {
     const CIDR_MSG: &str = "node updates may not change podCIDR except from \"\" to valid";
     let mp = metadata_path();
     let sp = FieldPath::new("spec");
-    let mut errs = validate_node_base(new);
-    errs.append(validate_pod_preemption_policy(new, Some(old)));
-    errs.append(validate_object_meta_update(
-        &new.metadata,
-        &old.metadata,
-        &mp,
-    ));
+    let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &mp);
+    validate_node_resources(new, &mut errs);
+    validate_declared_features(&new.status.declared_features, &mut errs);
     let mut seen = Vec::new();
     let ap = FieldPath::new("status").child("addresses");
     for (i, a) in new.status.addresses.iter().enumerate() {
@@ -671,10 +734,25 @@ fn validate_endpoint_port(p: &EndpointPort, require_name: bool, path: &FieldPath
 /// non-special IPs and valid ports (named when there are several).
 #[must_use]
 pub fn validate_endpoints(ep: &Endpoints) -> ErrorList {
+    validate_endpoints_with_old(ep, None)
+}
+
+fn validate_endpoints_with_old(ep: &Endpoints, old: Option<&Endpoints>) -> ErrorList {
     let mut errs =
         validate_object_meta(&ep.metadata, true, name_is_dns_subdomain, &metadata_path());
+    let subset_errs = validate_endpoint_subsets(&ep.subsets);
+    // Compare large subsets only on failure. Kubernetes permits a metadata
+    // update to retain legacy data that today's validator would reject.
+    if !subset_errs.is_empty() && old.is_none_or(|old| old.subsets != ep.subsets) {
+        errs.append(subset_errs);
+    }
+    errs
+}
+
+fn validate_endpoint_subsets(subsets: &[EndpointSubset]) -> ErrorList {
+    let mut errs = ErrorList::new();
     let path = FieldPath::new("subsets");
-    for (i, ss) in ep.subsets.iter().enumerate() {
+    for (i, ss) in subsets.iter().enumerate() {
         let ip = path.index(i);
         if ss.addresses.is_empty() && ss.not_ready_addresses.is_empty() {
             errs.push(FieldError::required(
@@ -706,12 +784,11 @@ pub fn validate_endpoints(ep: &Endpoints) -> ErrorList {
     errs
 }
 
-/// Strategy-level endpoints update: metadata update rules plus
-/// [`validate_endpoints`] of the new object.
+/// Validate metadata on every update and grandfather unchanged legacy subsets.
 #[must_use]
 pub fn validate_endpoints_update(new: &Endpoints, old: &Endpoints) -> ErrorList {
     let mut errs = validate_object_meta_update(&new.metadata, &old.metadata, &metadata_path());
-    errs.append(validate_endpoints(new));
+    errs.append(validate_endpoints_with_old(new, Some(old)));
     errs
 }
 
@@ -834,6 +911,18 @@ fn collect_limit_range_keys<'a>(
     }
 }
 
+/// What `Quantity.Value()` and `Quantity.MilliValue()` return for `scaled`, the
+/// checked form of either: a value outside `int64` saturates towards its sign.
+fn saturated(q: &Quantity, scaled: Option<i64>) -> i64 {
+    scaled.unwrap_or_else(|| {
+        if *q < Quantity::default() {
+            i64::MIN
+        } else {
+            i64::MAX
+        }
+    })
+}
+
 /// Enforces `maxLimitRequestRatio` >= 1 and `<= max/min` for resource `k`.
 #[allow(clippy::cast_precision_loss)]
 fn validate_limit_range_ratio(
@@ -855,34 +944,33 @@ fn validate_limit_range_ratio(
     let (Some(mn), Some(mx)) = (min_q, max_q) else {
         return;
     };
+    let (r, min_i, max_i) = (
+        saturated(ratio, ratio.as_bytes_i64()),
+        saturated(mn, mn.as_bytes_i64()),
+        saturated(mx, mx.as_bytes_i64()),
+    );
     let (ratio_val, min_val, max_val) =
-        match (ratio.as_bytes_i64(), mn.as_bytes_i64(), mx.as_bytes_i64()) {
-            (Some(r), Some(min_i), Some(max_i))
-                if r < MAX_MILLI_VALUE && min_i < MAX_MILLI_VALUE && max_i < MAX_MILLI_VALUE =>
-            {
-                (
-                    ratio
-                        .as_milli_i64()
-                        .map_or(r as f64, |m| (m as f64) / 1000.0),
-                    mn.as_milli_i64().unwrap_or(min_i) as f64,
-                    mx.as_milli_i64().unwrap_or(max_i) as f64,
-                )
-            }
-            (r, min_i, max_i) => (
-                r.unwrap_or(i64::MAX) as f64,
-                min_i.unwrap_or(i64::MAX) as f64,
-                max_i.unwrap_or(i64::MAX) as f64,
-            ),
+        if r < MAX_MILLI_VALUE && min_i < MAX_MILLI_VALUE && max_i < MAX_MILLI_VALUE {
+            (
+                saturated(ratio, ratio.as_milli_i64()) as f64 / 1000.0,
+                saturated(mn, mn.as_milli_i64()) as f64,
+                saturated(mx, mx.as_milli_i64()) as f64,
+            )
+        } else {
+            (r as f64, min_i as f64, max_i as f64)
         };
     let max_ratio_limit = max_val / min_val;
     if ratio_val > max_ratio_limit {
+        // Go's `%f` spells the one infinity that gets here (`min` 0) `-Inf`.
+        let limit = if max_ratio_limit.is_infinite() {
+            "-Inf".to_owned()
+        } else {
+            format!("{max_ratio_limit:.6}")
+        };
         errs.push(FieldError::invalid(
             &idx_path.child("maxLimitRequestRatio").key(k),
             ratio.as_str(),
-            format!(
-                "ratio {} is greater than max/min = {max_ratio_limit:.6}",
-                ratio.as_str()
-            ),
+            format!("ratio {} is greater than max/min = {limit}", ratio.as_str()),
         ));
     }
 }
@@ -1096,7 +1184,8 @@ fn validate_limit_range_item(
     }
 }
 
-/// `ValidateLimitRange`: mirrors upstream `pkg/apis/core/validation/validation.go:7948-8074`.
+/// `ValidateLimitRange`: mirrors upstream `pkg/apis/core/validation/validation.go:8492-8610`
+/// (v1.38.0).
 #[must_use]
 pub fn validate_limit_range(lr: &LimitRange) -> ErrorList {
     let mut errs =

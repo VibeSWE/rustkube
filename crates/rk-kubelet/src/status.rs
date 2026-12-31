@@ -1911,17 +1911,7 @@ struct LastWritten {
     status: Arc<v1::PodStatus>,
 }
 
-/// Upstream `AllContainersCouldRestart` (`pkg/api/v1/pod/util.go:494-513`).
-pub(crate) fn all_containers_could_restart(spec: &v1::PodSpec) -> bool {
-    spec.init_containers
-        .iter()
-        .chain(spec.containers.as_deref().unwrap_or_default())
-        .any(|c| {
-            c.restart_policy_rules
-                .iter()
-                .any(|r| r.action == "RestartAllContainers")
-        })
-}
+pub(crate) use rk_api_core::restart::all_containers_could_restart;
 
 /// F-330 r4 (R3-6): upstream `checkContainerStateTransition`
 /// (`status/status_manager.go:850-927`, applied by `updateStatusInternal`

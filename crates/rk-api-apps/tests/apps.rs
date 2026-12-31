@@ -601,6 +601,73 @@ fn stateful_set_update_strategy_boundaries() {
     );
 }
 
+/// `getPercentValue` / `IntOrString.IntValue` keep the value `strconv.Atoi`
+/// clamps to on overflow, so an oversized percentage is more than 100%, not 0.
+#[test]
+fn oversized_percentages_are_clamped_not_zero() {
+    const HUGE: &str = "99999999999999999999%";
+    let bodies = |errs: &ErrorList, field: &str| -> Vec<String> {
+        assert!(errs.iter().all(|e| e.field == field), "{errs}");
+        errs.iter().map(FieldError::body).collect()
+    };
+    let too_big = format!("Invalid value: \"{HUGE}\": must not be greater than 100%");
+
+    let rolling = |max_unavailable: &str, max_surge: IntOrString| {
+        let mut d = deployment();
+        d.spec.strategy.rolling_update = Some(Box::new(RollingUpdateDeployment {
+            max_unavailable: Some(IntOrString::from(max_unavailable)),
+            max_surge: Some(max_surge),
+        }));
+        d
+    };
+    let mu = "spec.strategy.rollingUpdate.maxUnavailable";
+    for surge in [0, 1] {
+        let bad = rolling(HUGE, IntOrString::from(surge));
+        let want = std::slice::from_ref(&too_big);
+        assert_eq!(bodies(&validate_deployment(&bad), mu), want);
+        assert_eq!(
+            bodies(&validate_deployment_update(&bad, &deployment()), mu),
+            want
+        );
+    }
+    // `maxSurge` has no upper bound, and a clamped one is not 0.
+    let errs = validate_deployment(&rolling("0%", IntOrString::from(HUGE)));
+    assert!(errs.is_empty(), "{errs}");
+    // Without `%` only the format is wrong: the clamped integer is not 0.
+    let errs = validate_deployment(&rolling("99999999999999999999", IntOrString::from(0)));
+    assert_only(&errs, T::Invalid, mu);
+    assert_eq!(errs.len(), 1, "{errs}");
+
+    // DaemonSets cap both percentages. The other field is zero, so only
+    // the upper-bound violation should be reported.
+    for (unavailable, surge, field) in [
+        (
+            HUGE,
+            "0%",
+            "spec.updateStrategy.rollingUpdate.maxUnavailable",
+        ),
+        ("0%", HUGE, "spec.updateStrategy.rollingUpdate.maxSurge"),
+    ] {
+        let mut ds = daemon_set();
+        ds.spec.update_strategy.rolling_update = Some(Box::new(RollingUpdateDaemonSet {
+            max_unavailable: Some(IntOrString::from(unavailable)),
+            max_surge: Some(IntOrString::from(surge)),
+        }));
+        assert_eq!(
+            bodies(&validate_daemon_set(&ds), field),
+            std::slice::from_ref(&too_big)
+        );
+    }
+
+    let mut ss = stateful_set();
+    ss.spec.update_strategy.rolling_update = Some(Box::new(RollingUpdateStatefulSetStrategy {
+        partition: Some(0),
+        max_unavailable: Some(IntOrString::from(HUGE)),
+    }));
+    let mu = "spec.updateStrategy.rollingUpdate.maxUnavailable";
+    assert_eq!(bodies(&validate_stateful_set(&ss), mu), [too_big]);
+}
+
 #[test]
 fn stateful_set_update_immutability() {
     const NULL: &str = "Invalid value: null: field is immutable";

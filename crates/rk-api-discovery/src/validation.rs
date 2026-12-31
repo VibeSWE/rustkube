@@ -1,9 +1,11 @@
 //! `discovery.k8s.io/v1` validation: port of
-//! `k8s.io/kubernetes/pkg/apis/discovery/validation` (Kubernetes v1.37.3)
-//! for `EndpointSlice`.
+//! `k8s.io/kubernetes/pkg/apis/discovery/validation` (Kubernetes v1.38.0)
+//! for `EndpointSlice`, followed by the declarative rules of
+//! `pkg/apis/discovery/v1/zz_generated.validations.go`.
 
 use std::net::IpAddr;
 
+use rk_api_core::semantic_eq;
 use rk_api_core::validation::validate_non_special_ip;
 
 use crate::discovery_v1::{Endpoint, EndpointHints, EndpointPort, EndpointSlice};
@@ -134,14 +136,6 @@ fn validate_endpoint(ep: &Endpoint, address_type: &str, path: &FieldPath) -> Err
     let mut errs = ErrorList::new();
     let ap = path.child("addresses");
     let addresses = ep.addresses.as_deref().unwrap_or_default();
-    // Declarative `+k8s:required` (validate.RequiredSlice: no detail) takes
-    // over the handwritten "must contain at least 1 address"
-    // (MarkCoveredByDeclarative, validation.go:106).
-    if addresses.is_empty() {
-        errs.push(FieldError::required(&ap, ""));
-    } else if addresses.len() > MAX_ADDRESSES {
-        errs.push(too_many(&ap, addresses.len(), MAX_ADDRESSES));
-    }
     for (i, a) in addresses.iter().enumerate() {
         errs.append(validate_address(address_type, a, &ap, i));
     }
@@ -163,7 +157,7 @@ fn validate_endpoint(ep: &Endpoint, address_type: &str, path: &FieldPath) -> Err
     if topo.is_some_and(|t| t.contains_key(ZONE)) {
         errs.push(FieldError::internal(
             &tp.key(ZONE),
-            "must be specified in `zone` field",
+            "reserved key was not removed in conversion",
         ));
     }
     if let Some(h) = ep.hostname.as_deref() {
@@ -200,10 +194,7 @@ fn validate_port(
         }
         Some(_) => {}
     }
-    if let Some(port) = p.port {
-        let v = i64::from(port);
-        errs.append(invalid_each(&path.child("port"), v, is_valid_port_num(v)));
-    }
+    // `port` is not range-checked: `validatePorts` never looks at it.
     if let Some(ap) = p.app_protocol.as_deref() {
         errs.append(validate_qualified_name(ap, &path.child("appProtocol")));
     }
@@ -223,25 +214,49 @@ fn validate_ports(ports: &[EndpointPort]) -> ErrorList {
     errs
 }
 
-/// `ValidateEndpointSlice(new, old)`: namespaced DNS-subdomain name;
-/// supported `addressType`; at most 20000 uniquely named ports; at most
-/// 1000 endpoints of 1..=100 addresses valid for the address type. On
-/// update, endpoint errors are dropped when `endpoints` is unchanged
-/// (older releases accepted that data).
-fn validate_endpoint_slice_impl(s: &EndpointSlice, old: Option<&EndpointSlice>) -> ErrorList {
+/// Handwritten `ValidateEndpointSlice(new, old)`: namespaced DNS-subdomain
+/// name; at most 20000 uniquely named ports; at most 1000 endpoints whose
+/// addresses are valid for the address type. On update, endpoint errors are
+/// dropped when `endpoints` is unchanged (older releases accepted that data).
+fn validate_handwritten(s: &EndpointSlice, endpoints_unchanged: bool) -> ErrorList {
     let mut errs = validate_object_meta(
         &s.metadata,
         true,
         name_is_dns_subdomain,
         &FieldPath::new("metadata"),
     );
-    // Declarative validation (pkg/apis/discovery/v1/
-    // zz_generated.validations.go `Validate_EndpointSlice`): an unchanged
-    // `addressType` is not revalidated on update, and a changed one stops at
-    // `Immutable` (short-circuit; [`validate_endpoint_slice_update`]).
-    let at = FieldPath::new("addressType");
-    let unchanged_type = old.is_some_and(|o| o.address_type == s.address_type);
-    if !unchanged_type {
+    errs.append(validate_ports(s.ports.as_deref().unwrap_or_default()));
+    if endpoints_unchanged {
+        return errs;
+    }
+    let endpoints = s.endpoints.as_deref().unwrap_or_default();
+    let ep = FieldPath::new("endpoints");
+    if endpoints.len() > MAX_ENDPOINTS {
+        errs.push(too_many(&ep, endpoints.len(), MAX_ENDPOINTS));
+        return errs;
+    }
+    for (i, e) in endpoints.iter().enumerate() {
+        errs.append(validate_endpoint(e, &s.address_type, &ep.index(i)));
+    }
+    errs
+}
+
+/// Declarative `Validate_EndpointSlice`: `addressType` is required, immutable
+/// and an enum; every endpoint has 1..=100 addresses, even when the slice has
+/// too many endpoints. Unchanged fields are not revalidated on update.
+fn validate_declarative(
+    s: &EndpointSlice,
+    old: Option<&EndpointSlice>,
+    endpoints_unchanged: bool,
+) -> ErrorList {
+    let mut errs = ErrorList::new();
+    if old.is_none_or(|o| o.address_type != s.address_type) {
+        let at = FieldPath::new("addressType");
+        // `Immutable` and `RequiredValue` both run before the short circuit,
+        // so emptying the type on update reports both.
+        if old.is_some() {
+            errs.push(FieldError::immutable(&at, BadValue::Null));
+        }
         if s.address_type.is_empty() {
             errs.push(FieldError::required(&at, ""));
         } else if old.is_none() && !ADDRESS_TYPES.contains(&s.address_type.as_str()) {
@@ -252,49 +267,38 @@ fn validate_endpoint_slice_impl(s: &EndpointSlice, old: Option<&EndpointSlice>) 
             ));
         }
     }
-    errs.append(validate_ports(s.ports.as_deref().unwrap_or_default()));
-    let endpoints = s.endpoints.as_deref().unwrap_or_default();
-    let ep = FieldPath::new("endpoints");
-    let mut endpoint_errs = ErrorList::new();
-    if endpoints.len() > MAX_ENDPOINTS {
-        endpoint_errs.push(too_many(&ep, endpoints.len(), MAX_ENDPOINTS));
-    } else {
-        for (i, e) in endpoints.iter().enumerate() {
-            endpoint_errs.append(validate_endpoint(e, &s.address_type, &ep.index(i)));
-        }
+    if endpoints_unchanged {
+        return errs;
     }
-    let unchanged = old.is_some_and(|o| o.endpoints == s.endpoints);
-    if !unchanged {
-        errs.append(endpoint_errs);
+    let ep = FieldPath::new("endpoints");
+    for (i, e) in s.endpoints.iter().flatten().enumerate() {
+        let n = e.addresses.as_ref().map_or(0, Vec::len);
+        if n == 0 {
+            errs.push(FieldError::required(&ep.index(i).child("addresses"), ""));
+        } else if n > MAX_ADDRESSES {
+            errs.push(too_many(&ep.index(i).child("addresses"), n, MAX_ADDRESSES));
+        }
     }
     errs
 }
 
-/// `ValidateEndpointSliceCreate`.
+/// `ValidateEndpointSliceCreate`, then the declarative rules.
 #[must_use]
 pub fn validate_endpoint_slice(s: &EndpointSlice) -> ErrorList {
-    validate_endpoint_slice_impl(s, None)
+    let mut errs = validate_handwritten(s, false);
+    errs.append(validate_declarative(s, None, false));
+    errs
 }
 
-/// `ValidateEndpointSliceUpdate`: metadata update rules,
-/// `ValidateEndpointSlice(new, old)` (endpoint errors ignored when
-/// `endpoints` did not change) and an immutable `addressType`.
+/// `rest.ValidateUpdate`: metadata update rules, `ValidateEndpointSliceUpdate`,
+/// then the declarative rules (immutable `addressType`). Endpoint errors are
+/// ignored when `endpoints` is semantically unchanged (nil equals empty).
 #[must_use]
 pub fn validate_endpoint_slice_update(new: &EndpointSlice, old: &EndpointSlice) -> ErrorList {
-    let mut errs = validate_endpoint_slice_impl(new, Some(old));
-    errs.append(validate_object_meta_update(
-        &new.metadata,
-        &old.metadata,
-        &FieldPath::new("metadata"),
-    ));
-    // validate.Immutable: `Invalid(path, nil, "field is immutable")`
-    // (staging/src/k8s.io/apimachinery/pkg/api/validate/immutable.go:38),
-    // after `RequiredValue` short-circuits an emptied type.
-    if !new.address_type.is_empty() && new.address_type != old.address_type {
-        errs.push(FieldError::immutable(
-            &FieldPath::new("addressType"),
-            BadValue::Null,
-        ));
-    }
+    let unchanged = semantic_eq(&new.endpoints, &old.endpoints);
+    let mut errs =
+        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
+    errs.append(validate_handwritten(new, unchanged));
+    errs.append(validate_declarative(new, Some(old), unchanged));
     errs
 }

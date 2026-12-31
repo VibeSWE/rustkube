@@ -676,6 +676,18 @@ fn cli_apply_get_diff_completions_against_mock_apiserver() {
         )
     );
 
+    for format in ["json", "yaml"] {
+        let result = run_cli(&["version", "--client", "-o", format], temp.path(), None);
+        assert!(result.status.success(), "{}", stderr_of(&result));
+        let text = stdout_of(&result);
+        for field in ["clientVersion", "gitVersion", "kustomizeVersion"] {
+            assert!(text.contains(field), "{text}");
+        }
+        assert!(text.contains(env!("CARGO_PKG_VERSION")));
+        assert!(text.contains(kctl_cmd_core::info::KUSTOMIZE_VERSION));
+        assert!(!text.contains("serverVersion"));
+    }
+
     let help = run_cli(&["--help"], temp.path(), None);
     assert!(help.status.success());
     assert!(stdout_of(&help).contains("Usage:"));
@@ -2933,6 +2945,328 @@ finally:
             .any(|r| r == r#"{"Width":120,"Height":40}"#),
         "missing updated resize event: {:?}",
         guard.resizes
+    );
+}
+
+#[test]
+fn cli_api_resources_namespaced_and_empty_api_group_filters() {
+    let server = MockServer::start();
+    let temp = TempDir::new("api-resources-filters");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let all = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "-o",
+            "name",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(all.status.success(), "{}", stderr_of(&all));
+    let all_stdout = stdout_of(&all);
+    let all_lines: Vec<&str> = all_stdout.lines().collect();
+    assert!(all_lines.contains(&"pods"), "all: {all_lines:?}");
+    assert!(all_lines.contains(&"nodes"), "all: {all_lines:?}");
+    assert!(
+        all_lines.contains(&"deployments.apps"),
+        "all: {all_lines:?}"
+    );
+    assert!(
+        all_lines.contains(&"clusterroles.rbac.authorization.k8s.io"),
+        "all: {all_lines:?}"
+    );
+
+    let non_namespaced = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "--namespaced=false",
+            "-o",
+            "name",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        non_namespaced.status.success(),
+        "{}",
+        stderr_of(&non_namespaced)
+    );
+    let non_ns_stdout = stdout_of(&non_namespaced);
+    let non_ns_lines: Vec<&str> = non_ns_stdout.lines().collect();
+    assert!(non_ns_lines.contains(&"nodes"), "non-ns: {non_ns_lines:?}");
+    assert!(
+        non_ns_lines.contains(&"namespaces"),
+        "non-ns: {non_ns_lines:?}"
+    );
+    assert!(
+        non_ns_lines.contains(&"clusterroles.rbac.authorization.k8s.io"),
+        "non-ns: {non_ns_lines:?}"
+    );
+    assert!(!non_ns_lines.contains(&"pods"), "non-ns: {non_ns_lines:?}");
+    assert!(
+        !non_ns_lines.contains(&"deployments.apps"),
+        "non-ns: {non_ns_lines:?}"
+    );
+    assert!(
+        !non_ns_lines.contains(&"roles.rbac.authorization.k8s.io"),
+        "non-ns: {non_ns_lines:?}"
+    );
+
+    let core_inline = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "--api-group=",
+            "-o",
+            "name",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(core_inline.status.success(), "{}", stderr_of(&core_inline));
+    let core_inline_stdout = stdout_of(&core_inline);
+    let core_lines: Vec<&str> = core_inline_stdout.lines().collect();
+    assert!(core_lines.contains(&"pods"), "core: {core_lines:?}");
+    assert!(core_lines.contains(&"nodes"), "core: {core_lines:?}");
+    assert!(
+        core_lines.iter().all(|line| !line.contains('.')),
+        "expected only core group resources, got: {core_lines:?}"
+    );
+
+    let core_separate = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "--api-group",
+            "",
+            "-o",
+            "name",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        core_separate.status.success(),
+        "{}",
+        stderr_of(&core_separate)
+    );
+    assert_eq!(stdout_of(&core_separate), core_inline_stdout);
+
+    let core_non_namespaced = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "--namespaced=false",
+            "--api-group=",
+            "-o",
+            "name",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(
+        core_non_namespaced.status.success(),
+        "{}",
+        stderr_of(&core_non_namespaced)
+    );
+    let core_non_ns_stdout = stdout_of(&core_non_namespaced);
+    let core_non_ns_lines: Vec<&str> = core_non_ns_stdout.lines().collect();
+    assert!(
+        core_non_ns_lines.contains(&"nodes"),
+        "core non-ns: {core_non_ns_lines:?}"
+    );
+    assert!(
+        core_non_ns_lines.contains(&"namespaces"),
+        "core non-ns: {core_non_ns_lines:?}"
+    );
+    assert!(
+        !core_non_ns_lines.contains(&"pods"),
+        "core non-ns: {core_non_ns_lines:?}"
+    );
+    assert!(
+        core_non_ns_lines.iter().all(|line| !line.contains('.')),
+        "expected only core non-namespaced resources, got: {core_non_ns_lines:?}"
+    );
+}
+
+#[test]
+fn cli_api_resources_categories_verbs_sort_by_and_wide_categories() {
+    let server = MockServer::start();
+    let temp = TempDir::new("api-resources-parity");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let by_category = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "--categories=all",
+            "--sort-by=name",
+            "-o",
+            "name",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(by_category.status.success(), "{}", stderr_of(&by_category));
+    assert_eq!(stdout_of(&by_category), "deployments.apps\npods\n");
+
+    let by_kind = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "--verbs=get,list",
+            "--sort-by=kind",
+            "--no-headers",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(by_kind.status.success(), "{}", stderr_of(&by_kind));
+    let by_kind_stdout = stdout_of(&by_kind);
+    let kinds: Vec<&str> = by_kind_stdout
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .collect();
+    assert!(kinds.len() >= 5, "{kinds:?}");
+    assert!(kinds.windows(2).all(|pair| pair[0] <= pair[1]), "{kinds:?}");
+
+    let wide = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "--categories",
+            "all",
+            "-o",
+            "wide",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(wide.status.success(), "{}", stderr_of(&wide));
+    let wide_stdout = stdout_of(&wide);
+    let wide_header = wide_stdout.lines().next().unwrap_or("");
+    assert!(
+        wide_header.contains("VERBS") && wide_header.contains("CATEGORIES"),
+        "{wide_stdout}"
+    );
+    assert!(
+        wide_stdout
+            .lines()
+            .any(|line| line.starts_with("pods ") && line.ends_with("all")),
+        "{wide_stdout}"
+    );
+
+    let bad_sort = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "api-resources",
+            "--sort-by=bogus",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(!bad_sort.status.success());
+    assert!(
+        stderr_of(&bad_sort).contains("--sort-by accepts only name or kind"),
+        "{}",
+        stderr_of(&bad_sort)
+    );
+}
+
+#[test]
+fn cli_get_label_columns_and_jsonpath_file() {
+    let server = MockServer::start();
+    server.seed_pod("pod-a");
+    let temp = TempDir::new("get-parity");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let expr_path = temp.path().join("pods.jsonpath");
+    fs::write(&expr_path, "{.items[*].metadata.name}").expect("write jsonpath file");
+    let jpf_flag = format!("jsonpath-file={}", expr_path.display());
+
+    let jpf = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "get",
+            "pods",
+            "-o",
+            &jpf_flag,
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(jpf.status.success(), "{}", stderr_of(&jpf));
+    assert_eq!(stdout_of(&jpf), "pod-a");
+
+    let label_cols = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "get",
+            "pods",
+            "-L",
+            "app",
+            "--show-labels",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(label_cols.status.success(), "{}", stderr_of(&label_cols));
+    let out = stdout_of(&label_cols);
+    let headers: Vec<&str> = out
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    assert!(headers.ends_with(&["APP", "LABELS"]), "{out}");
+}
+
+#[test]
+fn cli_get_output_watch_events_requires_watch() {
+    let server = MockServer::start();
+    server.seed_pod("pod-a");
+    let temp = TempDir::new("get-output-watch-events");
+    let kubeconfig_path = temp.path().join("kubeconfig");
+    fs::write(&kubeconfig_path, kubeconfig(&server.base_url)).expect("write kubeconfig");
+    let kubeconfig_arg = kubeconfig_path.to_string_lossy().into_owned();
+
+    let result = run_cli(
+        &[
+            "--kubeconfig",
+            &kubeconfig_arg,
+            "get",
+            "pods",
+            "--output-watch-events",
+        ],
+        temp.path(),
+        None,
+    );
+    assert!(!result.status.success());
+    assert!(
+        stderr_of(&result)
+            .contains("--output-watch-events option can only be used with --watch or --watch-only"),
+        "{}",
+        stderr_of(&result)
     );
 }
 

@@ -16911,7 +16911,7 @@ mod preemption_dra_integration {
                     .unwrap();
                 let p3_ref = ObjectRef::namespaced(PodObject::gvr(), "ns", "p3-ext-foreign");
                 let foreign_body = format!(
-                    r#"{{"metadata":{{"uid":"{}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"foreign-claim","requestMappings":[]}}}}}}"#,
+                    r#"{{"metadata":{{"uid":"{}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"foreign-claim","requestMappings":[{{"containerName":"app","resourceName":"example.com/gpu","requestName":"r"}}]}}}}}}"#,
                     p3.metadata.uid
                 );
                 client2
@@ -19412,7 +19412,7 @@ mod preemption_dra_integration {
                     let uid = p1.metadata.uid.clone();
                     R8HookApi::set_hook(&hook.ext_patch_before, move |api, admin| async move {
                         let body = format!(
-                            r#"{{"metadata":{{"uid":"{uid}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"claim-b-r10d","requestMappings":[]}}}}}}"#
+                            r#"{{"metadata":{{"uid":"{uid}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"claim-b-r10d","requestMappings":[{{"containerName":"app","resourceName":"example.com/gpu","requestName":"r"}}]}}}}}}"#
                         );
                         let target = ObjectRef::namespaced(PodObject::gvr(), "ns", "p1-r10d");
                         api.patch_subresource(
@@ -19580,7 +19580,7 @@ mod preemption_dra_integration {
 
                 // Another writer selects claim B and binds the Pod.
                 let body = format!(
-                    r#"{{"metadata":{{"uid":"{}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"{claim_b}","requestMappings":[]}}}}}}"#,
+                    r#"{{"metadata":{{"uid":"{}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"{claim_b}","requestMappings":[{{"containerName":"app","resourceName":"example.com/gpu","requestName":"r"}}]}}}}}}"#,
                     p1.metadata.uid
                 );
                 let target = ObjectRef::namespaced(PodObject::gvr(), "ns", name);
@@ -19920,7 +19920,7 @@ mod preemption_dra_integration {
                     let uid = p1.metadata.uid.clone();
                     R8HookApi::set_hook(&hook.ext_patch_before, move |api, admin| async move {
                         let body = format!(
-                            r#"{{"metadata":{{"uid":"{uid}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"claim-b-r9e","requestMappings":[]}}}}}}"#
+                            r#"{{"metadata":{{"uid":"{uid}"}},"status":{{"extendedResourceClaimStatus":{{"resourceClaimName":"claim-b-r9e","requestMappings":[{{"containerName":"app","resourceName":"example.com/gpu","requestName":"r"}}]}}}}}}"#
                         );
                         let target = ObjectRef::namespaced(PodObject::gvr(), "ns", "p1-r9e");
                         api.patch_subresource(

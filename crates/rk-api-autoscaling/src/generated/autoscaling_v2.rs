@@ -370,7 +370,7 @@ pub struct HPAScalingRules {
     /// JSON `selectPolicy,omitempty` · proto 1 · Go `*v2.ScalingPolicySelect`
     pub select_policy: Option<String>,
     /// JSON `policies,omitempty` · proto 2 · Go `[]v2.HPAScalingPolicy`
-    pub policies: Vec<HPAScalingPolicy>,
+    pub policies: Option<Vec<HPAScalingPolicy>>,
     /// JSON `tolerance,omitempty` · proto 4 · Go `*resource.Quantity`
     pub tolerance: Option<wk::Quantity>,
 }
@@ -1507,7 +1507,7 @@ pub static FIELDS: [FieldDesc; 81] = [
     // HPAScalingRules
     FieldDesc::new(3, 224, 26, Kind::I32, Shape::Opt, NO_MSG, 33), // stabilizationWindowSeconds
     FieldDesc::new(1, 250, 12, Kind::Str, Shape::Opt, NO_MSG, 33), // selectPolicy
-    FieldDesc::new(2, 262, 8, Kind::Msg, Shape::List, 435, 33), // policies
+    FieldDesc::new(2, 262, 8, Kind::Msg, Shape::List, 435, 41), // policies
     FieldDesc::new(4, 270, 9, Kind::Quantity, Shape::Opt, NO_MSG, 33), // tolerance
     // HorizontalPodAutoscaler
     FieldDesc::new(0, 0, 0, Kind::Msg, Shape::Value, 36, 4), // TypeMeta

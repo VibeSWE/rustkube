@@ -141,3 +141,21 @@ fn steady_state_lookup_and_select_into_are_zero_alloc() {
         assert!(bloom_may_match(b, sel.required_bloom()));
     });
 }
+
+#[test]
+fn empty_selector_needs_no_allocations() {
+    assert_zero_allocs("empty selector", || {
+        LabelSelector::parse(black_box(" \t\r\n")).unwrap()
+    });
+}
+
+#[test]
+fn set_selector_display_needs_no_scratch_allocations() {
+    use std::fmt::Write;
+    let selector = LabelSelector::parse("env in (qa,prod,qa),tier notin (web,db)").unwrap();
+    let mut output = String::with_capacity(64);
+    assert_zero_allocs("set selector display", || {
+        write!(&mut output, "{selector}").unwrap();
+    });
+    assert_eq!(output, "env in (prod,qa),tier notin (db,web)");
+}

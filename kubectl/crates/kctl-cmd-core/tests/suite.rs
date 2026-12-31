@@ -280,6 +280,8 @@ struct MockState {
     delete_failures: BTreeMap<ObjKey, Vec<(u16, String, String)>>,
     create_failures: BTreeMap<ObjKey, Vec<(u16, String, String)>>,
     warning_headers: Vec<String>,
+    forced_page_size: Option<usize>,
+    empty_first_table_page: bool,
 }
 
 #[derive(Clone)]
@@ -306,6 +308,8 @@ impl MockServer {
                 delete_failures: BTreeMap::new(),
                 create_failures: BTreeMap::new(),
                 warning_headers: Vec::new(),
+                forced_page_size: None,
+                empty_first_table_page: false,
             })),
         }
     }
@@ -328,6 +332,14 @@ impl MockServer {
             .unwrap()
             .raw_list_responses
             .insert(resource.to_owned(), json.to_owned());
+    }
+
+    fn set_forced_page_size(&self, page_size: Option<usize>) {
+        self.inner.lock().unwrap().forced_page_size = page_size;
+    }
+
+    fn set_empty_first_table_page(&self, enabled: bool) {
+        self.inner.lock().unwrap().empty_first_table_page = enabled;
     }
 
     async fn start() -> (Self, String) {
@@ -795,6 +807,14 @@ fn pod_conditions_ready(doc: &DynDoc) -> bool {
 }
 
 fn build_table_json(resource: &str, raw_objects: &[String]) -> String {
+    build_table_json_with_continue(resource, raw_objects, None)
+}
+
+fn build_table_json_with_continue(
+    resource: &str,
+    raw_objects: &[String],
+    continue_token: Option<&str>,
+) -> String {
     let columns: Vec<(&str, &str, i32)> = match resource {
         "pods" => vec![
             ("Name", "name", 0),
@@ -884,8 +904,15 @@ fn build_table_json(resource: &str, raw_objects: &[String]) -> String {
             raw
         ));
     }
+    let meta = match continue_token {
+        Some(token) => format!(
+            "{{\"resourceVersion\":\"1\",\"continue\":{}}}",
+            json_quote(token)
+        ),
+        None => "{\"resourceVersion\":\"1\"}".to_owned(),
+    };
     format!(
-        "{{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"Table\",\"metadata\":{{\"resourceVersion\":\"1\"}},\"columnDefinitions\":[{}],\"rows\":[{}]}}",
+        "{{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"Table\",\"metadata\":{meta},\"columnDefinitions\":[{}],\"rows\":[{}]}}",
         column_json.join(","),
         rows.join(",")
     )
@@ -1199,15 +1226,57 @@ fn handle_resource(
                 label_selector,
                 field_selector,
             );
-            if accept.to_ascii_lowercase().contains("table") {
-                let raws: Vec<String> = objects.into_iter().map(|object| object.json).collect();
-                return json_response(200, build_table_json(&route.resource, &raws));
+            let continue_param = query_get(query, "continue");
+            if state.empty_first_table_page
+                && continue_param.is_none()
+                && accept.to_ascii_lowercase().contains("table")
+            {
+                return json_response(
+                    200,
+                    "{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"Table\",\"metadata\":{\"resourceVersion\":\"1\",\"continue\":\"offset:0\"},\"columnDefinitions\":[],\"rows\":[]}".to_owned(),
+                );
             }
-            let items: Vec<String> = objects.into_iter().map(|object| object.json).collect();
+            let page_size = state.forced_page_size.or_else(|| {
+                query_get(query, "limit")
+                    .and_then(|raw| raw.parse::<usize>().ok())
+                    .filter(|&limit| limit > 0 && limit < objects.len())
+            });
+            let (page_objects, next_continue) = if let Some(limit) = page_size {
+                let offset = continue_param
+                    .and_then(|tok| tok.strip_prefix("offset:"))
+                    .and_then(|raw| raw.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(objects.len());
+                let end = (offset + limit).min(objects.len());
+                let next = (end < objects.len()).then(|| format!("offset:{end}"));
+                (objects[offset..end].to_vec(), next)
+            } else {
+                (objects, None)
+            };
+            if accept.to_ascii_lowercase().contains("table") {
+                let raws: Vec<String> =
+                    page_objects.into_iter().map(|object| object.json).collect();
+                return json_response(
+                    200,
+                    build_table_json_with_continue(
+                        &route.resource,
+                        &raws,
+                        next_continue.as_deref(),
+                    ),
+                );
+            }
+            let items: Vec<String> = page_objects.into_iter().map(|object| object.json).collect();
+            let meta = match next_continue.as_deref() {
+                Some(token) => format!(
+                    "{{\"resourceVersion\":\"1\",\"continue\":{}}}",
+                    json_quote(token)
+                ),
+                None => "{\"resourceVersion\":\"1\"}".to_owned(),
+            };
             json_response(
                 200,
                 format!(
-                    "{{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{{\"resourceVersion\":\"1\"}},\"items\":[{}]}}",
+                    "{{\"apiVersion\":\"v1\",\"kind\":\"List\",\"metadata\":{meta},\"items\":[{}]}}",
                     items.join(",")
                 ),
             )
@@ -2069,9 +2138,9 @@ async fn get_show_managed_fields_preserves_managed_fields() {
     run_get(
         &env.ctx,
         &GetArgs {
+            show_managed_fields: true,
             resources: vec!["pods".to_owned()],
             output: OutputOptions {
-                show_managed_fields: true,
                 format: OutputFormat::JsonPath(
                     "{.items[0].metadata.managedFields[*].manager}".to_owned(),
                 ),
@@ -2087,7 +2156,11 @@ async fn get_show_managed_fields_preserves_managed_fields() {
 }
 
 /// Runs `get pods [name]` on two pods that carry managed fields.
-async fn get_managed_pods(name: Option<&str>, output: OutputOptions) -> String {
+async fn get_managed_pods(
+    name: Option<&str>,
+    output: OutputOptions,
+    show_managed_fields: bool,
+) -> String {
     let env = setup_env().await;
     for name in ["a", "b"] {
         env.server.seed_object(
@@ -2108,6 +2181,7 @@ async fn get_managed_pods(name: Option<&str>, output: OutputOptions) -> String {
             resources: vec!["pods".to_owned()],
             names: name.map(str::to_owned).into_iter().collect(),
             output,
+            show_managed_fields,
             ..GetArgs::default()
         },
         &mut out,
@@ -2119,9 +2193,8 @@ async fn get_managed_pods(name: Option<&str>, output: OutputOptions) -> String {
 
 #[tokio::test]
 async fn get_json_and_yaml_print_like_upstream_and_hide_managed_fields() {
-    let output = |format, show_managed_fields| OutputOptions {
+    let output = |format| OutputOptions {
         format,
-        show_managed_fields,
         ..OutputOptions::default()
     };
     // The resource version is whatever the test server assigned.
@@ -2131,13 +2204,13 @@ async fn get_json_and_yaml_print_like_upstream_and_hide_managed_fields() {
             .collect()
     };
 
-    let yaml = get_managed_pods(Some("a"), output(OutputFormat::Yaml, false)).await;
+    let yaml = get_managed_pods(Some("a"), output(OutputFormat::Yaml), false).await;
     assert_eq!(
         without_version(yaml),
         "apiVersion: v1\nkind: Pod\nmetadata:\n  annotations:\n    \"n\": <a>&b\n  name: a\n  namespace: default\nspec:\n  managedFields: 1\n"
     );
 
-    let json = get_managed_pods(None, output(OutputFormat::Json, false)).await;
+    let json = get_managed_pods(None, output(OutputFormat::Json), false).await;
     let mut expected = "{\n    \"apiVersion\": \"v1\",\n    \"items\": [\n".to_owned();
     for (name, end) in [("a", "        },\n"), ("b", "        }\n")] {
         expected.push_str("        {\n            \"apiVersion\": \"v1\",\n            \"kind\": \"Pod\",\n            \"metadata\": {\n                \"annotations\": {\n                    \"n\": \"\\u003ca\\u003e\\u0026b\"\n                },\n");
@@ -2149,7 +2222,7 @@ async fn get_json_and_yaml_print_like_upstream_and_hide_managed_fields() {
     expected.push_str("    ],\n    \"kind\": \"List\",\n    \"metadata\": {\n        \"resourceVersion\": \"\"\n    }\n}\n");
     assert_eq!(without_version(json), expected);
 
-    let list = get_managed_pods(None, output(OutputFormat::Yaml, false)).await;
+    let list = get_managed_pods(None, output(OutputFormat::Yaml), false).await;
     assert!(!list.contains("kctl-test"), "{list}");
     assert!(
         list.ends_with("kind: List\nmetadata:\n  resourceVersion: \"\"\n"),
@@ -2157,15 +2230,15 @@ async fn get_json_and_yaml_print_like_upstream_and_hide_managed_fields() {
     );
     for format in [OutputFormat::Json, OutputFormat::Yaml] {
         for name in [Some("a"), None] {
-            let text = get_managed_pods(name, output(format.clone(), true)).await;
+            let text = get_managed_pods(name, output(format.clone()), true).await;
             assert!(text.contains("kctl-test"), "{text}");
         }
     }
     let sorted = OutputOptions {
         sort_by: Some(".metadata.name".to_owned()),
-        ..output(OutputFormat::Yaml, false)
+        ..output(OutputFormat::Yaml)
     };
-    assert_eq!(get_managed_pods(None, sorted).await, list);
+    assert_eq!(get_managed_pods(None, sorted, false).await, list);
 }
 
 #[tokio::test]
@@ -4293,7 +4366,7 @@ async fn info_api_resources_api_versions_and_version() {
     run_api_resources(
         &env.ctx,
         &ApiResourcesArgs {
-            namespaced: true,
+            namespaced: Some(true),
             ..ApiResourcesArgs::default()
         },
         &mut namespaced_out,
@@ -4305,6 +4378,88 @@ async fn info_api_resources_api_versions_and_version() {
         !namespaced_text
             .lines()
             .any(|line| line.starts_with("namespaces "))
+    );
+
+    let mut cluster_scoped_out = Vec::new();
+    run_api_resources(
+        &env.ctx,
+        &ApiResourcesArgs {
+            namespaced: Some(false),
+            ..ApiResourcesArgs::default()
+        },
+        &mut cluster_scoped_out,
+    )
+    .expect("api-resources non-namespaced");
+    let cluster_scoped_text = text_of(&cluster_scoped_out);
+    assert!(
+        cluster_scoped_text
+            .lines()
+            .any(|line| line.starts_with("namespaces "))
+    );
+    assert!(
+        !cluster_scoped_text
+            .lines()
+            .any(|line| line.starts_with("pods "))
+    );
+    assert!(
+        !cluster_scoped_text
+            .lines()
+            .any(|line| line.starts_with("deployments "))
+    );
+
+    let mut core_group_out = Vec::new();
+    run_api_resources(
+        &env.ctx,
+        &ApiResourcesArgs {
+            api_group: Some(String::new()),
+            ..ApiResourcesArgs::default()
+        },
+        &mut core_group_out,
+    )
+    .expect("api-resources core group");
+    let core_group_text = text_of(&core_group_out);
+    assert!(
+        core_group_text
+            .lines()
+            .any(|line| line.starts_with("pods "))
+    );
+    assert!(
+        core_group_text
+            .lines()
+            .any(|line| line.starts_with("namespaces "))
+    );
+    assert!(
+        !core_group_text
+            .lines()
+            .any(|line| line.starts_with("deployments "))
+    );
+
+    let mut core_cluster_out = Vec::new();
+    run_api_resources(
+        &env.ctx,
+        &ApiResourcesArgs {
+            namespaced: Some(false),
+            api_group: Some(String::new()),
+            ..ApiResourcesArgs::default()
+        },
+        &mut core_cluster_out,
+    )
+    .expect("api-resources core non-namespaced");
+    let core_cluster_text = text_of(&core_cluster_out);
+    assert!(
+        core_cluster_text
+            .lines()
+            .any(|line| line.starts_with("namespaces "))
+    );
+    assert!(
+        !core_cluster_text
+            .lines()
+            .any(|line| line.starts_with("pods "))
+    );
+    assert!(
+        !core_cluster_text
+            .lines()
+            .any(|line| line.contains("rbac.authorization.k8s.io"))
     );
 
     let mut group_out = Vec::new();
@@ -7771,7 +7926,55 @@ async fn get_watch_chunk_size_one_omits_limit_on_watch_request() {
 }
 
 #[tokio::test]
-async fn get_watch_only_skips_initial_list() {
+async fn get_named_watch_limits_the_collection_to_one_object() {
+    let env = setup_env().await;
+    env.server.seed_object(
+        "",
+        "v1",
+        "pods",
+        Some("default"),
+        "pod-a",
+        &pod_json("pod-a", "web", "Running", "node-1", 0, true),
+    );
+    for watch_only in [false, true] {
+        env.server.clear_log();
+        let args = GetArgs {
+            resources: vec!["pods/pod-a".to_owned()],
+            watch: !watch_only,
+            watch_only,
+            output: OutputOptions {
+                format: OutputFormat::Name,
+                ..OutputOptions::default()
+            },
+            ..GetArgs::default()
+        };
+        run_get(&env.ctx, &args, &mut Vec::new())
+            .await
+            .expect("watch named pod");
+        let log = env.server.request_log();
+        assert!(
+            log.iter().any(|(_, url)| {
+                url.starts_with("/api/v1/namespaces/default/pods?")
+                    && target_has_query_param(url, "watch=true")
+                    && target_has_query_param(url, "fieldSelector=metadata.name%3Dpod-a")
+            }),
+            "{log:?}"
+        );
+    }
+    let args = GetArgs {
+        resources: vec!["pods/pod-a".to_owned(), "pods/pod-b".to_owned()],
+        watch_only: true,
+        ..GetArgs::default()
+    };
+    let error = run_get(&env.ctx, &args, &mut Vec::new()).await.unwrap_err();
+    assert!(
+        error.to_string().contains("2 resources were found"),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn get_watch_only_suppresses_initial_list_and_hands_off_watch() {
     let env = setup_env().await;
     env.server.seed_object(
         "",
@@ -7798,6 +8001,11 @@ async fn get_watch_only_skips_initial_list() {
     )
     .await
     .expect("get --watch-only");
+    assert_eq!(
+        text_of(&out),
+        "pod/pod-a\n",
+        "--watch-only must suppress initial list output and emit only watch events"
+    );
     let log = env.server.request_log();
     let pod_requests: Vec<&(String, String)> = log
         .iter()
@@ -7805,13 +8013,83 @@ async fn get_watch_only_skips_initial_list() {
             method == "GET" && target.starts_with("/api/v1/namespaces/default/pods")
         })
         .collect();
-    assert!(!pod_requests.is_empty(), "missing watch request: {log:?}");
-    assert!(
-        pod_requests
-            .iter()
-            .all(|(_, target)| target_has_query_param(target, "watch=true")),
-        "--watch-only must not issue an initial list request: {log:?}"
+    assert_eq!(
+        pod_requests.len(),
+        2,
+        "--watch-only must perform initial list followed by watch: {log:?}"
     );
+    assert!(
+        !target_has_query_param(&pod_requests[0].1, "watch=true"),
+        "first request must be initial list: {pod_requests:?}"
+    );
+    assert!(
+        target_has_query_param(&pod_requests[1].1, "watch=true"),
+        "second request must be watch: {pod_requests:?}"
+    );
+}
+
+async fn start_watch_status_mock(
+    handler: impl Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
+) -> (
+    CommandContext,
+    Arc<Mutex<Vec<String>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind watch status mock");
+    let addr = listener.local_addr().expect("watch status mock addr");
+    let requests: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let requests_clone = Arc::clone(&requests);
+    let handler = Arc::new(handler);
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let requests_conn = Arc::clone(&requests_clone);
+            let handler_conn = Arc::clone(&handler);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let requests_req = Arc::clone(&requests_conn);
+                    let handler_req = Arc::clone(&handler_conn);
+                    async move {
+                        let target = req
+                            .uri()
+                            .path_and_query()
+                            .map_or_else(|| req.uri().to_string(), |pq| pq.as_str().to_owned());
+                        let accept = req
+                            .headers()
+                            .get("accept")
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        requests_req.lock().unwrap().push(target.clone());
+                        let (status, body) = handler_req(&target, &accept);
+                        Ok::<_, Infallible>(json_response(status, body))
+                    }
+                });
+                let _result = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+    let client = kctl_client::KubeClient::from_config(
+        kctl_client::ResolvedClientConfig {
+            server: format!("http://{addr}"),
+            namespace: "default".to_owned(),
+            ..Default::default()
+        },
+        kctl_client::ClientOptions::default(),
+    )
+    .expect("watch status mock client");
+    let ctx = CommandContext::from_client_and_mapper(
+        Some(client),
+        kctl_discovery::RestMapper::builtin_offline(),
+        "default",
+    );
+    (ctx, requests, handle)
 }
 
 #[tokio::test]
@@ -9959,33 +10237,44 @@ async fn get_watch_only_request_timeout_exits_cleanly() {
     let stop_thread = Arc::clone(&stop);
     let handle = std::thread::spawn(move || {
         use std::io::{Read as _, Write as _};
-        let Ok((mut socket, _)) = listener.accept() else {
-            return;
-        };
-        let mut buf = [0u8; 4096];
-        let Ok(count) = socket.read(&mut buf) else {
-            return;
-        };
-        let request = String::from_utf8_lossy(buf.get(..count).unwrap_or(&[])).into_owned();
-        if !request.contains("watch=true") {
-            return;
-        }
-        if socket
-            .write_all(
-                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
-            )
-            .is_err()
-        {
-            return;
-        }
-        if socket.flush().is_err() {
-            return;
-        }
-        for _ in 0..100 {
-            if stop_thread.load(Ordering::SeqCst) {
+        let list_body = r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"42"},"items":[]}"#;
+        let list_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{list_body}",
+            list_body.len()
+        );
+        for _ in 0..4 {
+            let Ok((mut socket, _)) = listener.accept() else {
+                return;
+            };
+            let mut buf = [0u8; 4096];
+            let Ok(count) = socket.read(&mut buf) else {
+                return;
+            };
+            let request = String::from_utf8_lossy(buf.get(..count).unwrap_or(&[])).into_owned();
+            if !request.contains("watch=true") {
+                if socket.write_all(list_resp.as_bytes()).is_err() || socket.flush().is_err() {
+                    return;
+                }
+                continue;
+            }
+            if socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 1048576\r\n\r\n",
+                )
+                .is_err()
+            {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            if socket.flush().is_err() {
+                return;
+            }
+            for _ in 0..100 {
+                if stop_thread.load(Ordering::SeqCst) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            return;
         }
     });
     let client = kctl_client::KubeClient::from_config(
@@ -11750,3 +12039,16 @@ async fn apply_retries_json_merge_patch_after_415_strategic_merge() {
     assert_eq!(str_at(&stored, &["data", "A"]).as_deref(), Some("two"));
     assert_eq!(str_at(&stored, &["data", "B"]).as_deref(), Some("keep"));
 }
+
+#[path = "suite/get_labels.rs"]
+mod get_labels;
+#[path = "suite/get_lists.rs"]
+mod get_lists;
+#[path = "suite/watch_events.rs"]
+mod watch_events;
+#[path = "suite/watch_only.rs"]
+mod watch_only;
+#[path = "suite/watch_startup.rs"]
+mod watch_startup;
+#[path = "suite/watch_templates.rs"]
+mod watch_templates;

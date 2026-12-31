@@ -1365,6 +1365,133 @@ fn create_on_update_requires_create_permission() {
 }
 
 #[test]
+fn hpa_policies_default_only_when_absent_or_null() {
+    let a = api();
+    let path = "/apis/autoscaling/v2/namespaces/ns/horizontalpodautoscalers";
+    for direction in ["scaleUp", "scaleDown"] {
+        for (suffix, rules, expected) in [
+            ("empty", json!({"policies":[]}), 422),
+            ("missing", json!({}), 201),
+            ("null", json!({"policies":null}), 201),
+        ] {
+            let name = format!("{}-{suffix}", direction.to_ascii_lowercase());
+            let obj = json!({
+                "apiVersion":"autoscaling/v2", "kind":"HorizontalPodAutoscaler",
+                "metadata":{"name":name},
+                "spec":{
+                    "scaleTargetRef":{"apiVersion":"apps/v1","kind":"Deployment","name":"target"},
+                    "maxReplicas":5,
+                    "behavior":{(direction):rules}
+                }
+            });
+            let (code, response) = req(&a, Method::Post, path, obj);
+            assert_eq!(code, expected, "{direction} {suffix}: {response}");
+            if expected == 422 {
+                assert_eq!(
+                    response["details"]["causes"][0]["field"],
+                    format!("spec.behavior.{direction}.policies")
+                );
+                assert!(
+                    msg(&response).contains("must specify at least one Policy"),
+                    "{response}"
+                );
+            } else {
+                let policies = response["spec"]["behavior"][direction]["policies"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(policies.len(), if direction == "scaleUp" { 2 } else { 1 });
+            }
+        }
+    }
+}
+
+#[test]
+fn pdb_spec_validation_on_create_and_update() {
+    let a = api();
+    let budget = |spec: Value| {
+        json!({
+            "apiVersion": "policy/v1", "kind": "PodDisruptionBudget",
+            "metadata": {"name": "budget"}, "spec": spec
+        })
+    };
+    for (spec, field) in [
+        (json!({"minAvailable": 1, "maxUnavailable": 0}), "spec"),
+        (json!({"minAvailable": -1}), "spec.minAvailable"),
+        (json!({"maxUnavailable": "101%"}), "spec.maxUnavailable"),
+        (
+            json!({"minAvailable": "99999999999999999999%"}),
+            "spec.minAvailable",
+        ),
+        (json!({"maxUnavailable": "2"}), "spec.maxUnavailable"),
+        (
+            json!({"unhealthyPodEvictionPolicy": "Unknown"}),
+            "spec.unhealthyPodEvictionPolicy",
+        ),
+        (
+            json!({"selector":{"matchLabels":{"bad key": "x"}}}),
+            "spec.selector.matchLabels",
+        ),
+    ] {
+        let (code, err) = req(&a, Method::Post, PDBS, budget(spec));
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(err["details"]["causes"][0]["field"], field, "{err}");
+    }
+    let (code, mut obj) = req(
+        &a,
+        Method::Post,
+        PDBS,
+        budget(json!({"minAvailable":"100%"})),
+    );
+    assert_eq!(code, 201, "{obj}");
+    let url = format!("{PDBS}/budget");
+    obj["spec"] = json!({"maxUnavailable":"101%"});
+    let (code, err) = req(&a, Method::Put, &url, obj.clone());
+    assert_eq!(code, 422, "{err}");
+    assert_eq!(err["details"]["causes"][0]["field"], "spec.maxUnavailable");
+    obj["spec"] = json!({"maxUnavailable": 101, "unhealthyPodEvictionPolicy":"AlwaysAllow"});
+    let (code, obj) = req(&a, Method::Put, &url, obj);
+    assert_eq!(code, 200, "{obj}");
+}
+
+#[test]
+fn pdb_status_validates_conditions_and_budget_counters() {
+    let a = api();
+    let (code, mut obj) = req(
+        &a,
+        Method::Post,
+        PDBS,
+        json!({
+            "apiVersion":"policy/v1", "kind":"PodDisruptionBudget",
+            "metadata":{"name":"budget"}, "spec":{"maxUnavailable":1}
+        }),
+    );
+    assert_eq!(code, 201, "{obj}");
+    let url = format!("{PDBS}/budget/status");
+    let condition = json!({
+        "type":"DisruptionAllowed", "status":"True", "reason":"SufficientPods",
+        "lastTransitionTime":"2026-01-01T00:00:00Z", "message":""
+    });
+    obj["status"] = json!({"conditions":[condition], "observedGeneration":-1});
+    let mut bad_status = obj.clone();
+    bad_status["status"]["conditions"][0]["status"] = json!("Maybe");
+    let mut bad_generation = obj.clone();
+    bad_generation["status"]["conditions"][0]["observedGeneration"] = json!(-1);
+    let mut bad_count = obj.clone();
+    bad_count["status"]["currentHealthy"] = json!(-1);
+    for (bad, field) in [
+        (bad_status, "status.conditions[0].status"),
+        (bad_generation, "status.conditions[0].observedGeneration"),
+        (bad_count, "status.currentHealthy"),
+    ] {
+        let (code, err) = req(&a, Method::Put, &url, bad);
+        assert_eq!(code, 422, "{err}");
+        assert_eq!(err["details"]["causes"][0]["field"], field, "{err}");
+    }
+    let (code, obj) = req(&a, Method::Put, &url, obj);
+    assert_eq!(code, 200, "{obj}");
+}
+
+#[test]
 fn lease_and_pdb_reject_unconditional_updates() {
     let a = api();
     // Lease: create-on-update allowed, unconditional update not.
@@ -2421,6 +2548,70 @@ fn pvc_shrink_with_absent_status_capacity_treats_it_as_zero() {
 }
 
 #[test]
+fn pvc_volume_mode_change_reports_both_spec_and_immutable_field() {
+    let a = api();
+    let path = "/api/v1/namespaces/ns/persistentvolumeclaims";
+    let mut claim = pvc("mode", "1Gi");
+    claim["spec"]["volumeMode"] = json!("Filesystem");
+    let (code, mut saved) = req(&a, Method::Post, path, claim);
+    assert_eq!(code, 201, "{saved}");
+    saved["spec"]["volumeMode"] = json!("Block");
+    let (code, body) = req(&a, Method::Put, &format!("{path}/mode"), saved);
+    assert_eq!(code, 422, "{body}");
+    let causes = body["details"]["causes"].as_array().unwrap();
+    assert_eq!(causes.len(), 2, "{body}");
+    assert_eq!(causes[0]["field"], "spec");
+    assert_eq!(causes[1]["field"], "volumeMode");
+    assert!(msg(&body).contains("field is immutable"), "{body}");
+}
+
+#[test]
+fn pvc_volume_attributes_class_cannot_be_cleared_once_applied() {
+    let a = api();
+    let pvcs = "/api/v1/namespaces/ns/persistentvolumeclaims";
+    let mut claim = pvc("vac", "1Gi");
+    claim["spec"]["volumeAttributesClassName"] = json!("silver");
+    assert_eq!(req(&a, Method::Post, pvcs, claim).0, 201);
+    let get = || req(&a, Method::Get, &format!("{pvcs}/vac"), Value::Null).1;
+    let set_class = |class: Value| {
+        let mut o = get();
+        o["spec"]["volumeAttributesClassName"] = class;
+        req(&a, Method::Put, &format!("{pvcs}/vac"), o)
+    };
+    let set_status = |status: Value| {
+        let mut o = get();
+        o["status"] = status;
+        let (c, body) = req(&a, Method::Put, &format!("{pvcs}/vac/status"), o);
+        assert_eq!(c, 200, "{body}");
+    };
+
+    // Bound, but no class applied yet: clearing is still allowed.
+    set_status(json!({"phase": "Bound"}));
+    for class in [Value::Null, json!(""), json!("silver")] {
+        let (c, body) = set_class(class.clone());
+        assert_eq!(c, 200, "{class}: {body}");
+    }
+
+    set_status(json!({"phase": "Bound", "currentVolumeAttributesClassName": "silver"}));
+    for (class, want) in [
+        (Value::Null, "update to nil is forbidden"),
+        (json!(""), "update to empty string is forbidden"),
+    ] {
+        let (c, body) = set_class(class);
+        assert_eq!(c, 422, "{body}");
+        assert!(
+            msg(&body).contains(&format!(
+                "spec.volumeAttributesClassName: Forbidden: {want} when status.currentVolumeAttributesClassName is not nil"
+            )),
+            "{body}"
+        );
+    }
+    assert_eq!(get()["spec"]["volumeAttributesClassName"], "silver");
+    let (c, body) = set_class(json!("gold"));
+    assert_eq!(c, 200, "{body}");
+}
+
+#[test]
 fn pvc_status_validates_allocated_resource_statuses_and_keys() {
     let a = api();
     let pvcs = "/api/v1/namespaces/ns/persistentvolumeclaims";
@@ -3266,6 +3457,12 @@ fn priority_classes_are_served_and_used_by_admission() {
     let (c, o) = req(&a, Method::Get, "/apis/scheduling.k8s.io/v1", Value::Null);
     assert_eq!(c, 200, "{o}");
     assert_eq!(o["resources"][0]["name"], "priorityclasses");
+    let mut invalid = pc("high", 1000, false);
+    invalid["preemptionPolicy"] = json!("");
+    let (c, o) = req(&a, Method::Post, PCS, invalid);
+    assert_eq!(c, 422, "{o}");
+    assert_eq!(o["details"]["causes"][0]["field"], "preemptionPolicy");
+    assert_eq!(o["details"]["causes"][0]["reason"], "FieldValueRequired");
     let (c, o) = req(&a, Method::Post, PCS, pc("high", 1000, false));
     assert_eq!(c, 201, "{o}");
     assert_eq!(o["preemptionPolicy"], "PreemptLowerPriority");
@@ -4338,6 +4535,35 @@ fn ingress_class_tracks_metadata_generation() {
 }
 
 #[test]
+fn service_source_ranges_are_validated_strictly() {
+    const KEY: &str = "service.beta.kubernetes.io/load-balancer-source-ranges";
+    let a = api();
+    let mut bad = svc("lb-range", "LoadBalancer");
+    bad["spec"]["loadBalancerSourceRanges"] = json!(["10.1.2.3/8"]);
+    let (c, o) = req(&a, Method::Post, SVCS, bad.clone());
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("must not have bits set beyond the prefix length"),
+        "{o}"
+    );
+    bad["spec"]["loadBalancerSourceRanges"] = json!(["10.0.0.0/8"]);
+    let (c, o) = req(&a, Method::Post, SVCS, bad);
+    assert_eq!(c, 201, "{o}");
+
+    let mut annotated = svc("cip-range", "ClusterIP");
+    annotated["metadata"]["annotations"] = json!({KEY: "10.0.0.0/8"});
+    let (c, o) = req(&a, Method::Post, SVCS, annotated.clone());
+    assert_eq!(c, 422, "{o}");
+    assert!(
+        msg(&o).contains("may only be used when `type` is 'LoadBalancer'"),
+        "{o}"
+    );
+    annotated["spec"]["type"] = json!("LoadBalancer");
+    let (c, o) = req(&a, Method::Post, SVCS, annotated);
+    assert_eq!(c, 201, "{o}");
+}
+
+#[test]
 fn service_status_updates_are_validated() {
     let a = api();
 
@@ -4773,6 +4999,116 @@ fn r2_p2e_networking_422_rejected_values_match_upstream() {
         msg(&o).contains("Invalid value: null: field is immutable"),
         "{o}"
     );
+}
+
+fn write_with_warnings(
+    a: &Api,
+    method: Method,
+    path: &str,
+    obj: &Value,
+    expected: &[&str],
+) -> Value {
+    let reply = call(a, method, path, obj);
+    let RestReply::Response(response) = &reply else {
+        panic!("expected a response")
+    };
+    assert_eq!(response.warnings, expected, "{path}");
+    let (code, body) = json_of(reply);
+    assert_eq!(
+        code,
+        if method == Method::Post { 201 } else { 200 },
+        "{body}"
+    );
+    body
+}
+
+#[test]
+fn networking_warnings_for_service_spec_and_status_are_independent() {
+    let a = api();
+    let mut lb = svc("warn", "LoadBalancer");
+    lb["spec"]["externalIPs"] = json!(["192.0.2.5"]);
+    lb["spec"]["loadBalancerSourceRanges"] = json!(["2001:DB8::/32"]);
+    lb["spec"]["trafficDistribution"] = json!("PreferClose");
+    let expected = [
+        "spec.externalIPs is deprecated and may no longer be implemented in some clusters",
+        r#"spec.loadBalancerSourceRanges[0]: IPv6 CIDR value "2001:DB8::/32" should be in RFC 5952 canonical format ("2001:db8::/32")"#,
+        r#"spec.trafficDistribution: "PreferClose" is deprecated; use "PreferSameZone""#,
+    ];
+    let mut obj = write_with_warnings(&a, Method::Post, SVCS, &lb, &expected);
+    obj["status"] = json!({"loadBalancer":{"ingress":[{"ip":"2001:DB8::5"}]}});
+    let mut obj = write_with_warnings(
+        &a,
+        Method::Put,
+        &format!("{SVCS}/warn/status"),
+        &obj,
+        &[
+            r#"status.loadBalancer.ingress[0]: IPv6 address "2001:DB8::5" should be in RFC 5952 canonical format ("2001:db8::5")"#,
+        ],
+    );
+    obj["metadata"]["labels"] = json!({"updated":"yes"});
+    write_with_warnings(&a, Method::Put, &format!("{SVCS}/warn"), &obj, &expected);
+
+    let mut headless = svc("headless", "ClusterIP");
+    headless["spec"]["clusterIP"] = json!("None");
+    headless["spec"]["sessionAffinity"] = json!("ClientIP");
+    headless["metadata"]["annotations"] =
+        json!({"service.kubernetes.io/topology-aware-hints":"Auto"});
+    write_with_warnings(
+        &a,
+        Method::Post,
+        SVCS,
+        &headless,
+        &[
+            "annotation service.kubernetes.io/topology-aware-hints is deprecated, please use service.kubernetes.io/topology-mode instead",
+            "spec.SessionAffinity is ignored for headless services",
+        ],
+    );
+}
+
+#[test]
+fn networking_warnings_on_policy_writes_and_ingress_status_only() {
+    let a = api();
+    let policy = json!({
+        "apiVersion":"networking.k8s.io/v1", "kind":"NetworkPolicy",
+        "metadata":{"name":"warnings"},
+        "spec":{
+            "podSelector":{},
+            "ingress":[{"from":[{"podSelector":{}},{"ipBlock":{
+                "cidr":"2001:DB8::/32", "except":["2001:db8:1::/48","2001:0db8:2::/48"]
+            }}]}],
+            "egress":[{"to":[{"ipBlock":{"cidr":"2001:db8:0:0::/64"}}]}]
+        }
+    });
+    let expected = [
+        r#"spec.ingress[0].from[1].ipBlock.cidr: IPv6 CIDR value "2001:DB8::/32" should be in RFC 5952 canonical format ("2001:db8::/32")"#,
+        r#"spec.ingress[0].from[1].ipBlock.except[1]: IPv6 CIDR value "2001:0db8:2::/48" should be in RFC 5952 canonical format ("2001:db8:2::/48")"#,
+        r#"spec.egress[0].to[0].ipBlock.cidr: IPv6 CIDR value "2001:db8:0:0::/64" should be in RFC 5952 canonical format ("2001:db8::/64")"#,
+    ];
+    let mut np = write_with_warnings(&a, Method::Post, NPS, &policy, &expected);
+    np["metadata"]["labels"] = json!({"updated":"yes"});
+    let mut np = write_with_warnings(&a, Method::Put, &format!("{NPS}/warnings"), &np, &expected);
+    np["spec"] = json!({"podSelector":{}, "egress":[{"to":[{"ipBlock":{"cidr":"192.0.2.0/24"}}]}]});
+    write_with_warnings(&a, Method::Put, &format!("{NPS}/warnings"), &np, &[]);
+
+    let ingress = json!({
+        "apiVersion":"networking.k8s.io/v1","kind":"Ingress",
+        "metadata":{"name":"address"},
+        "spec":{"defaultBackend":{"service":{"name":"svc","port":{"number":80}}}}
+    });
+    let mut ing = write_with_warnings(&a, Method::Post, INGS, &ingress, &[]);
+    ing["status"] =
+        json!({"loadBalancer":{"ingress":[{"hostname":"edge.test"},{"ip":"2001:DB8::A"}]}});
+    let mut ing = write_with_warnings(
+        &a,
+        Method::Put,
+        &format!("{INGS}/address/status"),
+        &ing,
+        &[
+            r#"status.loadBalancer.ingress[1]: IPv6 address "2001:DB8::A" should be in RFC 5952 canonical format ("2001:db8::a")"#,
+        ],
+    );
+    ing["metadata"]["labels"] = json!({"updated":"yes"});
+    write_with_warnings(&a, Method::Put, &format!("{INGS}/address"), &ing, &[]);
 }
 
 #[test]
@@ -7791,6 +8127,122 @@ fn r5_p0_3_unsafe_delete_rejected_500_for_kinds_without_corrupt_deleter() {
         assert_eq!(
             c, 409,
             "{path} must provide corrupt deleter (409 on healthy): {o}"
+        );
+    }
+}
+
+const SLICES: &str = "/apis/discovery.k8s.io/v1/namespaces/ns/endpointslices";
+
+fn endpoint_slice(name: &str, kind: &str, address: &str) -> Value {
+    json!({"apiVersion":"discovery.k8s.io/v1", "kind":"EndpointSlice",
+        "metadata":{"name":name}, "addressType":kind,
+        "endpoints":[{"addresses":[address]}]})
+}
+
+#[test]
+fn endpoint_slice_generation_tracks_labels_and_submitted_endpoints() {
+    let a = api();
+    let path = format!("{SLICES}/web");
+    let mut obj = endpoint_slice("web", "IPv4", "192.0.2.1");
+    let topology = json!({"kubernetes.io/hostname":"node-a", "topology.kubernetes.io/zone":"west"});
+    obj["endpoints"][0]["deprecatedTopology"] = topology.clone();
+    let mut obj = write_with_warnings(&a, Method::Post, SLICES, &obj, &[]);
+    assert_eq!(obj["metadata"]["generation"], 1);
+    assert!(obj["endpoints"][0].get("deprecatedTopology").is_none());
+    assert!(obj["endpoints"][0].get("nodeName").is_none());
+
+    obj["metadata"]["annotations"] = json!({"a":"b"});
+    let mut obj = write_with_warnings(&a, Method::Put, &path, &obj, &[]);
+    assert_eq!(obj["metadata"]["generation"], 1);
+    obj["metadata"]["labels"] = json!({"kubernetes.io/service-name":"web"});
+    let mut obj = write_with_warnings(&a, Method::Put, &path, &obj, &[]);
+    assert_eq!(obj["metadata"]["generation"], 2);
+
+    // Upstream compares the submitted endpoints before dropping topology.
+    obj["endpoints"][0]["deprecatedTopology"] = topology;
+    let obj = write_with_warnings(&a, Method::Put, &path, &obj, &[]);
+    assert_eq!(obj["metadata"]["generation"], 3);
+    assert!(obj["endpoints"][0].get("deprecatedTopology").is_none());
+    assert!(obj["endpoints"][0].get("nodeName").is_none());
+}
+
+#[test]
+fn endpoint_slice_preserves_only_preexisting_topology_hostnames() {
+    use rk_api_discovery::EndpointSlice;
+
+    let a = api();
+    let path = format!("{SLICES}/legacy");
+    let obj = endpoint_slice("legacy", "IPv4", "192.0.2.1");
+    write_with_warnings(&a, Method::Post, SLICES, &obj, &[]);
+    let key = rk_apiserver::registry::ENDPOINTSLICES.key("ns", "legacy");
+    crate::core_v138::edit_stored(&a, key, |slice: &mut EndpointSlice| {
+        let ep = slice.endpoints.as_mut().unwrap().first_mut().unwrap();
+        ep.deprecated_topology = Some([("kubernetes.io/hostname".into(), "node-a".into())].into());
+    });
+    let (code, mut obj) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(code, 200, "{obj}");
+    obj["metadata"]["labels"] = json!({"app":"web"});
+    let mut obj = write_with_warnings(&a, Method::Put, &path, &obj, &[]);
+    assert_eq!(
+        obj["endpoints"][0]["deprecatedTopology"]["kubernetes.io/hostname"],
+        "node-a"
+    );
+    obj["endpoints"] = json!([
+        {"addresses":["192.0.2.2"], "deprecatedTopology":{"kubernetes.io/hostname":"node-b"}},
+        {"addresses":["192.0.2.3"], "deprecatedTopology":{"kubernetes.io/hostname":"node-a"}},
+        {"addresses":["192.0.2.4"], "deprecatedTopology":{"kubernetes.io/hostname":"node-a"}, "nodeName":"explicit"}
+    ]);
+    let obj = write_with_warnings(&a, Method::Put, &path, &obj, &[]);
+    assert!(obj["endpoints"][0].get("nodeName").is_none());
+    assert_eq!(obj["endpoints"][1]["nodeName"], "node-a");
+    assert_eq!(obj["endpoints"][2]["nodeName"], "explicit");
+    for ep in obj["endpoints"].as_array().unwrap() {
+        assert!(ep.get("deprecatedTopology").is_none());
+    }
+}
+
+#[test]
+fn endpoint_slice_warnings_match_address_type_and_controller_ownership() {
+    let a = api();
+    let obj = endpoint_slice("fqdn", "FQDN", "example.com");
+    let obj = write_with_warnings(
+        &a,
+        Method::Post,
+        SLICES,
+        &obj,
+        &["spec.addressType: FQDN endpoints are deprecated"],
+    );
+    write_with_warnings(&a, Method::Put, &format!("{SLICES}/fqdn"), &obj, &[]);
+
+    let obj = endpoint_slice("v6", "IPv6", "2001:DB8::1");
+    // A new noncanonical IPv6 address fails strict validation. Only
+    // unchanged legacy endpoints can reach the warning path on update.
+    assert_eq!(req(&a, Method::Post, SLICES, obj).0, 422);
+    let obj = endpoint_slice("v6", "IPv6", "2001:db8::1");
+    write_with_warnings(&a, Method::Post, SLICES, &obj, &[]);
+    let key = rk_apiserver::registry::ENDPOINTSLICES.key("ns", "v6");
+    crate::core_v138::edit_stored(&a, key, |slice: &mut rk_api_discovery::EndpointSlice| {
+        let ep = slice.endpoints.as_mut().unwrap().first_mut().unwrap();
+        ep.addresses = Some(vec!["2001:DB8::1".into()]);
+    });
+    let expected = [
+        r#"endpoints[0].addresses[0]: IPv6 address "2001:DB8::1" should be in RFC 5952 canonical format ("2001:db8::1")"#,
+    ];
+    let path = format!("{SLICES}/v6");
+    let (code, mut obj) = req(&a, Method::Get, &path, Value::Null);
+    assert_eq!(code, 200, "{obj}");
+    for owner in [
+        "endpointslice-controller.k8s.io",
+        "endpointslicemirroring-controller.k8s.io",
+        "custom",
+    ] {
+        obj["metadata"]["labels"] = json!({"endpointslice.kubernetes.io/managed-by":owner});
+        obj = write_with_warnings(
+            &a,
+            Method::Put,
+            &path,
+            &obj,
+            if owner == "custom" { &expected } else { &[] },
         );
     }
 }

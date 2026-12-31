@@ -1,5 +1,5 @@
 //! `discovery.k8s.io/v1` defaulting: port of `SetDefaults_EndpointPort`
-//! (Kubernetes v1.37.3); mirrors [`crate::discovery_v1::DEFAULTS`].
+//! (Kubernetes v1.38.0); mirrors [`crate::discovery_v1::DEFAULTS`].
 
 use crate::discovery_v1::{EndpointPort, EndpointSlice};
 

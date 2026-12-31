@@ -39,7 +39,9 @@ RK_PKI="${RK_DATA}/pki"
 run_kube_apiserver() {
   kube::log::status "Starting rustkube server (replaces kube-apiserver + kube-controller-manager)"
   mkdir -p "${RK_DATA}"
-  "${RK_BIN}" server --no-agent --data-dir "${RK_DATA}" \
+  # Upstream starts no scheduler. An asynchronous PodScheduled condition
+  # changes resourceVersion between the two reads in the dry-run tests.
+  "${RK_BIN}" server --no-agent --disable-scheduler --data-dir "${RK_DATA}" \
     --bind-addr "127.0.0.1:${SECURE_API_PORT}" \
     --service-cidr 10.0.0.0/24 \
     --disable coredns,metrics-api,csi \

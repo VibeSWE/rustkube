@@ -7,6 +7,7 @@
 //! `k8s.io/kubernetes/pkg/printers/internalversion/printers.go` (`v1.37.3`).
 
 use std::borrow::Borrow;
+use std::fmt::Write as _;
 
 use rk_api_apiregistration::APIService;
 use rk_api_autoscaling::{HorizontalPodAutoscaler, Scale, autoscaling_v2};
@@ -20,12 +21,22 @@ use rk_api_node::RuntimeClass;
 use rk_api_policy::PodDisruptionBudget;
 use rk_api_resource::{DeviceTaintRule, ResourceClaim};
 use rk_api_scheduling::PriorityClass;
-use rk_api_storage::{CSIDriver, CSINode, StorageClass, VolumeAttachment, VolumeAttributesClass};
+
 use rk_wire::table::{
-    AGE, Column, EVENT_COLUMNS, NAME, Row, col, format_label_selector, human_duration, since,
-    since_micro, table_for_list_with, table_for_object_with, wide,
+    AGE, Column, EVENT_COLUMNS, EventRow, NAME, Row, col, human_duration, since,
+    table_for_list_with, table_for_object_with, wide,
 };
 use rk_wire::{TableOptions, WireError};
+
+mod admission;
+mod resources;
+mod storage;
+pub use admission::*;
+pub use resources::{resource_claim_template, resource_slice, storage_version_migration};
+pub use storage::{
+    csi_driver, csi_node, csi_storage_capacity, storage_class, volume_attachment,
+    volume_attributes_class,
+};
 
 fn dispatch<M: Message>(
     items: &[M],
@@ -120,7 +131,7 @@ fn print_csr(csr: &CertificateSigningRequest, now_unix: i64, row: &mut Row) {
         .expiration_seconds
         .map_or_else(|| "<none>".to_owned(), |s| human_duration(i64::from(s)));
     row.push_str(&csr.metadata.name);
-    row.push_str(&since(&csr.metadata.creation_timestamp, now_unix));
+    row.push_age(&csr.metadata.creation_timestamp, now_unix);
     row.push_str(signer);
     row.push_str(&csr.spec.username);
     row.push_str(&requested_duration);
@@ -160,7 +171,7 @@ fn print_scale(s: &Scale, now_unix: i64, row: &mut Row) {
     row.push_str(&s.metadata.name);
     row.push_int(i64::from(s.spec.replicas));
     row.push_int(i64::from(s.status.replicas));
-    row.push_str(&since(&s.metadata.creation_timestamp, now_unix));
+    row.push_age(&s.metadata.creation_timestamp, now_unix);
 }
 
 /// Server-side `Table` for `autoscaling/v1` `Scale` (upstream
@@ -174,52 +185,26 @@ pub fn scale(s: &Scale, opts: &TableOptions) -> Result<Table, WireError> {
 // events.k8s.io/v1 Event
 // ===========================================================================
 
-fn event_v1_source(e: &EventV1) -> String {
-    let first = |a: &str, b: &str| if a.is_empty() { b } else { a }.to_owned();
-    let component = first(&e.deprecated_source.component, &e.reporting_controller);
-    let instance = first(&e.deprecated_source.host, &e.reporting_instance);
-    if instance.is_empty() {
-        component
-    } else {
-        format!("{component}, {instance}")
-    }
-}
-
 fn print_event_v1(e: &EventV1, now_unix: i64, row: &mut Row) {
-    let first = if e.deprecated_first_timestamp.is_zero() {
-        since_micro(&e.event_time, now_unix)
-    } else {
-        since(&e.deprecated_first_timestamp, now_unix)
-    };
-    let mut last = if e.deprecated_last_timestamp.is_zero() {
-        first.clone()
-    } else {
-        since(&e.deprecated_last_timestamp, now_unix)
-    };
-    let mut count = e.deprecated_count;
-    if let Some(series) = e.series.as_deref() {
-        last = since_micro(&series.last_observed_time, now_unix);
-        count = series.count;
-    } else if count == 0 {
-        count = 1;
+    EventRow {
+        first: &e.deprecated_first_timestamp,
+        last: &e.deprecated_last_timestamp,
+        event_time: &e.event_time,
+        count: e.deprecated_count,
+        series: e
+            .series
+            .as_deref()
+            .map(|s| (s.count, &s.last_observed_time)),
+        object: &e.regarding,
+        source: &e.deprecated_source,
+        controller: &e.reporting_controller,
+        instance: &e.reporting_instance,
+        type_: &e.type_,
+        reason: &e.reason,
+        message: &e.note,
+        name: &e.metadata.name,
     }
-    let obj = &e.regarding;
-    let kind = obj.kind.to_ascii_lowercase();
-    let target = if obj.name.is_empty() {
-        kind
-    } else {
-        format!("{kind}/{}", obj.name)
-    };
-    row.push_str(&last);
-    row.push_str(&e.type_);
-    row.push_str(&e.reason);
-    row.push_str(&target);
-    row.push_str(&obj.field_path);
-    row.push_str(&event_v1_source(e));
-    row.push_str(e.note.trim());
-    row.push_str(&first);
-    row.push_int(i64::from(count));
-    row.push_str(&e.metadata.name);
+    .print(now_unix, row);
 }
 
 /// Server-side `Table` for `events.k8s.io/v1` `Event`.
@@ -256,51 +241,26 @@ const INGRESS_COLUMNS: &[Column] = &[
     AGE,
 ];
 
-fn format_ingress_hosts(ing: &Ingress) -> String {
-    let mut list: Vec<&str> = Vec::new();
-    let max = 3_usize;
-    let mut more = false;
-    for rule in &ing.spec.rules {
-        if list.len() == max {
-            more = true;
-        }
-        if !more && !rule.host.is_empty() {
-            list.push(rule.host.as_str());
-        }
-    }
-    if list.is_empty() {
-        return "*".to_owned();
-    }
-    let joined = list.join(",");
-    if more {
-        format!(
-            "{joined} + {} more...",
-            ing.spec.rules.len().saturating_sub(max)
-        )
-    } else {
-        joined
-    }
-}
-
-fn format_ingress_address(ing: &Ingress) -> String {
-    let mut addrs: Vec<&str> = ing
-        .status
-        .load_balancer
-        .ingress
-        .iter()
-        .filter_map(|i| {
-            if !i.ip.is_empty() {
-                Some(i.ip.as_str())
-            } else if !i.hostname.is_empty() {
-                Some(i.hostname.as_str())
+fn push_ingress_hosts(row: &mut Row, ing: &Ingress) {
+    let rules = &ing.spec.rules;
+    let mut hosts = rules.iter().enumerate().filter(|(_, r)| !r.host.is_empty());
+    // Upstream counts all rules (even wildcard entries) for the suffix,
+    // but only emits it if another rule follows the third named host.
+    match (hosts.next(), hosts.next(), hosts.next()) {
+        (Some((_, a)), Some((_, b)), Some((i, c))) => {
+            let (a, b, c) = (&a.host, &b.host, &c.host);
+            if i + 1 < rules.len() {
+                row.push_formatted(format_args!("{a},{b},{c} + {} more...", rules.len() - 3));
             } else {
-                None
+                row.push_formatted(format_args!("{a},{b},{c}"));
             }
-        })
-        .collect();
-    addrs.sort_unstable();
-    addrs.dedup();
-    addrs.join(",")
+        }
+        (Some((_, a)), Some((_, b)), _) => {
+            row.push_formatted(format_args!("{},{}", a.host, b.host));
+        }
+        (Some((_, a)), _, _) => row.push_str(&a.host),
+        _ => row.push_str("*"),
+    }
 }
 
 /// Server-side `Table` for `networking.k8s.io/v1` `Ingress`.
@@ -318,10 +278,16 @@ pub fn ingress(
         };
         row.push_str(&ing.metadata.name);
         row.push_str(class);
-        row.push_str(&format_ingress_hosts(ing));
-        row.push_str(&format_ingress_address(ing));
+        push_ingress_hosts(row, ing);
+        let addresses = ing
+            .status
+            .load_balancer
+            .ingress
+            .iter()
+            .map(|i| (i.ip.as_str(), i.hostname.as_str()));
+        row.push_load_balancer(addresses, &[], "");
         row.push_str(ports);
-        row.push_str(&since(&ing.metadata.creation_timestamp, now));
+        row.push_age(&ing.metadata.creation_timestamp, now);
     })
 }
 
@@ -343,8 +309,8 @@ pub fn network_policy(
 ) -> Result<Table, WireError> {
     dispatch(items, list, NETWORK_POLICY_COLUMNS, opts, |np, now, row| {
         row.push_str(&np.metadata.name);
-        row.push_str(&format_label_selector(Some(&np.spec.pod_selector)));
-        row.push_str(&since(&np.metadata.creation_timestamp, now));
+        row.push_label_selector(Some(&np.spec.pod_selector));
+        row.push_age(&np.metadata.creation_timestamp, now);
     })
 }
 
@@ -378,23 +344,49 @@ pub fn ingress_class(
             .as_ref()
             .and_then(|a| a.get(DEFAULT_INGRESS_CLASS_ANNOTATION))
             .is_some_and(|v| v == "true");
-        let name = if is_default {
-            format!("{} (default)", ic.metadata.name)
+        if is_default {
+            row.push_formatted(format_args!("{} (default)", ic.metadata.name));
         } else {
-            ic.metadata.name.clone()
-        };
-        let params = match ic.spec.parameters.as_deref() {
-            None => "<none>".to_owned(),
-            Some(p) => match p.api_group.as_deref() {
-                Some(g) => format!("{}.{g}/{}", p.kind, p.name),
-                None => format!("{}/{}", p.kind, p.name),
-            },
-        };
-        row.push_str(&name);
+            row.push_str(&ic.metadata.name);
+        }
         row.push_str(&ic.spec.controller);
-        row.push_str(&params);
-        row.push_str(&since(&ic.metadata.creation_timestamp, now));
+        match ic.spec.parameters.as_deref() {
+            None => row.push_str("<none>"),
+            Some(p) => match p.api_group.as_deref() {
+                Some(g) => row.push_formatted(format_args!("{}.{g}/{}", p.kind, p.name)),
+                None => row.push_formatted(format_args!("{}/{}", p.kind, p.name)),
+            },
+        }
+        row.push_age(&ic.metadata.creation_timestamp, now);
     })
+}
+
+struct ParentRef<'a>(&'a rk_api_networking::ParentReference);
+
+impl std::fmt::Display for ParentRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let p = self.0;
+        // Go strings.ToLower uses simple mappings on the group-resource
+        // only. Namespace and name retain their original spelling.
+        fn lower(f: &mut std::fmt::Formatter<'_>, part: &str) -> std::fmt::Result {
+            if part.is_ascii() && !part.bytes().any(|b| b.is_ascii_uppercase()) {
+                return f.write_str(part);
+            }
+            for ch in part.chars().filter_map(|c| c.to_lowercase().next()) {
+                f.write_char(ch)?;
+            }
+            Ok(())
+        }
+        lower(f, &p.resource)?;
+        if !p.group.is_empty() {
+            f.write_char('.')?;
+            lower(f, &p.group)?;
+        }
+        if !p.namespace.is_empty() {
+            write!(f, "/{}", p.namespace)?;
+        }
+        write!(f, "/{}", p.name)
+    }
 }
 
 const IP_ADDRESS_COLUMNS: &[Column] = &[
@@ -417,28 +409,13 @@ pub fn ip_address(
     opts: &TableOptions,
 ) -> Result<Table, WireError> {
     dispatch(items, list, IP_ADDRESS_COLUMNS, opts, |ip, now, row| {
-        let parent = match ip.spec.parent_ref.as_deref() {
-            None => "<none>".to_owned(),
-            Some(p) => {
-                let gr = if p.group.is_empty() {
-                    p.resource.to_ascii_lowercase()
-                } else {
-                    format!(
-                        "{}.{}",
-                        p.resource.to_ascii_lowercase(),
-                        p.group.to_ascii_lowercase()
-                    )
-                };
-                if p.namespace.is_empty() {
-                    format!("{gr}/{}", p.name)
-                } else {
-                    format!("{gr}/{}/{}", p.namespace, p.name)
-                }
-            }
-        };
         row.push_str(&ip.metadata.name);
-        row.push_str(&parent);
-        row.push_str(&since(&ip.metadata.creation_timestamp, now));
+        if let Some(parent) = ip.spec.parent_ref.as_deref() {
+            row.push_formatted(format_args!("{}", ParentRef(parent)));
+        } else {
+            row.push_str("<none>");
+        }
+        row.push_age(&ip.metadata.creation_timestamp, now);
     })
 }
 
@@ -460,8 +437,13 @@ pub fn service_cidr(
 ) -> Result<Table, WireError> {
     dispatch(items, list, SERVICE_CIDR_COLUMNS, opts, |sc, now, row| {
         row.push_str(&sc.metadata.name);
-        row.push_str(&sc.spec.cidrs.join(","));
-        row.push_str(&since(&sc.metadata.creation_timestamp, now));
+        match sc.spec.cidrs.as_slice() {
+            [] => row.push_str(""),
+            [one] => row.push_str(one),
+            [first, second] => row.push_formatted(format_args!("{first},{second}")),
+            other => row.push_str(&other.join(",")),
+        }
+        row.push_age(&sc.metadata.creation_timestamp, now);
     })
 }
 
@@ -510,7 +492,7 @@ pub fn pod_disruption_budget(
         row.push_str(&min_avail);
         row.push_str(&max_unavail);
         row.push_int(i64::from(pdb.status.disruptions_allowed));
-        row.push_str(&since(&pdb.metadata.creation_timestamp, now));
+        row.push_age(&pdb.metadata.creation_timestamp, now);
     })
 }
 
@@ -548,225 +530,28 @@ const HPA_COLUMNS: &[Column] = &[
     AGE,
 ];
 
-const HPA_METRIC_SPECS_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/metrics";
-const HPA_METRIC_STATUSES_ANNOTATION: &str = "autoscaling.alpha.kubernetes.io/current-metrics";
-const HPA_DEFAULT_CPU_UTILIZATION: i32 = 80;
+use crate::hpa::{METRIC_SPECS_ANNOTATION, METRIC_STATUSES_ANNOTATION};
 
-fn json_str<'a>(v: &'a serde_json::Value, keys: &[&str]) -> Option<&'a str> {
-    for &k in keys {
-        if let Some(s) = v.get(k).and_then(serde_json::Value::as_str) {
-            return Some(s);
-        }
-    }
-    None
-}
-
-fn json_i64(v: &serde_json::Value, keys: &[&str]) -> Option<i64> {
-    for &k in keys {
-        if let Some(n) = v.get(k).and_then(serde_json::Value::as_i64) {
-            return Some(n);
-        }
-    }
-    None
-}
-
-fn format_hpa_resource_metric(
-    spec_obj: &serde_json::Value,
-    status_obj: Option<&serde_json::Value>,
-) -> String {
-    let name = spec_obj
-        .get("name")
-        .and_then(serde_json::Value::as_str)
-        .unwrap_or("");
-    let target_obj = spec_obj.get("target");
-    let current_obj = status_obj.and_then(|s| s.get("current"));
-    let target_avg_val = json_str(spec_obj, &["targetAverageValue"])
-        .or_else(|| target_obj.and_then(|t| json_str(t, &["averageValue"])));
-    if let Some(target_val) = target_avg_val {
-        let current = status_obj
-            .and_then(|s| {
-                json_str(s, &["currentAverageValue"])
-                    .or_else(|| current_obj.and_then(|c| json_str(c, &["averageValue"])))
-            })
-            .unwrap_or("<unknown>");
-        return format!("{name}: {current}/{target_val}");
-    }
-    let current = status_obj
-        .and_then(|s| {
-            json_i64(s, &["currentAverageUtilization"])
-                .or_else(|| current_obj.and_then(|c| json_i64(c, &["averageUtilization"])))
-        })
-        .map_or_else(|| "<unknown>".to_owned(), |v| format!("{v}%"));
-    let target = json_i64(spec_obj, &["targetAverageUtilization"])
-        .or_else(|| target_obj.and_then(|t| json_i64(t, &["averageUtilization"])))
-        .map_or_else(|| "<auto>".to_owned(), |v| format!("{v}%"));
-    format!("{name}: {current}/{target}")
-}
-
-fn format_hpa_annotation_metric(
-    spec: &serde_json::Value,
-    status: Option<&serde_json::Value>,
-) -> String {
-    match spec.get("type").and_then(serde_json::Value::as_str) {
-        Some("External") => {
-            let Some(ext) = spec.get("external") else {
-                return "<unknown type>".to_owned();
-            };
-            let st_ext = status.and_then(|s| s.get("external"));
-            let target_avg = json_str(ext, &["targetAverageValue"]).or_else(|| {
-                ext.get("target")
-                    .and_then(|t| json_str(t, &["averageValue"]))
-            });
-            if let Some(target_val) = target_avg {
-                let current = st_ext
-                    .and_then(|s| {
-                        json_str(s, &["currentAverageValue"]).or_else(|| {
-                            s.get("current")
-                                .and_then(|c| json_str(c, &["averageValue"]))
-                        })
-                    })
-                    .unwrap_or("<unknown>");
-                format!("{current}/{target_val} (avg)")
-            } else {
-                let target_val = json_str(ext, &["targetValue"])
-                    .or_else(|| ext.get("target").and_then(|t| json_str(t, &["value"])))
-                    .unwrap_or("0");
-                let current = st_ext
-                    .and_then(|s| {
-                        json_str(s, &["currentValue"])
-                            .or_else(|| s.get("current").and_then(|c| json_str(c, &["value"])))
-                    })
-                    .unwrap_or("<unknown>");
-                format!("{current}/{target_val}")
-            }
-        }
-        Some("Pods") => {
-            let Some(pods) = spec.get("pods") else {
-                return "<unknown type>".to_owned();
-            };
-            let st_pods = status.and_then(|s| s.get("pods"));
-            let target_val = json_str(pods, &["targetAverageValue"])
-                .or_else(|| {
-                    pods.get("target")
-                        .and_then(|t| json_str(t, &["averageValue"]))
-                })
-                .unwrap_or("0");
-            let current = st_pods
-                .and_then(|s| {
-                    json_str(s, &["currentAverageValue"]).or_else(|| {
-                        s.get("current")
-                            .and_then(|c| json_str(c, &["averageValue"]))
-                    })
-                })
-                .unwrap_or("<unknown>");
-            format!("{current}/{target_val}")
-        }
-        Some("Object") => {
-            let Some(obj) = spec.get("object") else {
-                return "<unknown type>".to_owned();
-            };
-            let st_obj = status.and_then(|s| s.get("object"));
-            let target_avg = json_str(obj, &["averageValue"]).or_else(|| {
-                obj.get("target")
-                    .and_then(|t| json_str(t, &["averageValue"]))
-            });
-            if let Some(target_val) = target_avg {
-                let current = st_obj
-                    .and_then(|s| {
-                        json_str(s, &["averageValue"]).or_else(|| {
-                            s.get("current")
-                                .and_then(|c| json_str(c, &["averageValue"]))
-                        })
-                    })
-                    .unwrap_or("<unknown>");
-                format!("{current}/{target_val} (avg)")
-            } else {
-                let target_val = json_str(obj, &["targetValue"])
-                    .or_else(|| obj.get("target").and_then(|t| json_str(t, &["value"])))
-                    .unwrap_or("0");
-                let current = st_obj
-                    .and_then(|s| {
-                        json_str(s, &["currentValue"])
-                            .or_else(|| s.get("current").and_then(|c| json_str(c, &["value"])))
-                    })
-                    .unwrap_or("<unknown>");
-                format!("{current}/{target_val}")
-            }
-        }
-        Some("Resource") => match spec.get("resource") {
-            Some(r) => format_hpa_resource_metric(r, status.and_then(|s| s.get("resource"))),
-            None => "<unknown type>".to_owned(),
-        },
-        Some("ContainerResource") => match spec.get("containerResource") {
-            Some(r) => {
-                format_hpa_resource_metric(r, status.and_then(|s| s.get("containerResource")))
-            }
-            None => "<unknown type>".to_owned(),
-        },
-        _ => "<unknown type>".to_owned(),
-    }
-}
-
-/// Formats `Targets` mirroring upstream `autoscaling/v1` conversion
-/// (`conversion.go:383-443`) + `formatHPAMetrics` (`printers.go:2543-2642`):
-/// round-trip metric annotations (`autoscaling.alpha.kubernetes.io/metrics` &
-/// `current-metrics`) are parsed first, followed by
-/// `targetCPUUtilizationPercentage`, and when no metrics are specified at all
-/// the implicit default 80% CPU utilization target applies.
 fn format_hpa_targets(hpa: &HorizontalPodAutoscaler) -> String {
-    let ann = hpa.metadata.annotations.as_ref();
-    let other_specs: Vec<serde_json::Value> = ann
-        .and_then(|a| a.get(HPA_METRIC_SPECS_ANNOTATION))
-        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok())
-        .unwrap_or_default();
-    let ann_statuses: Option<Vec<serde_json::Value>> = ann
-        .and_then(|a| a.get(HPA_METRIC_STATUSES_ANNOTATION))
-        .and_then(|raw| serde_json::from_str::<Vec<serde_json::Value>>(raw).ok());
-
-    let cpu_target = hpa.spec.target_cpu_utilization_percentage.or_else(|| {
-        other_specs
-            .is_empty()
-            .then_some(HPA_DEFAULT_CPU_UTILIZATION)
-    });
-
-    let mut entries: Vec<String> =
-        Vec::with_capacity(other_specs.len() + usize::from(cpu_target.is_some()));
-    for (i, spec) in other_specs.iter().enumerate() {
-        let st = ann_statuses.as_deref().and_then(|v| v.get(i));
-        entries.push(format_hpa_annotation_metric(spec, st));
+    if let Some(annotations) = hpa.metadata.annotations.as_ref().filter(|a| {
+        a.contains_key(METRIC_SPECS_ANNOTATION) || a.contains_key(METRIC_STATUSES_ANNOTATION)
+    }) {
+        let (specs, statuses) = crate::hpa::metrics_from_v1(hpa, annotations);
+        return format_hpa_v2_targets(&specs, statuses.as_deref().unwrap_or_default());
     }
-    if let Some(target) = cpu_target {
-        let idx = other_specs.len();
-        let current = if let Some(statuses) = ann_statuses.as_deref() {
-            statuses
-                .get(idx)
-                .and_then(|s| s.get("resource"))
-                .and_then(|r| {
-                    json_i64(r, &["currentAverageUtilization"]).or_else(|| {
-                        r.get("current")
-                            .and_then(|c| json_i64(c, &["averageUtilization"]))
-                    })
-                })
-                .map_or_else(|| "<unknown>".to_owned(), |v| format!("{v}%"))
-        } else {
-            hpa.status
-                .current_cpu_utilization_percentage
-                .map_or_else(|| "<unknown>".to_owned(), |v| format!("{v}%"))
-        };
-        entries.push(format!("cpu: {current}/{target}%"));
-    }
-
-    if entries.is_empty() {
-        return "<none>".to_owned();
-    }
-    const MAX: usize = 2;
-    if entries.len() > MAX {
-        let extra = entries.len() - MAX;
-        let head = entries.get(..MAX).unwrap_or(&entries).join(", ");
-        format!("{head} + {extra} more...")
-    } else {
-        entries.join(", ")
-    }
+    // A plain v1 HPA needs no intermediate metric objects.
+    let target = hpa
+        .spec
+        .target_cpu_utilization_percentage
+        .unwrap_or(rk_api_autoscaling::defaults::DEFAULT_CPU_UTILIZATION);
+    let mut out = String::with_capacity(32);
+    write_utilization(
+        &mut out,
+        "cpu",
+        hpa.status.current_cpu_utilization_percentage,
+        Some(target),
+    );
+    out
 }
 
 /// Server-side `Table` for `autoscaling/v1` `HorizontalPodAutoscaler`.
@@ -791,7 +576,7 @@ pub fn horizontal_pod_autoscaler(
         row.push_str(&min_pods);
         row.push_int(i64::from(hpa.spec.max_replicas));
         row.push_int(i64::from(hpa.status.current_replicas));
-        row.push_str(&since(&hpa.metadata.creation_timestamp, now));
+        row.push_age(&hpa.metadata.creation_timestamp, now);
     })
 }
 
@@ -804,8 +589,24 @@ fn quantity_text(q: Option<&rk_api_meta::Quantity>) -> &str {
     q.map_or("<nil>", rk_api_meta::Quantity::as_str)
 }
 
-/// `formatHPAMetrics` (`printers.go:2543`): each target is paired with the
-/// current metric at the same index of the ORIGINAL slices.
+fn write_utilization(out: &mut String, name: &str, current: Option<i32>, target: Option<i32>) {
+    out.push_str(name);
+    out.push_str(": ");
+    if let Some(n) = current {
+        let _written = write!(out, "{n}%");
+    } else {
+        out.push_str("<unknown>");
+    }
+    out.push('/');
+    if let Some(n) = target {
+        let _written = write!(out, "{n}%");
+    } else {
+        out.push_str("<auto>");
+    }
+}
+
+/// `formatHPAMetrics` (v1.38 printers.go): preserve the original status
+/// indices, but render only the two entries visible in the Targets column.
 fn format_hpa_v2_targets(
     specs: &[autoscaling_v2::MetricSpec],
     statuses: &[autoscaling_v2::MetricStatus],
@@ -815,95 +616,86 @@ fn format_hpa_v2_targets(
     if specs.is_empty() {
         return "<none>".to_owned();
     }
-    let percent =
-        |v: Option<i32>, missing: &str| v.map_or_else(|| missing.to_owned(), |v| format!("{v}%"));
-    let mut list: Vec<String> = Vec::with_capacity(specs.len().min(MAX));
+    let mut out = String::with_capacity(32 * specs.len().min(MAX));
     for (i, spec) in specs.iter().enumerate().take(MAX) {
+        if i != 0 {
+            out.push_str(", ");
+        }
         let status = statuses.get(i);
-        let entry = match spec.type_.as_str() {
-            "External" => spec.external.as_deref().map(|src| {
-                let cur = status
+        let (name, target, current) = match spec.type_.as_str() {
+            "External" => (
+                None,
+                spec.external.as_deref().map(|r| &r.target),
+                status
                     .and_then(|s| s.external.as_deref())
-                    .map(|s| &s.current);
-                match src.target.average_value.as_ref() {
-                    Some(avg) => {
-                        let current = cur
-                            .and_then(|c| c.average_value.as_ref())
-                            .map_or(UNKNOWN, rk_api_meta::Quantity::as_str);
-                        format!("{current}/{} (avg)", avg.as_str())
-                    }
-                    None => format!(
-                        "{}/{}",
-                        cur.map_or(UNKNOWN, |c| quantity_text(c.value.as_ref())),
-                        quantity_text(src.target.value.as_ref())
-                    ),
-                }
-            }),
-            "Pods" => spec.pods.as_deref().map(|src| {
-                let cur = status.and_then(|s| s.pods.as_deref()).map(|s| &s.current);
-                format!(
-                    "{}/{}",
-                    cur.map_or(UNKNOWN, |c| quantity_text(c.average_value.as_ref())),
-                    quantity_text(src.target.average_value.as_ref())
-                )
-            }),
-            "Object" => spec.object.as_deref().map(|src| {
-                let cur = status.and_then(|s| s.object.as_deref()).map(|s| &s.current);
-                match src.target.average_value.as_ref() {
-                    Some(avg) => {
-                        let current = cur
-                            .and_then(|c| c.average_value.as_ref())
-                            .map_or(UNKNOWN, rk_api_meta::Quantity::as_str);
-                        format!("{current}/{} (avg)", avg.as_str())
-                    }
-                    None => format!(
-                        "{}/{}",
-                        cur.map_or(UNKNOWN, |c| quantity_text(c.value.as_ref())),
-                        quantity_text(src.target.value.as_ref())
-                    ),
-                }
-            }),
-            "Resource" | "ContainerResource" => {
-                let (src, cur) = if spec.type_ == "Resource" {
-                    (
-                        spec.resource.as_deref().map(|r| (&r.name, &r.target)),
-                        status
-                            .and_then(|s| s.resource.as_deref())
-                            .map(|s| &s.current),
-                    )
-                } else {
-                    (
-                        spec.container_resource
-                            .as_deref()
-                            .map(|r| (&r.name, &r.target)),
-                        status
-                            .and_then(|s| s.container_resource.as_deref())
-                            .map(|s| &s.current),
-                    )
-                };
-                src.map(|(name, target)| match target.average_value.as_ref() {
-                    Some(avg) => format!(
-                        "{name}: {}/{}",
-                        cur.map_or(UNKNOWN, |c| quantity_text(c.average_value.as_ref())),
-                        avg.as_str()
-                    ),
-                    None => format!(
-                        "{name}: {}/{}",
-                        percent(cur.and_then(|c| c.average_utilization), UNKNOWN),
-                        percent(target.average_utilization, "<auto>")
-                    ),
-                })
-            }
-            _ => None,
+                    .map(|s| &s.current),
+            ),
+            "Object" => (
+                None,
+                spec.object.as_deref().map(|r| &r.target),
+                status.and_then(|s| s.object.as_deref()).map(|s| &s.current),
+            ),
+            "Pods" => (
+                None,
+                spec.pods.as_deref().map(|r| &r.target),
+                status.and_then(|s| s.pods.as_deref()).map(|s| &s.current),
+            ),
+            "Resource" => (
+                spec.resource.as_deref().map(|r| r.name.as_str()),
+                spec.resource.as_deref().map(|r| &r.target),
+                status
+                    .and_then(|s| s.resource.as_deref())
+                    .map(|s| &s.current),
+            ),
+            "ContainerResource" => (
+                spec.container_resource.as_deref().map(|r| r.name.as_str()),
+                spec.container_resource.as_deref().map(|r| &r.target),
+                status
+                    .and_then(|s| s.container_resource.as_deref())
+                    .map(|s| &s.current),
+            ),
+            _ => (None, None, None),
         };
-        list.push(entry.unwrap_or_else(|| "<unknown type>".to_owned()));
+        let Some(target) = target else {
+            out.push_str("<unknown type>");
+            continue;
+        };
+        if let Some(name) = name {
+            if target.average_value.is_none() {
+                write_utilization(
+                    &mut out,
+                    name,
+                    current.and_then(|c| c.average_utilization),
+                    target.average_utilization,
+                );
+                continue;
+            }
+            out.push_str(name);
+            out.push_str(": ");
+        }
+        if name.is_some() || spec.type_ == "Pods" {
+            out.push_str(current.map_or(UNKNOWN, |c| quantity_text(c.average_value.as_ref())));
+            out.push('/');
+            out.push_str(quantity_text(target.average_value.as_ref()));
+        } else if let Some(avg) = target.average_value.as_ref() {
+            out.push_str(
+                current
+                    .and_then(|c| c.average_value.as_ref())
+                    .map_or(UNKNOWN, rk_api_meta::Quantity::as_str),
+            );
+            out.push('/');
+            out.push_str(avg.as_str());
+            out.push_str(" (avg)");
+        } else {
+            out.push_str(current.map_or(UNKNOWN, |c| quantity_text(c.value.as_ref())));
+            out.push('/');
+            out.push_str(quantity_text(target.value.as_ref()));
+        }
     }
-    let ret = list.join(", ");
     if specs.len() > MAX {
-        format!("{ret} + {} more...", specs.len() - MAX)
-    } else {
-        ret
+        let _written = write!(out, " + {} more...", specs.len() - MAX);
     }
+    out
 }
 
 /// Server-side `Table` for `autoscaling/v2` `HorizontalPodAutoscaler`
@@ -933,7 +725,7 @@ pub fn horizontal_pod_autoscaler_v2(
         row.push_str(&min_pods);
         row.push_int(i64::from(hpa.spec.max_replicas));
         row.push_int(i64::from(hpa.status.current_replicas));
-        row.push_str(&since(&hpa.metadata.creation_timestamp, now));
+        row.push_age(&hpa.metadata.creation_timestamp, now);
     })
 }
 
@@ -1008,11 +800,8 @@ const CRON_JOB_COLUMNS: &[Column] = &[
 /// `layoutContainerCells` + `metav1.FormatLabelSelector` of a job spec.
 fn push_job_template_cells(spec: &rk_api_batch::JobSpec, row: &mut Row) {
     let containers = spec.template.spec.containers.as_deref().unwrap_or_default();
-    let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
-    let images: Vec<&str> = containers.iter().map(|c| c.image.as_str()).collect();
-    row.push_str(&names.join(","));
-    row.push_str(&images.join(","));
-    row.push_str(&format_label_selector(spec.selector.as_deref()));
+    row.push_containers(containers);
+    row.push_label_selector(spec.selector.as_deref());
 }
 
 /// `hasJobCondition`: the first condition of that type decides.
@@ -1032,18 +821,6 @@ pub fn job(
 ) -> Result<Table, WireError> {
     dispatch(items, list, JOB_COLUMNS, opts, |job, now, row| {
         let succeeded = job.status.succeeded;
-        let completions = match job.spec.completions {
-            Some(c) => format!("{succeeded}/{c}"),
-            None => match job.spec.parallelism.unwrap_or(0) {
-                p if p > 1 => format!("{succeeded}/1 of {p}"),
-                _ => format!("{succeeded}/1"),
-            },
-        };
-        let duration = match (job.status.start_time, job.status.completion_time) {
-            (None, _) => String::new(),
-            (Some(start), None) => since(&start, now),
-            (Some(start), Some(done)) => human_duration(done.unix_seconds() - start.unix_seconds()),
-        };
         let status = if has_job_condition(job, "Complete") {
             "Complete"
         } else if has_job_condition(job, "Failed") {
@@ -1061,9 +838,23 @@ pub fn job(
         };
         row.push_str(&job.metadata.name);
         row.push_str(status);
-        row.push_str(&completions);
-        row.push_str(&duration);
-        row.push_str(&since(&job.metadata.creation_timestamp, now));
+        match job.spec.completions {
+            Some(c) => row.push_formatted(format_args!("{succeeded}/{c}")),
+            None => match job.spec.parallelism.unwrap_or(0) {
+                p if p > 1 => row.push_formatted(format_args!("{succeeded}/1 of {p}")),
+                _ => row.push_formatted(format_args!("{succeeded}/1")),
+            },
+        }
+        if let Some(start) = job.status.start_time {
+            let end = job
+                .status
+                .completion_time
+                .unwrap_or_else(|| rk_api_meta::Time::from_unix_seconds(now));
+            row.push_duration(&start, &end);
+        } else {
+            row.push_str("");
+        }
+        row.push_age(&job.metadata.creation_timestamp, now);
         push_job_template_cells(&job.spec, row);
     })
 }
@@ -1075,10 +866,6 @@ pub fn cron_job(
     opts: &TableOptions,
 ) -> Result<Table, WireError> {
     dispatch(items, list, CRON_JOB_COLUMNS, opts, |cj, now, row| {
-        let last_schedule = cj
-            .status
-            .last_schedule_time
-            .map_or_else(|| "<none>".to_owned(), |t| since(&t, now));
         // `printBoolPtr`.
         let suspend = match cj.spec.suspend {
             Some(true) => "True",
@@ -1090,8 +877,12 @@ pub fn cron_job(
         row.push_str(cj.spec.time_zone.as_deref().unwrap_or("<none>"));
         row.push_str(suspend);
         row.push_int(i64::try_from(cj.status.active.len()).unwrap_or(i64::MAX));
-        row.push_str(&last_schedule);
-        row.push_str(&since(&cj.metadata.creation_timestamp, now));
+        if let Some(t) = cj.status.last_schedule_time {
+            row.push_age(&t, now);
+        } else {
+            row.push_str("<none>");
+        }
+        row.push_age(&cj.metadata.creation_timestamp, now);
         push_job_template_cells(&cj.spec.job_template.spec, row);
     })
 }
@@ -1130,7 +921,7 @@ pub fn priority_class(
         row.push_str(&pc.metadata.name);
         row.push_int(i64::from(pc.value));
         row.push_bool(pc.global_default);
-        row.push_str(&since(&pc.metadata.creation_timestamp, now));
+        row.push_age(&pc.metadata.creation_timestamp, now);
         row.push_str(pc.preemption_policy.as_deref().unwrap_or(""));
     })
 }
@@ -1182,7 +973,7 @@ pub fn flow_schema(
                 .as_deref()
                 .map_or("<none>", |d| d.type_.as_str()),
         );
-        row.push_str(&since(&fs.metadata.creation_timestamp, now));
+        row.push_age(&fs.metadata.creation_timestamp, now);
         row.push_str(
             fs.status
                 .conditions
@@ -1251,7 +1042,7 @@ pub fn priority_level_configuration(
                 }
             }
         }
-        row.push_str(&since(&pl.metadata.creation_timestamp, now));
+        row.push_age(&pl.metadata.creation_timestamp, now);
     })
 }
 
@@ -1288,7 +1079,7 @@ pub fn cluster_trust_bundle(
                 ctb.spec.signer_name.as_str()
             };
             row.push_str(signer);
-            row.push_str(&since(&ctb.metadata.creation_timestamp, now));
+            row.push_age(&ctb.metadata.creation_timestamp, now);
         },
     )
 }
@@ -1329,7 +1120,7 @@ pub fn pod_certificate_request(
             row.push_str(&pcr.spec.signer_name);
             row.push_str(&pcr.spec.pod_name);
             row.push_str(&pcr.spec.node_name);
-            row.push_str(&since(&pcr.metadata.creation_timestamp, now));
+            row.push_age(&pcr.metadata.creation_timestamp, now);
         },
     )
 }
@@ -1370,274 +1161,8 @@ pub fn api_service(
             Some(c) => row.push_str(&format!("{} ({})", c.status, c.reason)),
             None => row.push_str("Unknown"),
         }
-        row.push_str(&since(&a.metadata.creation_timestamp, now));
+        row.push_age(&a.metadata.creation_timestamp, now);
     })
-}
-
-// ===========================================================================
-// storage.k8s.io/v1
-// ===========================================================================
-
-const STORAGE_CLASS_COLUMNS: &[Column] = &[
-    NAME,
-    col(
-        "Provisioner",
-        "string",
-        "provisioner indicates the type of the provisioner.",
-    ),
-    col(
-        "ReclaimPolicy",
-        "string",
-        "reclaimPolicy controls the reclaimPolicy for dynamically provisioned PersistentVolumes of this storage class. Defaults to Delete.",
-    ),
-    col(
-        "VolumeBindingMode",
-        "string",
-        "volumeBindingMode indicates how PersistentVolumeClaims should be provisioned and bound.  When unset, VolumeBindingImmediate is used. This field is only honored by servers that enable the VolumeScheduling feature.",
-    ),
-    col(
-        "AllowVolumeExpansion",
-        "string",
-        "allowVolumeExpansion shows whether the storage class allow volume expand.",
-    ),
-    AGE,
-];
-
-/// `storageutil.IsDefaultAnnotation`.
-fn is_default_storage_class(sc: &StorageClass) -> bool {
-    let annotation = |k: &str| {
-        sc.metadata
-            .annotations
-            .as_ref()
-            .and_then(|a| a.get(k))
-            .is_some_and(|v| v == "true")
-    };
-    annotation("storageclass.kubernetes.io/is-default-class")
-        || annotation("storageclass.beta.kubernetes.io/is-default-class")
-}
-
-/// `getEffectiveDefaultStorageClass`: of the classes carrying the default
-/// annotation, the most recently created one (ties: the smallest name).
-fn effective_default_storage_class(items: &[StorageClass]) -> Option<&str> {
-    let mut best: Option<&StorageClass> = None;
-    for sc in items.iter().filter(|sc| is_default_storage_class(sc)) {
-        let newer = best.is_none_or(|b| {
-            let (t, bt) = (
-                sc.metadata.creation_timestamp.unix_seconds(),
-                b.metadata.creation_timestamp.unix_seconds(),
-            );
-            t > bt || (t == bt && sc.metadata.name < b.metadata.name)
-        });
-        if newer {
-            best = Some(sc);
-        }
-    }
-    best.map(|sc| sc.metadata.name.as_str())
-}
-
-/// Server-side `Table` for `storage.k8s.io/v1` `StorageClass` (upstream
-/// `printStorageClass` / `printStorageClassList`: only a LIST marks the
-/// effective default class with ` (default)`).
-pub fn storage_class(
-    items: &[StorageClass],
-    list: Option<&ListMeta>,
-    opts: &TableOptions,
-) -> Result<Table, WireError> {
-    let default = match list {
-        Some(_) => effective_default_storage_class(items),
-        None => None,
-    };
-    dispatch(items, list, STORAGE_CLASS_COLUMNS, opts, |sc, now, row| {
-        if default == Some(sc.metadata.name.as_str()) {
-            row.push_str(&format!("{} (default)", sc.metadata.name));
-        } else {
-            row.push_str(&sc.metadata.name);
-        }
-        row.push_str(&sc.provisioner);
-        row.push_str(sc.reclaim_policy.as_deref().unwrap_or("Delete"));
-        row.push_str(sc.volume_binding_mode.as_deref().unwrap_or("Immediate"));
-        row.push_bool(sc.allow_volume_expansion.unwrap_or(false));
-        row.push_str(&since(&sc.metadata.creation_timestamp, now));
-    })
-}
-
-const CSI_DRIVER_COLUMNS: &[Column] = &[
-    NAME,
-    col(
-        "AttachRequired",
-        "boolean",
-        "attachRequired indicates this CSI volume driver requires an attach operation (because it implements the CSI ControllerPublishVolume() method), and that the Kubernetes attach detach controller should call the attach volume interface which checks the volumeattachment status and waits until the volume is attached before proceeding to mounting. The CSI external-attacher coordinates with CSI volume driver and updates the volumeattachment status when the attach operation is complete. If the value is specified to false, the attach operation will be skipped. Otherwise the attach operation will be called.\n\nThis field is immutable.",
-    ),
-    col(
-        "PodInfoOnMount",
-        "boolean",
-        "podInfoOnMount indicates this CSI volume driver requires additional pod information (like podName, podUID, etc.) during mount operations, if set to true. If set to false, pod information will not be passed on mount. Default is false.\n\nThe CSI driver specifies podInfoOnMount as part of driver deployment. If true, Kubelet will pass pod information as VolumeContext in the CSI NodePublishVolume() calls. The CSI driver is responsible for parsing and validating the information passed in as VolumeContext.\n\nThe following VolumeContext will be passed if podInfoOnMount is set to true. This list might grow, but the prefix will be used. \"csi.storage.k8s.io/pod.name\": pod.Name \"csi.storage.k8s.io/pod.namespace\": pod.Namespace \"csi.storage.k8s.io/pod.uid\": string(pod.UID) \"csi.storage.k8s.io/ephemeral\": \"true\" if the volume is an ephemeral inline volume\n                                defined by a CSIVolumeSource, otherwise \"false\"\n\n\"csi.storage.k8s.io/ephemeral\" is a new feature in Kubernetes 1.16. It is only required for drivers which support both the \"Persistent\" and \"Ephemeral\" VolumeLifecycleMode. Other drivers can leave pod info disabled and/or ignore this field. As Kubernetes 1.15 doesn't support this field, drivers can only support one mode when deployed on such a cluster and the deployment determines which mode that is, for example via a command line parameter of the driver.\n\nThis field was immutable in Kubernetes < 1.29 and now is mutable.",
-    ),
-    col(
-        "StorageCapacity",
-        "boolean",
-        "storageCapacity indicates that the CSI volume driver wants pod scheduling to consider the storage capacity that the driver deployment will report by creating CSIStorageCapacity objects with capacity information, if set to true.\n\nThe check can be enabled immediately when deploying a driver. In that case, provisioning new volumes with late binding will pause until the driver deployment has published some suitable CSIStorageCapacity object.\n\nAlternatively, the driver can be deployed with the field unset or false and it can be flipped later when storage capacity information has been published.\n\nThis field was immutable in Kubernetes <= 1.22 and now is mutable.",
-    ),
-    col(
-        "TokenRequests",
-        "string",
-        "tokenRequests indicates the CSI driver needs pods' service account tokens it is mounting volume for to do necessary authentication. Kubelet will pass the tokens in VolumeContext in the CSI NodePublishVolume calls. The CSI driver should parse and validate the following VolumeContext: \"csi.storage.k8s.io/serviceAccount.tokens\": {\n  \"<audience>\": {\n    \"token\": <token>,\n    \"expirationTimestamp\": <expiration timestamp in RFC3339>,\n  },\n  ...\n}\n\nNote: Audience in each TokenRequest should be different and at most one token is empty string. To receive a new token after expiry, RequiresRepublish can be used to trigger NodePublishVolume periodically.",
-    ),
-    col(
-        "RequiresRepublish",
-        "boolean",
-        "requiresRepublish indicates the CSI driver wants `NodePublishVolume` being periodically called to reflect any possible change in the mounted volume. This field defaults to false.\n\nNote: After a successful initial NodePublishVolume call, subsequent calls to NodePublishVolume should only update the contents of the volume. New mount points will not be seen by a running container.",
-    ),
-    col(
-        "Modes",
-        "string",
-        "volumeLifecycleModes defines what kind of volumes this CSI volume driver supports. The default if the list is empty is \"Persistent\", which is the usage defined by the CSI specification and implemented in Kubernetes via the usual PV/PVC mechanism.\n\nThe other mode is \"Ephemeral\". In this mode, volumes are defined inline inside the pod spec with CSIVolumeSource and their lifecycle is tied to the lifecycle of that pod. A driver has to be aware of this because it is only going to get a NodePublishVolume call for such a volume.\n\nFor more information about implementing this mode, see https://kubernetes-csi.github.io/docs/ephemeral-local-volumes.html A driver can support one or more of these modes and more modes may be added in the future.\n\nThis field is beta. This field is immutable.",
-    ),
-    AGE,
-];
-
-/// Server-side `Table` for `storage.k8s.io/v1` `CSIDriver` (upstream
-/// `printCSIDriver`).
-pub fn csi_driver(
-    items: &[CSIDriver],
-    list: Option<&ListMeta>,
-    opts: &TableOptions,
-) -> Result<Table, WireError> {
-    dispatch(items, list, CSI_DRIVER_COLUMNS, opts, |d, now, row| {
-        let spec = &d.spec;
-        row.push_str(&d.metadata.name);
-        row.push_bool(spec.attach_required.unwrap_or(true));
-        row.push_bool(spec.pod_info_on_mount.unwrap_or(false));
-        row.push_bool(spec.storage_capacity.unwrap_or(false));
-        if spec.token_requests.is_empty() {
-            row.push_str("<unset>");
-        } else {
-            let audiences: Vec<&str> = spec
-                .token_requests
-                .iter()
-                .map(|t| t.audience.as_str())
-                .collect();
-            row.push_str(&audiences.join(","));
-        }
-        row.push_bool(spec.requires_republish.unwrap_or(false));
-        if spec.volume_lifecycle_modes.is_empty() {
-            row.push_str("<none>");
-        } else {
-            row.push_str(&spec.volume_lifecycle_modes.join(","));
-        }
-        row.push_str(&since(&d.metadata.creation_timestamp, now));
-    })
-}
-
-const CSI_NODE_COLUMNS: &[Column] = &[
-    NAME,
-    col(
-        "Drivers",
-        "integer",
-        "Drivers indicates the number of CSI drivers registered on the node",
-    ),
-    AGE,
-];
-
-/// Server-side `Table` for `storage.k8s.io/v1` `CSINode` (upstream
-/// `printCSINode`).
-pub fn csi_node(
-    items: &[CSINode],
-    list: Option<&ListMeta>,
-    opts: &TableOptions,
-) -> Result<Table, WireError> {
-    dispatch(items, list, CSI_NODE_COLUMNS, opts, |n, now, row| {
-        let drivers = n.spec.drivers.as_deref().map_or(0, <[_]>::len);
-        row.push_str(&n.metadata.name);
-        row.push_int(i64::try_from(drivers).unwrap_or(i64::MAX));
-        row.push_str(&since(&n.metadata.creation_timestamp, now));
-    })
-}
-
-const VOLUME_ATTACHMENT_COLUMNS: &[Column] = &[
-    NAME,
-    Column {
-        name: "Attacher",
-        type_: "string",
-        format: "name",
-        description: "attacher indicates the name of the volume driver that MUST handle this request. This is the name returned by GetPluginName().",
-        priority: 0,
-    },
-    col(
-        "PV",
-        "string",
-        "persistentVolumeName represents the name of the persistent volume to attach.",
-    ),
-    col(
-        "Node",
-        "string",
-        "nodeName represents the node that the volume should be attached to.",
-    ),
-    col(
-        "Attached",
-        "boolean",
-        "attached indicates the volume is successfully attached. This field must only be set by the entity completing the attach operation, i.e. the external-attacher.",
-    ),
-    AGE,
-];
-
-/// Server-side `Table` for `storage.k8s.io/v1` `VolumeAttachment`
-/// (upstream `printVolumeAttachment`).
-pub fn volume_attachment(
-    items: &[VolumeAttachment],
-    list: Option<&ListMeta>,
-    opts: &TableOptions,
-) -> Result<Table, WireError> {
-    dispatch(
-        items,
-        list,
-        VOLUME_ATTACHMENT_COLUMNS,
-        opts,
-        |va, now, row| {
-            row.push_str(&va.metadata.name);
-            row.push_str(&va.spec.attacher);
-            row.push_str(
-                va.spec
-                    .source
-                    .persistent_volume_name
-                    .as_deref()
-                    .unwrap_or(""),
-            );
-            row.push_str(&va.spec.node_name);
-            row.push_bool(va.status.attached);
-            row.push_str(&since(&va.metadata.creation_timestamp, now));
-        },
-    )
-}
-
-const VOLUME_ATTRIBUTES_CLASS_COLUMNS: &[Column] = &[
-    NAME,
-    col(
-        "DriverName",
-        "string",
-        "driverName is the name of the CSI driver This field is immutable.",
-    ),
-    AGE,
-];
-
-/// Server-side `Table` for `storage.k8s.io/v1` `VolumeAttributesClass`
-/// (upstream `printVolumeAttributesClass`).
-pub fn volume_attributes_class(
-    items: &[VolumeAttributesClass],
-    list: Option<&ListMeta>,
-    opts: &TableOptions,
-) -> Result<Table, WireError> {
-    dispatch(
-        items,
-        list,
-        VOLUME_ATTRIBUTES_CLASS_COLUMNS,
-        opts,
-        |c, now, row| {
-            row.push_str(&c.metadata.name);
-            row.push_str(&c.driver_name);
-            row.push_str(&since(&c.metadata.creation_timestamp, now));
-        },
-    )
 }
 
 // ===========================================================================
@@ -1656,7 +1181,7 @@ pub fn runtime_class(
     dispatch(items, list, RUNTIME_CLASS_COLUMNS, opts, |rc, now, row| {
         row.push_str(&rc.metadata.name);
         row.push_str(&rc.handler);
-        row.push_str(&since(&rc.metadata.creation_timestamp, now));
+        row.push_age(&rc.metadata.creation_timestamp, now);
     })
 }
 
@@ -1704,7 +1229,7 @@ pub fn resource_claim<M: Message + Borrow<ResourceClaim>>(
         let c: &ResourceClaim = c.borrow();
         row.push_str(&c.metadata.name);
         row.push_str(&resource_claim_state(c));
-        row.push_str(&since(&c.metadata.creation_timestamp, now));
+        row.push_age(&c.metadata.creation_timestamp, now);
     })
 }
 
@@ -1760,7 +1285,7 @@ pub fn device_taint_rule<M: Message + Borrow<DeviceTaintRule>>(
                     .as_ref()
                     .map_or_else(String::new, |t| since(t, now)),
             );
-            row.push_str(&since(&r.metadata.creation_timestamp, now));
+            row.push_age(&r.metadata.creation_timestamp, now);
         },
     )
 }
@@ -1788,6 +1313,112 @@ mod tests {
             .iter()
             .map(|c| String::from_utf8_lossy(c.as_json()).into_owned())
             .collect()
+    }
+
+    #[test]
+    fn job_table_duration_uses_elapsed_time_even_for_zero_start() {
+        let mut opts = TableOptions::at(125);
+        opts.include_object = rk_wire::url::IncludeObject::None;
+        let mut j = rk_api_batch::Job::default();
+        j.spec.parallelism = Some(4);
+        j.status.succeeded = 2;
+        let cells =
+            |j: &rk_api_batch::Job| row_cells(&job(std::slice::from_ref(j), None, &opts).unwrap());
+        let printed = cells(&j);
+        assert_eq!(printed.get(2).unwrap(), r#""2/1 of 4""#);
+        assert_eq!(printed.get(3).unwrap(), r#""""#);
+        j.status.start_time = Some(Time::from_unix(65, 750_000_000));
+        assert_eq!(cells(&j).get(3).unwrap(), r#""59s""#);
+        j.status.completion_time = Some(Time::from_unix(185, 500_000_000));
+        assert_eq!(cells(&j).get(3).unwrap(), r#""119s""#);
+        j.status.completion_time = Some(Time::from_unix(63, 900_000_000));
+        assert_eq!(cells(&j).get(3).unwrap(), r#""0s""#);
+        j.status.start_time = Some(Time::ZERO);
+        j.status.completion_time = None;
+        assert_eq!(cells(&j).get(3).unwrap(), r#""292y""#);
+        j.status.start_time = Some(Time::from_unix_seconds(i64::MIN));
+        j.status.completion_time = Some(Time::from_unix_seconds(i64::MAX));
+        assert_eq!(cells(&j).get(3).unwrap(), r#""292y""#);
+    }
+
+    #[test]
+    fn cron_job_table_preserves_empty_and_long_container_fields() {
+        let mut cj = rk_api_batch::CronJob::default();
+        let image = "é".repeat(40);
+        let containers = cj
+            .spec
+            .job_template
+            .spec
+            .template
+            .spec
+            .containers
+            .get_or_insert_default();
+        containers.resize_with(2, Default::default);
+        let worker = containers.last_mut().unwrap();
+        worker.name = "worker".into();
+        worker.image.clone_from(&image);
+        let cells = row_cells(&cron_job(&[cj], None, &TableOptions::at(125)).unwrap());
+        assert_eq!(cells.get(7).unwrap(), r#"",worker""#);
+        assert_eq!(cells.get(8).unwrap(), &format!(r#"",{image}""#));
+        assert_eq!(cells.get(9).unwrap(), r#""\u003cnone\u003e""#);
+    }
+
+    #[test]
+    fn event_v1_uses_core_target_source_and_time_rules() {
+        use rk_api_meta::MicroTime;
+        let opts = TableOptions::at(1000);
+        let mut e = EventV1 {
+            event_time: MicroTime::from_unix(940, 0),
+            reporting_controller: "controller".into(),
+            reporting_instance: "node".into(),
+            note: "  note\n".into(),
+            ..Default::default()
+        };
+        e.regarding.kind = "PÖDİ".into();
+        e.regarding.name = "demo".into();
+        e.deprecated_source.component = "legacy".into();
+        let cells =
+            |e: &EventV1| row_cells(&event_v1(std::slice::from_ref(e), None, &opts).unwrap());
+        assert_eq!(
+            cells(&e),
+            [
+                r#""60s""#,
+                r#""""#,
+                r#""""#,
+                r#""pödi/demo""#,
+                r#""""#,
+                r#""legacy, node""#,
+                r#""note""#,
+                r#""60s""#,
+                "1",
+                r#""""#
+            ]
+        );
+        e.deprecated_first_timestamp = Time::from_unix(970, 0);
+        e.deprecated_last_timestamp = Time::from_unix(980, 0);
+        e.deprecated_count = 2;
+        e.series = Some(Box::new(rk_api_events::EventSeries {
+            count: 4,
+            last_observed_time: MicroTime::from_unix(990, 0),
+        }));
+        e.regarding.name.clear();
+        e.deprecated_source.component.clear();
+        e.reporting_instance.clear();
+        assert_eq!(
+            cells(&e),
+            [
+                r#""10s""#,
+                r#""""#,
+                r#""""#,
+                r#""pödi""#,
+                r#""""#,
+                r#""controller""#,
+                r#""note""#,
+                r#""30s""#,
+                "4",
+                r#""""#
+            ]
+        );
     }
 
     #[test]
@@ -1859,6 +1490,58 @@ mod tests {
             row_cells(&t),
             ["\"web-pdb\"", "\"2\"", "\"N/A\"", "1", "\"60s\""]
         );
+    }
+
+    #[test]
+    fn ingress_table_counts_wildcards_and_sorts_unique_addresses() {
+        use rk_api_networking::{IngressLoadBalancerIngress, IngressRule};
+        let opts = TableOptions::at(1000);
+        let mut ing = Ingress::default();
+        let cells =
+            |ing: &Ingress| row_cells(&ingress(std::slice::from_ref(ing), None, &opts).unwrap());
+        assert_eq!(cells(&ing).get(2).unwrap(), r#""*""#);
+        ing.spec.rules = ["a", "", "b", "c"]
+            .into_iter()
+            .map(|host| IngressRule {
+                host: host.into(),
+                ..Default::default()
+            })
+            .collect();
+        ing.status.load_balancer.ingress = ["b", "a"]
+            .into_iter()
+            .map(|hostname| IngressLoadBalancerIngress {
+                hostname: hostname.into(),
+                ..Default::default()
+            })
+            .collect();
+        let first = cells(&ing);
+        assert_eq!(first.get(2).unwrap(), r#""a,b,c""#);
+        assert_eq!(first.get(3).unwrap(), r#""a,b""#);
+        ing.spec.rules.push(IngressRule::default());
+        ing.status
+            .load_balancer
+            .ingress
+            .push(IngressLoadBalancerIngress {
+                ip: "a".into(),
+                hostname: "ignored".into(),
+                ..Default::default()
+            });
+        let second = cells(&ing);
+        assert_eq!(second.get(2).unwrap(), r#""a,b,c + 2 more...""#);
+        assert_eq!(second.get(3).unwrap(), r#""a,b""#);
+    }
+
+    #[test]
+    fn ip_address_table_lowercases_only_group_resource() {
+        let mut ip = IPAddress::default();
+        ip.spec.parent_ref = Some(Box::new(rk_api_networking::ParentReference {
+            resource: "PÖDİ".into(),
+            group: "API.EXAMPLE".into(),
+            namespace: "Test".into(),
+            name: "Web".into(),
+        }));
+        let cells = row_cells(&ip_address(&[ip], None, &TableOptions::at(1000)).unwrap());
+        assert_eq!(cells.get(1).unwrap(), r#""pödi.api.example/Test/Web""#);
     }
 
     #[test]
@@ -1959,6 +1642,56 @@ mod tests {
     }
 
     #[test]
+    fn hpa_table_pairs_metrics_by_index_and_distinguishes_average_targets() {
+        for (specs, statuses, expected) in [
+            (
+                r#"[{"type":"External","external":{"targetAverageValue":"8"}},{"type":"Object","object":{"targetValue":"6"}}]"#,
+                r#"[{"type":"External","external":{"currentAverageValue":"3"}},{"type":"Object","object":{"currentValue":"2"}}]"#,
+                "3/8 (avg), 2/6",
+            ),
+            (
+                r#"[{"type":"Object","object":{"averageValue":"4"}},{"type":"External","external":{"targetValue":"7"}}]"#,
+                r#"[{"type":"External","external":{"currentValue":"1"}},{"type":"Object","object":{"averageValue":"2"}}]"#,
+                "<unknown>/4 (avg), <unknown>/7",
+            ),
+            (
+                r#"[{"type":"ContainerResource","containerResource":{"name":"cpu","targetAverageUtilization":65}},{"type":"Other"},{"type":"Pods"}]"#,
+                r#"[{"type":"ContainerResource","containerResource":{"name":"cpu","currentAverageUtilization":32}}]"#,
+                "cpu: 32%/65%, <unknown type> + 1 more...",
+            ),
+        ] {
+            let mut hpa = HorizontalPodAutoscaler::default();
+            hpa.metadata.annotations = Some(
+                [
+                    (METRIC_SPECS_ANNOTATION.to_owned(), specs.to_owned()),
+                    (METRIC_STATUSES_ANNOTATION.to_owned(), statuses.to_owned()),
+                ]
+                .into(),
+            );
+            assert_eq!(format_hpa_targets(&hpa), expected);
+        }
+    }
+
+    #[test]
+    fn hpa_table_and_conversion_ignore_invalid_metric_annotations_together() {
+        let mut hpa = HorizontalPodAutoscaler::default();
+        hpa.spec.target_cpu_utilization_percentage = Some(60);
+        hpa.status.current_cpu_utilization_percentage = Some(25);
+        hpa.metadata.annotations = Some([
+            (METRIC_SPECS_ANNOTATION.to_owned(), r#"[{"type":"Pods","pods":{"targetAverageValue":"10"}},{"type":"Pods","pods":{"targetAverageValue":"bad"}}]"#.to_owned()),
+            (METRIC_STATUSES_ANNOTATION.to_owned(), r#"[{"type":"Resource","resource":{"currentAverageUtilization":"bad"}}]"#.to_owned()),
+        ].into());
+        assert_eq!(format_hpa_targets(&hpa), "cpu: 25%/60%");
+        // Explicit null is a successful decode into an empty status slice.
+        hpa.metadata
+            .annotations
+            .as_mut()
+            .unwrap()
+            .insert(METRIC_STATUSES_ANNOTATION.to_owned(), "null".to_owned());
+        assert_eq!(format_hpa_targets(&hpa), "cpu: <unknown>/60%");
+    }
+
+    #[test]
     fn hpa_defaults_to_80pct_cpu_and_formats_v1_metric_annotations() {
         let opts = TableOptions::at(1000);
         let ts = Time::from_unix(940, 0);
@@ -1999,11 +1732,11 @@ mod tests {
         // Annotation-backed v2/v1 round-trip metrics + explicit CPU target (3 metrics -> "+ 1 more...").
         let mut annotations = std::collections::BTreeMap::new();
         annotations.insert(
-            HPA_METRIC_SPECS_ANNOTATION.to_owned(),
+            METRIC_SPECS_ANNOTATION.to_owned(),
             r#"[{"type":"Resource","resource":{"name":"memory","targetAverageValue":"500Mi"}},{"type":"Pods","pods":{"metricName":"qps","targetAverageValue":"100"}}]"#.to_owned(),
         );
         annotations.insert(
-            HPA_METRIC_STATUSES_ANNOTATION.to_owned(),
+            METRIC_STATUSES_ANNOTATION.to_owned(),
             r#"[{"type":"Resource","resource":{"name":"memory","currentAverageValue":"250Mi"}},{"type":"Pods","pods":{"metricName":"qps","currentAverageValue":"50"}},{"type":"Resource","resource":{"name":"cpu","currentAverageUtilization":40}}]"#.to_owned(),
         );
         let ann_hpa = HorizontalPodAutoscaler {

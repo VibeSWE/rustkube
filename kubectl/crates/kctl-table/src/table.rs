@@ -59,6 +59,8 @@ pub struct TableFormatOptions<'a> {
     pub all_namespaces: bool,
     /// Explicit resource prefix for `show_kind`; derived from object kind when absent.
     pub kind_prefix: Option<&'a str>,
+    /// Case-sensitive label keys rendered as additional columns (`-L`/`--label-columns`).
+    pub label_columns: Option<&'a Vec<String>>,
 }
 
 const _: () = assert!(core::mem::size_of::<TableFormatOptions<'static>>() <= 32);
@@ -67,6 +69,7 @@ const _: () = assert!(core::mem::size_of::<TableFormatOptions<'static>>() <= 32)
 enum ColumnPlan {
     Namespace,
     Labels,
+    LabelColumn(usize),
     Table(usize),
 }
 
@@ -122,35 +125,45 @@ fn build_plan(table: &Table, opts: TableFormatOptions<'_>, plan: &mut Vec<Column
             plan.push(ColumnPlan::Table(index));
         }
     }
+    if let Some(label_columns) = opts.label_columns {
+        for index in 0..label_columns.len() {
+            plan.push(ColumnPlan::LabelColumn(index));
+        }
+    }
     if opts.show_labels {
         plan.push(ColumnPlan::Labels);
     }
 }
 
-fn kind_target(plan: &[ColumnPlan], table: &Table) -> Option<usize> {
-    let mut fallback = None;
-    for entry in plan {
-        let ColumnPlan::Table(index) = *entry else {
-            continue;
-        };
-        if fallback.is_none() {
-            fallback = Some(index);
-        }
-        let Some(column) = table.column_definitions.get(index) else {
-            continue;
-        };
-        if column.format.eq_ignore_ascii_case("name") || column.name.eq_ignore_ascii_case("name") {
-            return Some(index);
-        }
-    }
-    fallback
+/// Matches upstream `cli-runtime/pkg/printers/tableprinter.go` (`decorateTable`):
+/// `--show-kind` prefixes only the first `columnDefinitions` entry with
+/// `format == "name"` and `type == "string"`, regardless of visibility, and never
+/// falls back to another column.
+fn kind_target(table: &Table) -> Option<usize> {
+    table
+        .column_definitions
+        .iter()
+        .position(|column| column.format == "name" && column.type_ == "string")
 }
 
-fn render_header(entry: ColumnPlan, table: &Table, buf: &mut ScratchBuf) {
+fn render_header(
+    entry: ColumnPlan,
+    table: &Table,
+    opts: TableFormatOptions<'_>,
+    buf: &mut ScratchBuf,
+) {
     buf.reset();
     match entry {
         ColumnPlan::Namespace => buf.push_str("NAMESPACE"),
         ColumnPlan::Labels => buf.push_str("LABELS"),
+        ColumnPlan::LabelColumn(index) => {
+            if let Some(label) = opts.label_columns.and_then(|cols| cols.get(index)) {
+                let name = label.rsplit('/').next().unwrap_or(label);
+                for byte in name.bytes() {
+                    buf.push_byte(byte.to_ascii_uppercase());
+                }
+            }
+        }
         ColumnPlan::Table(index) => {
             if let Some(column) = table.column_definitions.get(index) {
                 for byte in column.name.bytes() {
@@ -195,9 +208,26 @@ fn render_table_cell(cell: &TableCell, buf: &mut ScratchBuf) {
     }
 }
 
+/// Compares two `(key, value)` label pairs in upstream Kubernetes `labels.Set.String()`
+/// order — lexicographical byte order of `"<key>=<value>"` — without heap allocation.
+#[inline]
+fn cmp_label_pair(left: (&str, &str), right: (&str, &str)) -> core::cmp::Ordering {
+    left.0
+        .bytes()
+        .chain(core::iter::once(b'='))
+        .chain(left.1.bytes())
+        .cmp(
+            right
+                .0
+                .bytes()
+                .chain(core::iter::once(b'='))
+                .chain(right.1.bytes()),
+        )
+}
+
 fn render_labels(row: &TableRow, buf: &mut ScratchBuf, order: &mut Vec<usize>) {
+    // Matches upstream `decorateTable`: rows without an object leave label columns empty.
     let Some(object) = row.object.as_ref() else {
-        buf.push_str("<none>");
         return;
     };
     let labels = object.metadata.metadata.labels.as_slice();
@@ -209,9 +239,13 @@ fn render_labels(row: &TableRow, buf: &mut ScratchBuf, order: &mut Vec<usize>) {
     order.extend(0..labels.len());
     if labels.len() > 1 {
         order.sort_unstable_by(|left, right| {
-            let left_key = labels.get(*left).map_or("", |pair| pair.0.as_str());
-            let right_key = labels.get(*right).map_or("", |pair| pair.0.as_str());
-            left_key.cmp(right_key)
+            let left_pair = labels
+                .get(*left)
+                .map_or(("", ""), |(k, v)| (k.as_str(), v.as_str()));
+            let right_pair = labels
+                .get(*right)
+                .map_or(("", ""), |(k, v)| (k.as_str(), v.as_str()));
+            cmp_label_pair(left_pair, right_pair)
         });
     }
     let mut first = true;
@@ -245,6 +279,21 @@ fn render_cell(
             }
         }
         ColumnPlan::Labels => render_labels(row, buf, order),
+        ColumnPlan::LabelColumn(index) => {
+            if let Some(key) = opts.label_columns.and_then(|cols| cols.get(index)) {
+                if let Some(object) = row.object.as_ref() {
+                    if let Some((_, value)) = object
+                        .metadata
+                        .metadata
+                        .labels
+                        .iter()
+                        .find(|(candidate, _)| candidate == key)
+                    {
+                        buf.push_str(value.as_str());
+                    }
+                }
+            }
+        }
         ColumnPlan::Table(index) => {
             if opts.show_kind && target == Some(index) {
                 write_kind_prefix(row, opts, buf);
@@ -280,7 +329,7 @@ fn emit_line(
         if let Some(row_value) = row {
             render_cell(entry, context.target, row_value, context.opts, buf, order);
         } else {
-            render_header(entry, context.table, buf);
+            render_header(entry, context.table, context.opts, buf);
         }
         let text = buf.as_str();
         out.push_str(text);
@@ -316,10 +365,10 @@ pub fn format_table(
         return Ok(());
     }
     scratch.widths.resize(scratch.plan.len(), 0);
-    let target = kind_target(&scratch.plan, table);
+    let target = opts.show_kind.then(|| kind_target(table)).flatten();
     if !opts.no_headers {
         for (slot, entry) in scratch.widths.iter_mut().zip(scratch.plan.iter().copied()) {
-            render_header(entry, table, &mut scratch.buf);
+            render_header(entry, table, opts, &mut scratch.buf);
             *slot = display_width(scratch.buf.as_str());
         }
     }
@@ -390,43 +439,44 @@ fn build_plan_doc(
             plan.push(ColumnPlan::Table(index));
         }
     }
+    if let Some(label_columns) = opts.label_columns {
+        for index in 0..label_columns.len() {
+            plan.push(ColumnPlan::LabelColumn(index));
+        }
+    }
     if opts.show_labels {
         plan.push(ColumnPlan::Labels);
     }
 }
 
-fn kind_target_doc(doc: &DynDoc, plan: &[ColumnPlan], columns: &[NodeId]) -> Option<usize> {
-    let mut fallback = None;
-    for entry in plan {
-        let ColumnPlan::Table(index) = *entry else {
-            continue;
-        };
-        if fallback.is_none() {
-            fallback = Some(index);
-        }
-        let Some(&col_id) = columns.get(index) else {
-            continue;
-        };
-        let format_is_name = doc
-            .get_field(col_id, "format")
+fn kind_target_doc(doc: &DynDoc, columns: &[NodeId]) -> Option<usize> {
+    columns.iter().position(|&col_id| {
+        doc.get_field(col_id, "format")
             .and_then(|id| doc.as_str(id))
-            .is_some_and(|s| s.eq_ignore_ascii_case("name"));
-        let name_is_name = doc
-            .get_field(col_id, "name")
-            .and_then(|id| doc.as_str(id))
-            .is_some_and(|s| s.eq_ignore_ascii_case("name"));
-        if format_is_name || name_is_name {
-            return Some(index);
-        }
-    }
-    fallback
+            == Some("name")
+            && doc.get_field(col_id, "type").and_then(|id| doc.as_str(id)) == Some("string")
+    })
 }
 
-fn render_header_doc(doc: &DynDoc, entry: ColumnPlan, columns: &[NodeId], buf: &mut ScratchBuf) {
+fn render_header_doc(
+    doc: &DynDoc,
+    entry: ColumnPlan,
+    columns: &[NodeId],
+    opts: TableFormatOptions<'_>,
+    buf: &mut ScratchBuf,
+) {
     buf.reset();
     match entry {
         ColumnPlan::Namespace => buf.push_str("NAMESPACE"),
         ColumnPlan::Labels => buf.push_str("LABELS"),
+        ColumnPlan::LabelColumn(index) => {
+            if let Some(label) = opts.label_columns.and_then(|cols| cols.get(index)) {
+                let name = label.rsplit('/').next().unwrap_or(label);
+                for byte in name.bytes() {
+                    buf.push_byte(byte.to_ascii_uppercase());
+                }
+            }
+        }
         ColumnPlan::Table(index) => {
             if let Some(&col_id) = columns.get(index) {
                 if let Some(name) = doc.get_field(col_id, "name").and_then(|id| doc.as_str(id)) {
@@ -488,9 +538,14 @@ fn render_doc_cell_node(doc: &DynDoc, cell_id: NodeId, buf: &mut ScratchBuf) {
     }
 }
 
-fn render_doc_labels(doc: &DynDoc, object_id: Option<NodeId>, buf: &mut ScratchBuf) {
+fn render_doc_labels(
+    doc: &DynDoc,
+    object_id: Option<NodeId>,
+    buf: &mut ScratchBuf,
+    order: &mut Vec<usize>,
+) {
+    // Matches upstream `decorateTable`: rows without an object leave label columns empty.
     let Some(obj) = object_id else {
-        buf.push_str("<none>");
         return;
     };
     let Some(meta) = doc.get_field(obj, "metadata") else {
@@ -509,9 +564,24 @@ fn render_doc_labels(doc: &DynDoc, object_id: Option<NodeId>, buf: &mut ScratchB
         buf.push_str("<none>");
         return;
     }
-    // DynDoc object entries are already stored in sorted key order.
+    order.clear();
+    order.extend(0..entries.len());
+    if entries.len() > 1 {
+        order.sort_unstable_by(|left, right| {
+            let left_pair = entries.get(*left).map_or(("", ""), |entry| {
+                (doc.entry_key(entry), doc.as_str(entry.val).unwrap_or(""))
+            });
+            let right_pair = entries.get(*right).map_or(("", ""), |entry| {
+                (doc.entry_key(entry), doc.as_str(entry.val).unwrap_or(""))
+            });
+            cmp_label_pair(left_pair, right_pair)
+        });
+    }
     let mut first = true;
-    for entry in entries {
+    for index in order.iter() {
+        let Some(entry) = entries.get(*index) else {
+            continue;
+        };
         let key = doc.entry_key(entry);
         let value = doc.as_str(entry.val).unwrap_or("");
         if !first {
@@ -524,6 +594,7 @@ fn render_doc_labels(doc: &DynDoc, object_id: Option<NodeId>, buf: &mut ScratchB
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_doc_cell(
     doc: &DynDoc,
     entry: ColumnPlan,
@@ -532,6 +603,7 @@ fn render_doc_cell(
     object_id: Option<NodeId>,
     opts: TableFormatOptions<'_>,
     buf: &mut ScratchBuf,
+    order: &mut Vec<usize>,
 ) {
     buf.reset();
     match entry {
@@ -546,7 +618,21 @@ fn render_doc_cell(
                 }
             }
         }
-        ColumnPlan::Labels => render_doc_labels(doc, object_id, buf),
+        ColumnPlan::Labels => render_doc_labels(doc, object_id, buf, order),
+        ColumnPlan::LabelColumn(index) => {
+            if let Some(key) = opts.label_columns.and_then(|cols| cols.get(index)) {
+                if let Some(obj) = object_id {
+                    if let Some(val) = doc
+                        .get_field(obj, "metadata")
+                        .and_then(|meta| doc.get_field(meta, "labels"))
+                        .and_then(|labels| doc.get_field(labels, key.as_str()))
+                        .and_then(|id| doc.as_str(id))
+                    {
+                        buf.push_str(val);
+                    }
+                }
+            }
+        }
         ColumnPlan::Table(index) => {
             if opts.show_kind && target == Some(index) {
                 write_kind_prefix_doc(doc, object_id, opts, buf);
@@ -588,12 +674,18 @@ pub fn format_table_doc(
         return Ok(());
     }
     scratch.widths.resize(scratch.plan.len(), 0);
-    let target = kind_target_doc(doc, &scratch.plan, columns);
-    let need_object = opts.all_namespaces || opts.show_labels || opts.show_kind;
+    let target = opts
+        .show_kind
+        .then(|| kind_target_doc(doc, columns))
+        .flatten();
+    let need_object = opts.all_namespaces
+        || opts.show_labels
+        || (target.is_some() && opts.kind_prefix.is_none())
+        || opts.label_columns.is_some_and(|cols| !cols.is_empty());
 
     if !opts.no_headers {
         for (slot, entry) in scratch.widths.iter_mut().zip(scratch.plan.iter().copied()) {
-            render_header_doc(doc, entry, columns, &mut scratch.buf);
+            render_header_doc(doc, entry, columns, opts, &mut scratch.buf);
             *slot = display_width(scratch.buf.as_str());
         }
     }
@@ -626,7 +718,16 @@ pub fn format_table_doc(
                     }
                 }
                 _ => {
-                    render_doc_cell(doc, entry, target, cells, object_id, opts, &mut scratch.buf);
+                    render_doc_cell(
+                        doc,
+                        entry,
+                        target,
+                        cells,
+                        object_id,
+                        opts,
+                        &mut scratch.buf,
+                        &mut scratch.order,
+                    );
                     display_width(scratch.buf.as_str())
                 }
             };
@@ -652,7 +753,7 @@ pub fn format_table_doc(
     if !opts.no_headers {
         let line_start = out.len();
         for (column, entry) in scratch.plan.iter().copied().enumerate() {
-            render_header_doc(doc, entry, columns, &mut scratch.buf);
+            render_header_doc(doc, entry, columns, opts, &mut scratch.buf);
             let text = scratch.buf.as_str();
             out.push_str(text);
             if column + 1 < col_count {
@@ -700,7 +801,16 @@ pub fn format_table_doc(
                     }
                 }
                 _ => {
-                    render_doc_cell(doc, entry, target, cells, object_id, opts, &mut scratch.buf);
+                    render_doc_cell(
+                        doc,
+                        entry,
+                        target,
+                        cells,
+                        object_id,
+                        opts,
+                        &mut scratch.buf,
+                        &mut scratch.order,
+                    );
                     let text = scratch.buf.as_str();
                     out.push_str(text);
                     display_width(text)

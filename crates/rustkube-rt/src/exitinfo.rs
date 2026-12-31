@@ -29,11 +29,13 @@ pub const UNKNOWN_EXIT_CODE: i32 = 137;
 /// How long a probe-validated (6.15+) kernel may take to publish `PIDFD_INFO_EXIT`
 /// (the anchor reaps on the same wakeup, so this is normally < 1 ms).
 pub const EXIT_PUBLISH_DEADLINE: Duration = Duration::from_secs(2);
-/// `< 6.15` fallback: how long a pidfd-ready exit stays pending waiting for the anchor's
-/// `Reaped` note before it degrades to [`UNKNOWN_EXIT_CODE`]. pidfd readiness and the
-/// anchor's `waitpid` race (both are woken by the same exit), so finalizing on readiness
-/// alone would report a false 137.
-pub const REAPED_NOTE_DEADLINE: Duration = Duration::from_millis(500);
+/// How long a pidfd-ready exit stays pending waiting for the anchor's `Reaped` note
+/// before it degrades to [`UNKNOWN_EXIT_CODE`]. pidfd readiness and the anchor's
+/// `waitpid` race (both are woken by the same exit), and a loaded node can hold the
+/// anchor up for seconds, so a short wait reports a false 137 for a clean exit. A live
+/// anchor always sends the note, so only a status that is really lost waits this long.
+pub const REAPED_NOTE_DEADLINE: Duration = crate::rt::ANCHOR_TIMEOUT;
+const _: () = assert!(REAPED_NOTE_DEADLINE.as_millis() > EXIT_PUBLISH_DEADLINE.as_millis());
 
 /// Parsed `major.minor` from `uname -r` (e.g. `7.0.0-gcp` → 7.0).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -217,16 +219,6 @@ impl ExitInfoSupport {
             Self::ProbeError => "probe-error",
         }
     }
-
-    /// How long an exit whose pidfd fired may stay pending before it degrades to
-    /// [`ExitResolution::Unknown`].
-    #[must_use]
-    pub fn pending_deadline(self) -> Duration {
-        match self {
-            Self::Supported => EXIT_PUBLISH_DEADLINE,
-            Self::IoctlWithoutExit | Self::NoIoctl | Self::ProbeError => REAPED_NOTE_DEADLINE,
-        }
-    }
 }
 
 /// Result of the runtime probe: spawn a child that exits with `expect_code`, reap it,
@@ -323,15 +315,15 @@ pub enum ExitResolution {
 ///   whenever it is reported; not yet published → `Retry`.
 /// * Otherwise (or once a 6.15+ kernel misses [`EXIT_PUBLISH_DEADLINE`]) the anchor's
 ///   `waitpid` status is used as soon as it is known.
-/// * No anchor status yet → `Retry` until `deadline_passed`
-///   ([`ExitInfoSupport::pending_deadline`]), then `Unknown` (137). pidfd readiness
-///   racing ahead of the `Reaped` note therefore never produces a false 137.
+/// * No anchor status yet → `Retry` until the exit has waited [`REAPED_NOTE_DEADLINE`],
+///   then `Unknown` (137). `waited` also counts time the caller itself was stalled, so
+///   it must read every queued `Reaped` note before it accepts `Unknown`.
 #[must_use]
 pub fn resolve_exit(
     support: ExitInfoSupport,
     outcome: IoctlOutcome,
     anchor_status: Option<i32>,
-    deadline_passed: bool,
+    waited: Duration,
 ) -> ExitResolution {
     if support == ExitInfoSupport::Supported {
         if let IoctlOutcome::Exit(raw) = outcome {
@@ -340,7 +332,7 @@ pub fn resolve_exit(
                 source: ExitSource::PidfdInfoExit,
             };
         }
-        if !deadline_passed {
+        if waited < EXIT_PUBLISH_DEADLINE {
             return ExitResolution::Retry;
         }
     }
@@ -349,7 +341,7 @@ pub fn resolve_exit(
             status: WaitStatus::from_raw(raw),
             source: ExitSource::AnchorWaitid,
         },
-        None if deadline_passed => ExitResolution::Unknown,
+        None if waited >= REAPED_NOTE_DEADLINE => ExitResolution::Unknown,
         None => ExitResolution::Retry,
     }
 }
@@ -481,7 +473,7 @@ mod tests {
                 IoctlWithoutExit,
                 IoctlOutcome::NoExitBit,
                 Some(42 << 8),
-                false
+                Duration::ZERO
             ),
             ExitResolution::Resolved {
                 status: WaitStatus::Exited(42),
@@ -490,7 +482,12 @@ mod tests {
         );
         // Reaped task on 6.13/6.14 returns ESRCH → same fallback.
         assert_eq!(
-            resolve_exit(IoctlWithoutExit, IoctlOutcome::Gone, Some(9), false),
+            resolve_exit(
+                IoctlWithoutExit,
+                IoctlOutcome::Gone,
+                Some(9),
+                Duration::ZERO
+            ),
             ExitResolution::Resolved {
                 status: WaitStatus::Signaled {
                     signal: 9,
@@ -502,16 +499,21 @@ mod tests {
         // < 6.13: no ioctl, nothing recorded → wait for `Reaped`, then (only past the
         // deadline) ContainerStatusUnknown / 137.
         assert_eq!(
-            resolve_exit(NoIoctl, IoctlOutcome::NoIoctl, None, false),
+            resolve_exit(NoIoctl, IoctlOutcome::NoIoctl, None, Duration::ZERO),
             ExitResolution::Retry
         );
         assert_eq!(
-            resolve_exit(NoIoctl, IoctlOutcome::NoIoctl, None, true),
+            resolve_exit(NoIoctl, IoctlOutcome::NoIoctl, None, REAPED_NOTE_DEADLINE),
             ExitResolution::Unknown
         );
         // 6.15+: PIDFD_INFO_EXIT always wins, even if the anchor recorded something.
         assert_eq!(
-            resolve_exit(Supported, IoctlOutcome::Exit(42 << 8), Some(7 << 8), false),
+            resolve_exit(
+                Supported,
+                IoctlOutcome::Exit(42 << 8),
+                Some(7 << 8),
+                Duration::ZERO
+            ),
             ExitResolution::Resolved {
                 status: WaitStatus::Exited(42),
                 source: ExitSource::PidfdInfoExit
@@ -519,12 +521,39 @@ mod tests {
         );
         // 6.15+ but not yet reaped → retry, then fall back once the deadline passes.
         assert_eq!(
-            resolve_exit(Supported, IoctlOutcome::NoExitBit, None, false),
+            resolve_exit(Supported, IoctlOutcome::NoExitBit, None, Duration::ZERO),
             ExitResolution::Retry
         );
         assert_eq!(
-            resolve_exit(Supported, IoctlOutcome::NoExitBit, None, true),
+            resolve_exit(
+                Supported,
+                IoctlOutcome::NoExitBit,
+                None,
+                REAPED_NOTE_DEADLINE
+            ),
             ExitResolution::Unknown
+        );
+        // Past the publish deadline: the anchor's status if known, else keep waiting.
+        assert_eq!(
+            resolve_exit(
+                Supported,
+                IoctlOutcome::NoExitBit,
+                Some(0),
+                EXIT_PUBLISH_DEADLINE
+            ),
+            ExitResolution::Resolved {
+                status: WaitStatus::Exited(0),
+                source: ExitSource::AnchorWaitid
+            }
+        );
+        assert_eq!(
+            resolve_exit(
+                Supported,
+                IoctlOutcome::NoExitBit,
+                None,
+                EXIT_PUBLISH_DEADLINE
+            ),
+            ExitResolution::Retry
         );
         // An unvalidated kernel's `Exit` is ignored in favour of the anchor's status.
         assert_eq!(
@@ -532,7 +561,7 @@ mod tests {
                 ExitInfoSupport::ProbeError,
                 IoctlOutcome::Exit(1 << 8),
                 Some(42 << 8),
-                false
+                Duration::ZERO
             ),
             ExitResolution::Resolved {
                 status: WaitStatus::Exited(42),
@@ -555,17 +584,16 @@ mod tests {
                 ExitInfoSupport::NoIoctl => IoctlOutcome::NoIoctl,
                 _ => IoctlOutcome::NoExitBit,
             };
-            assert!(support.pending_deadline() >= Duration::from_millis(100));
             // t0: pidfd readable, anchor has not reaped/notified yet.
             let mut anchor_status = None;
             assert_eq!(
-                resolve_exit(support, outcome, anchor_status, false),
+                resolve_exit(support, outcome, anchor_status, Duration::ZERO),
                 ExitResolution::Retry,
                 "{support:?} must not finalize before Reaped"
             );
             // t1: `Reaped{status=0x2a00}` arrives within the deadline.
             anchor_status = Some(42 << 8);
-            let r = resolve_exit(support, outcome, anchor_status, false);
+            let r = resolve_exit(support, outcome, anchor_status, Duration::ZERO);
             assert_eq!(
                 r,
                 ExitResolution::Resolved {
@@ -592,8 +620,6 @@ mod tests {
         assert_eq!(classify_probe(IoctlOutcome::NoIoctl, 42), NoIoctl);
         assert_eq!(classify_probe(IoctlOutcome::Error(1), 42), ProbeError);
         assert_eq!(classify_probe(IoctlOutcome::Error(9), 42), ProbeError);
-        assert_eq!(Supported.pending_deadline(), EXIT_PUBLISH_DEADLINE);
-        assert_eq!(NoIoctl.pending_deadline(), REAPED_NOTE_DEADLINE);
     }
 
     /// `PIDFD_GET_INFO = _IOWR(0xFF, 11, struct pidfd_info /* 64 B */)`.

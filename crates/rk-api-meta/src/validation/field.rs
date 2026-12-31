@@ -201,7 +201,7 @@ pub enum BadValue {
     Bool(bool),
     /// A composite value already rendered verbatim (normally its
     /// `json.Marshal` form, see [`BadValue::string_list`] /
-    /// [`BadValue::string_map`]; `metav1.Time` renders via its `String()`).
+    /// [`BadValue::string_map`]).
     GoSyntax(String),
 }
 
@@ -241,6 +241,22 @@ impl BadValue {
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Self::GoSyntax(s) => out.push_str(s),
         }
+    }
+}
+
+impl From<&crate::Time> for BadValue {
+    fn from(t: &crate::Time) -> Self {
+        let mut out = Vec::with_capacity(22);
+        t.write_json(&mut out);
+        Self::GoSyntax(String::from_utf8(out).unwrap_or_default())
+    }
+}
+
+impl From<&crate::MicroTime> for BadValue {
+    fn from(t: &crate::MicroTime) -> Self {
+        let mut out = Vec::with_capacity(29);
+        t.write_json(&mut out);
+        Self::GoSyntax(String::from_utf8(out).unwrap_or_default())
     }
 }
 

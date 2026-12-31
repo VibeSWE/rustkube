@@ -1492,3 +1492,433 @@ fn steady_state_domain2_perf_and_allocs() {
         });
     }
 }
+
+#[test]
+fn single_field_selector_allocates_only_owned_output() {
+    for raw in [
+        "spec.nodeName=node-1",
+        "metadata.name==test",
+        "status.phase!=Failed",
+    ] {
+        let (count, _) = profile(|| {
+            let selector = rk_apiserver::selector::FieldSelector::parse(raw).unwrap();
+            std::hint::black_box(selector);
+        });
+        // One Vec<FieldTerm>, one field and one value.
+        assert!(count <= 3, "{raw} allocated {count} times");
+    }
+}
+
+#[test]
+fn canonical_network_warnings_do_not_allocate() {
+    use rk_api_networking::{IPBlock, NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer};
+    use rk_apiserver::ApiKind;
+    let mut policy = NetworkPolicy::default();
+    policy.spec.ingress.push(NetworkPolicyIngressRule {
+        from: vec![NetworkPolicyPeer {
+            ip_block: Some(Box::new(IPBlock {
+                cidr: "2001:db8::/32".into(),
+                except: vec!["2001:db8:1::/48".into(), "2001:db8:2::/48".into()],
+            })),
+            ..Default::default()
+        }],
+        ..Default::default()
+    });
+    let mut svc = rk_api_core::Service::default();
+    svc.spec.cluster_ip = "10.0.0.1".into();
+    svc.spec.cluster_ips = vec!["10.0.0.1".into(), "2001:db8::a".into()];
+    svc.spec.load_balancer_source_ranges = vec!["192.0.2.0/24".into(), "2001:db8::/32".into()];
+    let (count, largest) = profile(|| {
+        assert!(policy.warnings_on_create().is_empty());
+        assert!(svc.warnings_on_update(&svc).is_empty());
+    });
+    assert_eq!((count, largest), (0, 0));
+}
+
+#[test]
+fn repeated_hpa_defaulting_does_not_allocate() {
+    use rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler;
+    use rk_apiserver::ApiKind;
+
+    let mut hpa = HorizontalPodAutoscaler::default();
+    hpa.spec.behavior = Some(Box::default());
+    hpa.apply_defaults();
+    let expected = hpa.clone();
+    let (count, largest) = profile(|| hpa.apply_defaults());
+    assert_eq!(hpa, expected);
+    assert_eq!((count, largest), (0, 0));
+}
+
+#[test]
+fn hpa_table_does_not_allocate_per_extra_metric() {
+    use rk_api_autoscaling::autoscaling_v2::HorizontalPodAutoscaler;
+    use rk_apiserver::ApiKind;
+    use rk_apiserver_presentation::table::horizontal_pod_autoscaler_v2;
+
+    let mut opts = rk_wire::TableOptions::at(1000);
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    opts.no_headers = true;
+    let count = |hpa: &HorizontalPodAutoscaler| {
+        profile(|| {
+            let rows =
+                horizontal_pod_autoscaler_v2(std::slice::from_ref(hpa), None, &opts).unwrap();
+            assert_eq!(rows.rows.as_deref().unwrap().len(), 1);
+        })
+        .0
+    };
+    let mut hpa = HorizontalPodAutoscaler::default();
+    hpa.apply_defaults();
+    let one = count(&hpa);
+    let cpu = hpa.spec.metrics.first().unwrap().clone();
+    hpa.spec.metrics.resize(3, cpu);
+    // The second visible target and the overflow count share a buffer.
+    // Allow one growth of the row's JSON string scratch space.
+    let three = count(&hpa);
+    assert!(
+        three <= one + 1,
+        "one metric: {one}, three metrics: {three}"
+    );
+}
+
+#[test]
+fn event_storage_reuses_the_owned_payload() {
+    use rk_api_events::{Event, EventSeries};
+    use rk_apiserver::ApiKind;
+
+    let opts = rk_wire::DecodeOptions::default();
+    let mut event: Event =
+        rk_wire::decode_json(&event_body("sample"), &opts, &mut Vec::new()).unwrap();
+    event.note = "diagnostic message ".repeat(64);
+    event.metadata.annotations = Some([("example.org/info".into(), "x".repeat(4096))].into());
+    event.related = Some(Box::new(event.regarding.clone()));
+    let mut buf = Vec::new();
+    for series in [false, true] {
+        if series {
+            event.series = Some(Box::new(EventSeries {
+                count: 3,
+                last_observed_time: rk_api_meta::MicroTime::from_unix(1_800_000_000, 0),
+            }));
+        }
+        let original = event.clone();
+        buf.clear();
+        event.encode_for_storage(&mut buf).unwrap();
+        buf.clear();
+        let (calls, largest) = profile(|| event.encode_for_storage(&mut buf).unwrap());
+        assert_eq!(event, original);
+        assert_eq!(Event::decode_from_storage(&buf, &opts).unwrap(), original);
+        let core: rk_api_core::Event = rk_wire::decode_protobuf(&buf, &opts).unwrap();
+        let mut expected = Vec::new();
+        rk_wire::encode_protobuf(&core, &mut expected).unwrap();
+        assert_eq!(buf, expected);
+        assert_eq!(core.message, original.note);
+        assert_eq!(core.involved_object, original.regarding);
+        assert_eq!(core.related, original.related);
+        assert_eq!(core.reporting_component, original.reporting_controller);
+        assert_eq!(core.series.as_ref().map(|s| s.count), series.then_some(3));
+        // Only the storage version's distinct boxed EventSeries may allocate.
+        assert!(
+            calls <= usize::from(series) && largest <= size_of::<rk_api_core::EventSeries>(),
+            "series={series} calls={calls} largest={largest}"
+        );
+    }
+}
+
+#[test]
+fn complete_pod_level_resources_need_no_defaulting_allocations() {
+    use rk_api_core::{
+        Container, Pod, ResourceRequirements, defaults::default_pod_level_resources,
+    };
+    let resources = ResourceRequirements {
+        requests: Some(
+            [
+                ("cpu".into(), rk_api_meta::Quantity::parse("100m").unwrap()),
+                (
+                    "memory".into(),
+                    rk_api_meta::Quantity::parse("100Mi").unwrap(),
+                ),
+            ]
+            .into(),
+        ),
+        ..Default::default()
+    };
+    let mut pod = Pod::default();
+    pod.spec.resources = Some(Box::new(ResourceRequirements {
+        limits: resources.requests.clone(),
+        ..resources
+    }));
+    pod.spec.containers = Some(vec![Container::default(); 2]);
+    for container_requests in [false, true] {
+        if container_requests {
+            for c in pod.spec.containers.iter_mut().flatten() {
+                c.resources.requests =
+                    Some([("cpu".into(), rk_api_meta::Quantity::parse("10m").unwrap())].into());
+            }
+        }
+        let original = pod.clone();
+        let (calls, _) = profile(|| default_pod_level_resources(&mut pod));
+        assert_eq!(pod, original);
+        assert_eq!(calls, 0, "container_requests={container_requests}");
+    }
+}
+
+#[test]
+fn valid_node_status_quantities_do_not_allocate_error_paths() {
+    use rk_api_core::{Node, validation::validate_node_status_update};
+    let mut old = Node::default();
+    old.metadata.name = "worker".into();
+    old.metadata.resource_version = "1".into();
+    let mut new = old.clone();
+    let check =
+        |node: &Node| profile(|| assert!(validate_node_status_update(node, &old).is_empty()));
+    let baseline = check(&new);
+    let quantities: std::collections::BTreeMap<_, _> = [
+        "cpu",
+        "memory",
+        "pods",
+        "ephemeral-storage",
+        "hugepages-2Mi",
+        "hugepages-1Gi",
+    ]
+    .into_iter()
+    .map(|name| (name.to_owned(), rk_api_meta::Quantity::parse("10").unwrap()))
+    .collect();
+    new.status.capacity = Some(quantities.clone());
+    new.status.allocatable = Some(quantities);
+    assert_eq!(check(&new), baseline);
+}
+
+#[test]
+fn pod_status_condition_matching_and_validation_do_not_allocate() {
+    use rk_api_core::{
+        PodCondition, PodSpec, PodStatus,
+        validation::{prepare_pod_status_update, validate_pod_status_update},
+    };
+    let old = PodStatus {
+        pod_ip: "10.1.2.3".into(),
+        pod_ips: ["10.1.2.3", "2001:db8::1"]
+            .map(|ip| rk_api_core::PodIP { ip: ip.into() })
+            .to_vec(),
+        host_ip: "2001:db8::2".into(),
+        host_ips: ["2001:db8::2", "10.1.2.4"]
+            .map(|ip| rk_api_core::HostIP { ip: ip.into() })
+            .to_vec(),
+        conditions: [
+            "PodScheduled",
+            "Initialized",
+            "PodReadyToStartContainers",
+            "Ready",
+            "ContainersReady",
+            "DisruptionTarget",
+        ]
+        .into_iter()
+        .zip(1..)
+        .map(|(name, generation)| PodCondition {
+            type_: name.to_owned(),
+            observed_generation: generation,
+            ..Default::default()
+        })
+        .collect(),
+        ..Default::default()
+    };
+    let path = rk_api_meta::validation::FieldPath::new("status");
+    let spec = PodSpec::default();
+    for (clear, reorder) in [(false, false), (true, false), (true, true)] {
+        let mut updated = old.clone();
+        if clear {
+            for c in &mut updated.conditions {
+                c.observed_generation = 0;
+            }
+        }
+        if reorder {
+            updated.conditions.reverse();
+        }
+        let (calls, _) = profile(|| {
+            prepare_pod_status_update(&mut updated, &old);
+            assert!(validate_pod_status_update(&updated, &old, &spec, &path).is_empty());
+        });
+        assert_eq!(calls, 0);
+        if reorder {
+            updated.conditions.reverse();
+        }
+        assert_eq!(updated, old);
+    }
+}
+
+#[test]
+fn pod_status_strategy_reuses_validation_paths_after_warmup() {
+    use rk_api_core::{Pod, PodIP};
+    use rk_apiserver::ApiKind;
+    let mut old = Pod::default();
+    old.metadata.name = "worker".into();
+    old.metadata.namespace = "default".into();
+    old.metadata.resource_version = "42".into();
+    old.metadata.labels = Some([("app".into(), "worker".into())].into());
+    old.metadata.annotations = Some([("example.org/source".into(), "probe".into())].into());
+    let mut new = old.clone();
+    new.status.phase = "Running".into();
+    new.status.pod_ip = "10.0.0.1".into();
+    new.status.pod_ips = vec![PodIP {
+        ip: new.status.pod_ip.clone(),
+    }];
+    assert!(new.validate_status_update(&old).is_empty());
+    let (calls, largest) = profile(|| assert!(new.validate_status_update(&old).is_empty()));
+    assert_eq!((calls, largest), (0, 0));
+}
+
+#[test]
+fn pod_status_small_device_lists_need_no_duplicate_set_allocations() {
+    use rk_api_core::{Container, ContainerStatus, Pod, ResourceHealth, ResourceStatus};
+    use rk_apiserver::ApiKind;
+    let mut pod = Pod::default();
+    pod.metadata.resource_version = "1".into();
+    let mut container = Container {
+        name: "worker".into(),
+        ..Default::default()
+    };
+    container.resources.requests = Some([("example.org/gpu".into(), "8".parse().unwrap())].into());
+    pod.spec.containers = Some(vec![container]);
+    pod.status.container_statuses.push(ContainerStatus {
+        name: "worker".into(),
+        allocated_resources_status: vec![ResourceStatus {
+            name: "example.org/gpu".into(),
+            resources: (0..8)
+                .map(|i| ResourceHealth {
+                    resource_id: format!("device-{i}"),
+                    health: "Healthy".into(),
+                    message: None,
+                })
+                .collect(),
+        }],
+        ..Default::default()
+    });
+    assert!(pod.validate_status_update(&pod).is_empty());
+    let (calls, largest) = profile(|| assert!(pod.validate_status_update(&pod).is_empty()));
+    assert_eq!((calls, largest), (0, 0));
+}
+
+#[test]
+fn namespace_label_reuses_storage_on_defaulting_and_generated_name_retry() {
+    use rk_api_core::{
+        Namespace,
+        defaults::{LABEL_METADATA_NAME, apply_defaults_namespace},
+    };
+    use rk_apiserver::ApiKind;
+    let mut ns = Namespace::default();
+    ns.metadata.name = "space-12345".into();
+    apply_defaults_namespace(&mut ns);
+    let (calls, _) = profile(|| {
+        apply_defaults_namespace(&mut ns);
+        ns.prepare_named(None);
+        "space-67890".clone_into(&mut ns.metadata.name);
+        ns.prepare_named(Some("space-12345"));
+    });
+    assert_eq!(calls, 0);
+    assert_eq!(
+        ns.metadata
+            .labels
+            .unwrap()
+            .get(LABEL_METADATA_NAME)
+            .unwrap(),
+        "space-67890"
+    );
+}
+
+#[test]
+fn job_tables_allocate_only_retained_cells_and_rows_for_short_templates() {
+    use rk_api_batch::{CronJob, Job};
+    use rk_api_core::Container;
+    use rk_api_meta::{ListMeta, Time};
+    use rk_apiserver_presentation::table;
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let mut job = Job::default();
+    job.spec.template.spec.containers = Some(
+        ["init", "worker"]
+            .map(|name| Container {
+                name: name.into(),
+                image: "example.com/app:v1".into(),
+                ..Default::default()
+            })
+            .to_vec(),
+    );
+    job.spec.completions = Some(10);
+    job.status.succeeded = 4;
+    job.status.start_time = Some(Time::from_unix_seconds(65));
+    let mut cron = CronJob::default();
+    cron.spec.job_template.spec = job.spec.clone();
+    cron.status.last_schedule_time = job.status.start_time;
+    let jobs = vec![job; 10];
+    let crons = vec![cron; 10];
+    let list = ListMeta::default();
+    let (jobs_allocs, _) = profile(|| {
+        let t = table::job(&jobs, Some(&list), &opts).unwrap();
+        assert_eq!(t.rows.unwrap().len(), jobs.len());
+    });
+    let (cron_allocs, _) = profile(|| {
+        let t = table::cron_job(&crons, Some(&list), &opts).unwrap();
+        assert_eq!(t.rows.unwrap().len(), crons.len());
+    });
+    // Each row retains one cells vector and eight or ten JSON values.
+    assert!(jobs_allocs <= 3 + 9 * jobs.len(), "{jobs_allocs}");
+    assert!(cron_allocs <= 3 + 11 * crons.len(), "{cron_allocs}");
+}
+
+#[test]
+fn ingress_table_short_hosts_and_addresses_need_no_temporary_allocations() {
+    use rk_api_networking::{Ingress, IngressLoadBalancerIngress, IngressRule};
+    use rk_apiserver_presentation::table;
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let mut ing = Ingress::default();
+    for (host, ip) in [("app.test", "10.0.0.2"), ("api.test", "10.0.0.1")] {
+        ing.spec.rules.push(IngressRule {
+            host: host.into(),
+            ..Default::default()
+        });
+        ing.status
+            .load_balancer
+            .ingress
+            .push(IngressLoadBalancerIngress {
+                ip: ip.into(),
+                ..Default::default()
+            });
+    }
+    let items = vec![ing; 10];
+    let (calls, _) = profile(|| {
+        let table = table::ingress(&items, Some(&rk_api_meta::ListMeta::default()), &opts).unwrap();
+        assert_eq!(table.rows.unwrap().len(), items.len());
+    });
+    // One cells vector plus six retained JSON values per row.
+    assert!(calls <= 3 + 7 * items.len(), "{calls}");
+}
+
+#[test]
+fn csi_driver_table_writes_short_audiences_and_modes_without_temporary_allocations() {
+    use rk_api_storage::{CSIDriver, TokenRequest};
+    let mut opts = rk_wire::TableOptions::at(125);
+    opts.no_headers = true;
+    opts.include_object = rk_wire::url::IncludeObject::None;
+    let mut driver = CSIDriver::default();
+    driver.spec.token_requests = ["", "vault", "service"]
+        .into_iter()
+        .map(|audience| TokenRequest {
+            audience: audience.into(),
+            ..Default::default()
+        })
+        .collect();
+    driver.spec.volume_lifecycle_modes = vec!["Persistent".into(), "Ephemeral".into()];
+    let items = vec![driver; 10];
+    let (calls, _) = profile(|| {
+        let table = rk_apiserver_presentation::table::csi_driver(
+            &items,
+            Some(&rk_api_meta::ListMeta::default()),
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(table.rows.unwrap().len(), items.len());
+    });
+    // Each row retains one cells vector and eight JSON values.
+    assert!(calls <= 3 + 9 * items.len(), "{calls}");
+}

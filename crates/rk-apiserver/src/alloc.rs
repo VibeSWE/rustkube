@@ -1375,6 +1375,16 @@ fn spec() -> FieldPath {
     FieldPath::new("spec")
 }
 
+/// IP family of a stored `clusterIP`, which may predate the strict IP rules:
+/// leading zeros are tolerated and an IPv4-mapped IPv6 address is IPv4, as in
+/// upstream's `netutils.ParseIPSloppy` / `IsIPv6`.
+fn service_ip_family(ip: &str) -> Option<&'static str> {
+    match rk_api_meta::validation::parse_ip_sloppy(ip)?.to_canonical() {
+        IpAddr::V4(_) => Some("IPv4"),
+        IpAddr::V6(_) => Some("IPv6"),
+    }
+}
+
 /// Upstream `pkg/registry/core/service/storage/storage.go:227-326`
 /// (`defaultOnRead` / `defaultOnReadService`): decorates a stored Service on
 /// read (`GET`, `LIST`, `WATCH`, `DELETE`) and before update (`beginUpdate`,
@@ -1400,7 +1410,7 @@ pub(crate) fn default_on_read_service(svc: &mut Service, families: ClusterIpFami
                 .cluster_ips
                 .iter()
                 .map(|ip| {
-                    if matches!(ip.parse::<IpAddr>(), Ok(IpAddr::V6(_))) {
+                    if service_ip_family(ip) == Some("IPv6") {
                         "IPv6".to_owned()
                     } else {
                         "IPv4".to_owned()
@@ -1684,7 +1694,7 @@ pub fn init_ip_family_fields(
 
     // Loose pre-validation of clusterIP / clusterIPs / ipFamilies / ipFamilyPolicy
     // (alloc.go:155-157).
-    let pre_errs = rk_api_core::validation::validate_service_cluster_ips_related_fields(svc);
+    let pre_errs = rk_api_core::validation::validate_service_cluster_ips_with_old(svc, old);
     if !pre_errs.is_empty() {
         return Err(ApiError::invalid(
             "",
@@ -1703,11 +1713,7 @@ pub fn init_ip_family_fields(
         if ip == "None" {
             break;
         }
-        let fam = match ip.parse::<IpAddr>() {
-            Ok(IpAddr::V4(_)) => "IPv4",
-            Ok(IpAddr::V6(_)) => "IPv6",
-            Err(_) => "unknown",
-        };
+        let fam = service_ip_family(ip).unwrap_or("unknown");
         if i >= svc.spec.ip_families.len() {
             if !cluster_families.contains(fam) {
                 el.push(FieldError::invalid(
@@ -2987,6 +2993,25 @@ impl<S: KvStore> ApiPipeline<S> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stored `clusterIP` written before strict IP validation keeps its
+    /// IPv4 family on read and survives an update that omits `ipFamilies`.
+    #[test]
+    fn service_legacy_cluster_ip_formats_stay_ipv4() {
+        for ip in ["010.96.0.10", "::ffff:10.96.0.10"] {
+            let mut old = Service::default();
+            old.spec.type_ = "ClusterIP".into();
+            old.spec.cluster_ip = ip.into();
+            default_on_read_service(&mut old, ClusterIpFamilies::SingleV4);
+            assert_eq!(old.spec.ip_families, ["IPv4"], "{ip}");
+
+            let mut new = old.clone();
+            new.spec.ip_families.clear();
+            init_ip_family_fields(&mut new, Some(&old), ClusterIpFamilies::SingleV4).unwrap();
+            assert_eq!(new.spec.ip_families, ["IPv4"], "{ip}");
+            assert!(init_ip_family_fields(&mut new, None, ClusterIpFamilies::SingleV4).is_err());
+        }
+    }
 
     #[test]
     fn cidr_bounds_and_membership() {

@@ -322,6 +322,14 @@ const GET_FLAGS: &[Candidate] = &[
         "--watch",
         "Watch the resource(s) until the desired condition is met",
     ),
+    (
+        "--watch-only",
+        "Watch for changes to the requested object(s), without listing/getting first",
+    ),
+    (
+        "--output-watch-events",
+        "Output watch event objects when --watch or --watch-only is used",
+    ),
     ("-l", "Label selector to filter on"),
     ("--selector", "Label selector to filter on"),
     ("--field-selector", "Selector (field query) to filter on"),
@@ -340,6 +348,14 @@ const GET_FLAGS: &[Candidate] = &[
     (
         "--show-labels",
         "When printing, show all labels as the last column",
+    ),
+    (
+        "-L",
+        "Accepts a comma separated list of labels that are going to be presented as columns",
+    ),
+    (
+        "--label-columns",
+        "Accepts a comma separated list of labels that are going to be presented as columns",
     ),
     (
         "--show-kind",
@@ -629,6 +645,19 @@ const API_RESOURCES_FLAGS: &[Candidate] = &[
         "--api-group",
         "Limit to resources in the specified API group",
     ),
+    (
+        "--verbs",
+        "Limit to resources that support the specified verbs",
+    ),
+    (
+        "--categories",
+        "Limit to resources that belong to the specified categories",
+    ),
+    (
+        "--sort-by",
+        "If non-empty, sort list of resources using specified field (name or kind)",
+    ),
+    ("--cached", "Use the cached list of resources if available"),
     (
         "--no-headers",
         "When using the default output format, don't print headers",
@@ -942,6 +971,7 @@ const OUTPUT_FORMATS: &[Candidate] = &[
     ("name", "Resource names only"),
     ("wide", "Wide table output"),
     ("jsonpath", "Go-style jsonpath expression"),
+    ("jsonpath-file", "Go-style jsonpath template file"),
     (
         "jsonpath-as-json",
         "Go-style jsonpath expression rendered as JSON",
@@ -1105,6 +1135,8 @@ fn command_flag_takes_value(command: &str, name: &str) -> bool {
             "-o" | "--output"
                 | "-l"
                 | "--selector"
+                | "-L"
+                | "--label-columns"
                 | "--field-selector"
                 | "--sort-by"
                 | "--subresource"
@@ -1201,7 +1233,10 @@ fn command_flag_takes_value(command: &str, name: &str) -> bool {
                 | "--client-certificate"
                 | "--client-key"
         ),
-        "api-resources" => matches!(name, "--api-group" | "-o" | "--output"),
+        "api-resources" => matches!(
+            name,
+            "--api-group" | "--verbs" | "--categories" | "--sort-by" | "-o" | "--output"
+        ),
         "version" => matches!(name, "-o" | "--output"),
         "kustomize" => matches!(name, "--load-restrictor"),
         "describe" => matches!(name, "-l" | "--selector"),

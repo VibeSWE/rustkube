@@ -1634,8 +1634,15 @@ where
         // that cannot be repaired fails the bootstrap — readiness waits —
         // without starving the rest.
         let mut first_err: Option<ApiError> = None;
-        for g in snap.groups() {
-            for v in &g.versions {
+        // Each group-version has a distinct key. Issue a bounded window
+        // of registrations so the WAL can group their durable commits.
+        // Join in catalog order to preserve first-error semantics. No task
+        // escapes the pass if startup is cancelled.
+        let jobs = snap
+            .groups()
+            .iter()
+            .flat_map(|g| g.versions.iter().map(move |v| (g, v)))
+            .filter_map(|(g, v)| {
                 // The built-in metrics API is automanaged `onstart` like
                 // any built-in, but keeps metrics-server's manifest
                 // priorities (`100` / `100`) and never takes back a
@@ -1649,7 +1656,7 @@ where
                 // an external owner is deleted (and steps aside while one
                 // is stored, see `sync_local_api_service`).
                 if builtin && !metrics && seeded.contains(&name) {
-                    continue;
+                    return None;
                 }
                 let spec = APIServiceSpec {
                     group: g.name.clone(),
@@ -1662,25 +1669,18 @@ where
                     },
                     ..APIServiceSpec::default()
                 };
-                let synced = Box::pin(self.sync_local_api_service(
-                    &name,
-                    existing.get(&name),
-                    &spec,
-                    builtin,
-                    metrics,
-                    &w,
-                ))
-                .await;
-                let confirmed = keep_first_error(&mut first_err, synced);
-                if builtin && confirmed {
-                    // Recorded only once confirmed (created, already
-                    // matching/user-owned, or repaired): a repair that
-                    // exhausted its conflict retries never marks the name
-                    // seeded, so the next reconcile retries it cleanly
-                    // while a later item's failure never re-seeds one
-                    // already confirmed.
-                    st.mark_onstart_seeded(name);
-                }
+                Some((name, spec, builtin, metrics))
+            })
+            .collect::<Vec<_>>();
+        for chunk in jobs.chunks(4) {
+            let (a, b, c, d) = tokio::join!(
+                self.sync_registration(chunk.first(), st, &existing, &w),
+                self.sync_registration(chunk.get(1), st, &existing, &w),
+                self.sync_registration(chunk.get(2), st, &existing, &w),
+                self.sync_registration(chunk.get(3), st, &existing, &w),
+            );
+            for result in [a, b, c, d] {
+                keep_first_error(&mut first_err, result);
             }
         }
         // The built-in metrics API disabled: a local `onstart` one an
@@ -1701,6 +1701,31 @@ where
             st.mark_onstart_seeded(BUILTIN_METRICS_API_SERVICE.to_owned());
         }
         first_err.map_or(pruned, Err)
+    }
+
+    async fn sync_registration(
+        &self,
+        job: Option<&(String, APIServiceSpec, bool, bool)>,
+        st: &AggregationState,
+        existing: &BTreeMap<String, APIService>,
+        w: &WriteOpts<'_>,
+    ) -> ApiResult<bool> {
+        let Some((name, spec, builtin, metrics)) = job else {
+            return Ok(false);
+        };
+        let confirmed = Box::pin(self.sync_local_api_service(
+            name,
+            existing.get(name),
+            spec,
+            *builtin,
+            *metrics,
+            w,
+        ))
+        .await?;
+        if *builtin && confirmed {
+            st.mark_onstart_seeded(name.clone());
+        }
+        Ok(confirmed)
     }
 
     /// Creates or repairs one local `APIService`. A `404` / `409` (a
@@ -3893,6 +3918,33 @@ mod tests {
             default_version_priority("v1")
         );
         assert!(is_available(&repaired));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_submits_independent_registrations_before_the_first_commit() {
+        let store = HookedStore::new();
+        let p = Arc::new(
+            ApiPipeline::new(store.clone())
+                .with_aggregation(AggregationConfig::generate("").unwrap()),
+        );
+        let mut rx = HookedStore::arm(&store.before_txn, b"apiservices");
+        let pass = tokio::spawn(async move { p.bootstrap_aggregation().await });
+        let mut pending = Vec::new();
+        for _ in 0..4 {
+            pending.push(
+                tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                    .await
+                    .expect("independent registrations should overlap")
+                    .expect("bootstrap still active"),
+            );
+        }
+        assert!(!pass.is_finished());
+        assert!(rx.is_empty());
+        HookedStore::disarm(&store.before_txn);
+        for resume in pending {
+            resume.send(()).unwrap();
+        }
+        pass.await.unwrap().unwrap();
     }
 
     /// Astra R3 P1-4: a `409 Conflict` while repairing the built-in local

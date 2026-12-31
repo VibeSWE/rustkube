@@ -337,6 +337,7 @@ fn longest_policy_period(rules: &HPAScalingRules) -> i32 {
     rules
         .policies
         .iter()
+        .flatten()
         .map(|p| p.period_seconds)
         .max()
         .unwrap_or(0)
@@ -362,7 +363,7 @@ fn scale_up_limit_with_rules(
     };
     // For scaling up, the lowest change (`Min`) is the minimum value.
     let mut result = if min_change { i32::MAX } else { i32::MIN };
-    for policy in &rules.policies {
+    for policy in rules.policies.iter().flatten() {
         let added = replicas_change_per_period(policy.period_seconds, up, now);
         let deleted = replicas_change_per_period(policy.period_seconds, down, now);
         let period_start = current_replicas - added + deleted;
@@ -399,7 +400,7 @@ fn scale_down_limit_with_rules(
     };
     // For scaling down, the lowest change (`Min`) is the maximum value.
     let mut result = if min_change { i32::MIN } else { i32::MAX };
-    for policy in &rules.policies {
+    for policy in rules.policies.iter().flatten() {
         let added = replicas_change_per_period(policy.period_seconds, up, now);
         let deleted = replicas_change_per_period(policy.period_seconds, down, now);
         let period_start = current_replicas - added + deleted;

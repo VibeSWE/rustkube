@@ -7,7 +7,7 @@
 set -u
 rid=${1:?run id}; role=${2:?role}; base=${3:-/var/lib/rk-two-node}
 case "$rid" in *[!a-z0-9]* | "") echo "NO_LOGS: bad run id '$rid'"; exit 2 ;; esac
-case "$role" in server | agent) ;; *) echo "NO_LOGS: bad role '$role'"; exit 2 ;; esac
+case "$role" in server | agent | agent[2-9]) ;; *) echo "NO_LOGS: bad role '$role'"; exit 2 ;; esac
 d=$base/rk2n-$rid-$role
 [ -d "$d" ] || { echo "NO_LOGS: run dir $d missing"; exit 0; }
 n=0

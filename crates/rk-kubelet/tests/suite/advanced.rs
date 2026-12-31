@@ -3970,6 +3970,55 @@ async fn f340_r4_11_a_resize_stop_is_never_repeated() {
     h.kubelet.shutdown().await;
 }
 
+/// Upstream v1.38 conformance `pod_level_resources.go`: "should support
+/// pod-level resource limits and requests specification", plus its Burstable
+/// sibling with containers that are Guaranteed on their own: the QoS class of
+/// a Running pod comes from `spec.resources`, which stays as submitted.
+#[tokio::test(start_paused = true)]
+async fn running_pod_qos_comes_from_pod_level_resources() {
+    let h = Harness::start().await;
+    let bare = vec![container("c1"), container("c2")];
+    let guaranteed = vec![sized("c1", "20m", "20Mi"), sized("c2", "30m", "30Mi")];
+    for (name, requests, containers, qos, oom_score_adj) in [
+        ("plr-g", ("100m", "100Mi"), bare, "Guaranteed", Some(-997)),
+        ("plr-b", ("50m", "50Mi"), guaranteed, "Burstable", None),
+    ] {
+        let resources = Some(Box::new(v1::ResourceRequirements {
+            requests: list(requests.0, requests.1),
+            limits: list("100m", "100Mi"),
+            ..v1::ResourceRequirements::default()
+        }));
+        let mut p = pod(name, containers);
+        p.spec.resources.clone_from(&resources);
+        let submitted = h.create_pod(&p);
+        ready(&h, name).await;
+
+        let live = h.pod(name).expect("pod");
+        assert_eq!(live.status.phase, "Running", "{name}");
+        assert_eq!(live.status.qos_class, qos, "{name}");
+        assert_eq!(live.spec.resources, resources, "{name}");
+        assert_eq!(live.spec.containers, submitted.spec.containers, "{name}");
+        assert_eq!(live.status.resources, resources, "{name}");
+        assert_eq!(
+            live.status.allocated_resources,
+            list(requests.0, requests.1),
+            "{name}"
+        );
+        for c in ["c1", "c2"] {
+            let st = status_of(&live, c).expect("container status");
+            assert!(st.ready && st.state.running.is_some(), "{name}/{c}");
+            let adj =
+                h.rt.container_oom_score_adj(&runtime_id(&h, name, c))
+                    .expect("oom_score_adj");
+            match oom_score_adj {
+                Some(want) => assert_eq!(adj, want, "{name}/{c}"),
+                None => assert!((3..1000).contains(&adj), "{name}/{c}: {adj}"),
+            }
+        }
+    }
+    h.kubelet.shutdown().await;
+}
+
 /// PLR (`InPlacePodLevelResourcesVerticalScaling`): `pod.status.allocatedResources`
 /// and `pod.status.resources`, container cgroup inheritance of `spec.resources.limits`,
 /// `oom_score_adj` for Guaranteed pods (`-997`), in-place propagation when

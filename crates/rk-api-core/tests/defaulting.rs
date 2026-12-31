@@ -597,3 +597,29 @@ fn pod_level_resources_default_missing_requests_and_limits_idempotent() {
     rk_api_core::defaults::default_pod_level_resources(&mut pod);
     assert_eq!(pod, once);
 }
+
+/// `namespaceStrategy.PrepareForCreate` (v1.38.0) replaces the whole status
+/// with `{phase: Active}`, and appends the `kubernetes` finalizer once.
+#[test]
+fn namespace_create_resets_client_status() {
+    let mut ns = core_v1::Namespace::default();
+    ns.spec.finalizers = vec!["example.com/hold".to_owned()];
+    ns.status.phase = "Terminating".to_owned();
+    ns.status.conditions = vec![core_v1::NamespaceCondition {
+        type_: "NamespaceContentRemaining".to_owned(),
+        status: "True".to_owned(),
+        ..Default::default()
+    }];
+    rk_api_core::defaults::prepare_namespace_for_create(&mut ns);
+    assert_eq!(
+        ns.status,
+        core_v1::NamespaceStatus {
+            phase: "Active".to_owned(),
+            ..Default::default()
+        }
+    );
+    assert_eq!(ns.spec.finalizers, ["example.com/hold", "kubernetes"]);
+    let once = ns.clone();
+    rk_api_core::defaults::prepare_namespace_for_create(&mut ns);
+    assert_eq!(ns, once);
+}

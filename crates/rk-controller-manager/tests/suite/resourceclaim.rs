@@ -1352,7 +1352,7 @@ async fn r10_p1_6_slot_reassignment_racing_superseded_delete_never_loses_claim()
         //    cleanup's Pod read), the writer assigns it to slot `b`.
         let claim_a_c = claim_a.clone();
         let reassigned = Arc::clone(&reassigned_c);
-        srv.on_write("resource.k8s.io", "resourceclaims", &claim_a, move |srv| {
+        srv.on_delete("resource.k8s.io", "resourceclaims", &claim_a, move |srv| {
             let mut p = srv.get::<Pod>("dra", "race-pod").unwrap();
             p.status.resource_claim_statuses = vec![
                 rk_api_core::PodResourceClaimStatus {

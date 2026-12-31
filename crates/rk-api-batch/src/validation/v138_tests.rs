@@ -1,6 +1,9 @@
 //! Rules `pkg/apis/batch/validation/validation.go` gained in v1.38.0.
 
 use rk_api_core::core_v1::Container;
+use rk_api_scheduling::scheduling_v1::{
+    WorkloadPodGroupDisruptionMode, WorkloadPodGroupSchedulingPolicy,
+};
 
 use super::*;
 use crate::batch_v1::PodFailurePolicy;
@@ -173,4 +176,95 @@ fn cron_job_template_delegation_annotations() {
         &[(GROUP_TEMPLATE_NAME_ANNOTATION, "t2")],
     );
     assert_eq!(bodies(&validate_cron_job_update(&new, &old)), want);
+}
+
+/// A CronJob whose template already has `spec.scheduling`.
+fn scheduled_cron_job() -> CronJob {
+    let mut cj = cron_job();
+    cj.spec.job_template.spec.scheduling = Some(Box::default());
+    cj
+}
+
+#[test]
+fn scheduling_excludes_scheduling_group() {
+    let old = scheduled_cron_job();
+    let mut new = old.clone();
+    new.spec.job_template.spec.template.spec.scheduling_group = Some(Box::default());
+    let want = ["spec.jobTemplate.spec.scheduling: Invalid value: \
+         must not be set together with template.spec.schedulingGroup"];
+    assert_eq!(bodies(&validate_cron_job(&new)), want);
+    assert_eq!(bodies(&validate_cron_job_update(&new, &old)), want);
+    // A stored combination stays updatable.
+    let mut next = new.clone();
+    next.spec.job_template.spec.parallelism = Some(3);
+    assert!(validate_cron_job_update(&next, &new).is_empty());
+}
+
+#[test]
+fn scheduling_excludes_delegation_annotations() {
+    let pair = [
+        (WORKLOAD_NAME_ANNOTATION, "w"),
+        (GROUP_TEMPLATE_NAME_ANNOTATION, "t"),
+    ];
+    let want = |path: &str, key: &str| {
+        format!("{path}: Invalid value: must not be set together with the {key} annotation")
+    };
+    let path = "spec.jobTemplate.spec.scheduling";
+    let old = scheduled_cron_job();
+    let mut new = old.clone();
+    annotate(&mut new.spec.job_template.metadata, &pair);
+    // Only the first conflicting annotation is reported.
+    let first = [want(path, WORKLOAD_NAME_ANNOTATION)];
+    assert_eq!(bodies(&validate_cron_job(&new)), first);
+    assert_eq!(bodies(&validate_cron_job_update(&new, &old)), first);
+    // The carve-out for stored objects is per annotation.
+    let mut half = old;
+    annotate(&mut half.spec.job_template.metadata, &pair[..1]);
+    assert_eq!(
+        bodies(&validate_cron_job_update(&new, &half)),
+        [want(path, GROUP_TEMPLATE_NAME_ANNOTATION)]
+    );
+    assert!(validate_cron_job_update(&new, &new).is_empty());
+
+    let mut j = job();
+    j.spec.scheduling = Some(Box::default());
+    annotate(&mut j.metadata, &pair);
+    let want = want("spec.scheduling", WORKLOAD_NAME_ANNOTATION);
+    assert!(bodies(&validate_job(&j)).contains(&want));
+    assert!(validate_job_update(&j, &j).is_empty());
+}
+
+#[test]
+fn all_disruption_needs_a_gang_policy() {
+    let with_policy = |policy: Option<WorkloadPodGroupSchedulingPolicy>| {
+        let mut cj = scheduled_cron_job();
+        let sched = cj.spec.job_template.spec.scheduling.as_mut().unwrap();
+        sched.scheduling_policy = policy.map(Box::new);
+        sched.disruption_mode = Some(Box::new(WorkloadPodGroupDisruptionMode {
+            all: Some(Box::default()),
+            ..WorkloadPodGroupDisruptionMode::default()
+        }));
+        cj
+    };
+    let empty = WorkloadPodGroupSchedulingPolicy::default;
+    let (mut gang, mut basic) = (empty(), empty());
+    gang.gang = Some(Box::default());
+    basic.basic = Some(Box::default());
+    assert!(validate_cron_job(&with_policy(Some(gang))).is_empty());
+
+    let want = [
+        "spec.jobTemplate.spec.scheduling.disruptionMode: Invalid value: \"\": \
+         the disruptionMode `all` is not supported with the Basic scheduling policy",
+    ];
+    // An unset or empty policy resolves to Basic.
+    for policy in [None, Some(empty()), Some(basic)] {
+        let old = with_policy(policy);
+        assert_eq!(bodies(&validate_cron_job(&old)), want);
+        // An unchanged job spec is not rechecked; a changed one is.
+        let mut new = old.clone();
+        new.spec.suspend = Some(true);
+        assert!(validate_cron_job_update(&new, &old).is_empty());
+        new.spec.job_template.spec.parallelism = Some(2);
+        assert_eq!(bodies(&validate_cron_job_update(&new, &old)), want);
+    }
 }

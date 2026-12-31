@@ -51,8 +51,8 @@ pub use self::handlers::validate_probe;
 pub use self::misc::{
     validate_binding, validate_config_map, validate_config_map_update, validate_endpoints,
     validate_endpoints_update, validate_limit_range, validate_limit_range_update,
-    validate_namespace, validate_namespace_update, validate_node, validate_node_update,
-    validate_secret, validate_secret_update, validate_service_account,
+    validate_namespace, validate_namespace_update, validate_node, validate_node_status_update,
+    validate_node_update, validate_secret, validate_secret_update, validate_service_account,
     validate_service_account_update, validate_taint_effect, validate_tolerations,
 };
 pub use self::options::PodValidationOptions;
@@ -71,7 +71,9 @@ pub use self::pod::{
 pub use self::pod_resize::{
     RESIZE_NOT_REQUIRED, RESIZE_RESTART_CONTAINER, drop_non_resize_updates, validate_pod_resize,
 };
-pub use self::pod_status::{prepare_pod_status_update, validate_pod_status};
+pub use self::pod_status::{
+    prepare_pod_status_update, validate_pod_status, validate_pod_status_update,
+};
 pub use self::pod_subresource::{
     compute_pod_qos, drop_non_ephemeral_container_updates, ephemeral_as_container, get_pod_qos,
 };
@@ -84,8 +86,8 @@ pub use self::resources::{
 pub use self::service::{
     DEFAULT_NODE_PORT_RANGE, MAX_CLIENT_IP_SERVICE_AFFINITY_SECONDS, ServiceValidationOptions,
     validate_load_balancer_status, validate_service, validate_service_cluster_ips_related_fields,
-    validate_service_status_update, validate_service_update, validate_service_update_with_options,
-    validate_service_with_options,
+    validate_service_cluster_ips_with_old, validate_service_status_update, validate_service_update,
+    validate_service_update_with_options, validate_service_with_options,
 };
 pub use self::template_security::{
     validate_app_armor_annotations_and_fields_match_on_create,
@@ -143,7 +145,8 @@ pub fn validate_non_special_ip(ip: &str, path: &FieldPath) -> ErrorList {
         return FieldError::invalid(path, ip, "must be a valid IP address").into();
     };
     let first6 = |a: std::net::Ipv6Addr| a.segments().first().copied().unwrap_or_default();
-    let msg = match addr {
+    // Go's `net.IP` classifies an IPv4-mapped IPv6 address as its IPv4 form.
+    let msg = match addr.to_canonical() {
         a if a.is_unspecified() => Some(format!("may not be unspecified ({ip})")),
         a if a.is_loopback() => {
             Some("may not be in the loopback range (127.0.0.0/8, ::1/128)".to_owned())

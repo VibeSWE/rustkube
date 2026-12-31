@@ -1539,7 +1539,11 @@ fn quota_r2_upstream_validation_rejects_invalid_quotas() {
     let (c, b) = post("name", json!({"hard": {"widgets": "1"}}));
     assert_invalid(c, &b, &["must be a standard resource for quota"]);
     let (c, b) = post("scope", json!({"hard": {"pods": "1"}, "scopes": ["Bogus"]}));
-    assert_invalid(c, &b, &["spec.scopes", "unsupported scope"]);
+    assert_invalid(
+        c,
+        &b,
+        &[r#"spec.scopes: Invalid value: ["Bogus"]: unsupported scope"#],
+    );
     let (c, b) = post(
         "be",
         json!({"hard": {"requests.cpu": "1"}, "scopes": ["BestEffort"]}),
@@ -2117,4 +2121,33 @@ fn duplicate_pre_upgrade_legacy_event_returns_409_with_resource_quota_enabled() 
     );
     assert_eq!(c, 409, "duplicate legacy Event with quota must be 409: {b}");
     assert_eq!(b["reason"], "AlreadyExists", "{b}");
+}
+
+#[test]
+fn service_account_warns_only_when_newly_setting_mountable_secrets_annotation() {
+    let a = api();
+    namespace(&a, "sa-warnings", &json!({}));
+    let path = "/api/v1/namespaces/sa-warnings/serviceaccounts";
+    let key = "kubernetes.io/enforce-mountable-secrets";
+    let warning = "metadata.annotations[kubernetes.io/enforce-mountable-secrets]: deprecated in v1.32+; prefer separate namespaces to isolate access to mounted secrets";
+    let mut body = json!({"metadata":{"name":"mountable","annotations":{(key):"false"}}});
+    let (code, saved, warnings) = req_w(&a, Method::Post, path, &body);
+    assert_eq!(code, 201, "{saved}");
+    assert_eq!(warnings, [warning]);
+    body = saved;
+    for (value, warn) in [
+        (json!("true"), false),
+        (Value::Null, false),
+        (json!("false"), true),
+    ] {
+        body["metadata"]["annotations"] = if value.is_null() {
+            json!({})
+        } else {
+            json!({(key):value})
+        };
+        let (code, saved, warnings) = req_w(&a, Method::Put, &format!("{path}/mountable"), &body);
+        assert_eq!(code, 200, "{saved}");
+        assert_eq!(warnings, if warn { vec![warning] } else { vec![] });
+        body = saved;
+    }
 }

@@ -58,6 +58,43 @@ RustKube replicates state with its own Raft implementation. The [HA workflow](.g
 
 The run with at least 1,000 crashes under write load is started by hand: `gh workflow run ha-3node.yml -f suites=crash-powerloss -f kill_cycles=1500`. Any failed simulation seed prints the command that replays it.
 
+## Rehearse an existing cluster migration
+
+Use disposable guests for these checks. The extended e2e workflow accepts a
+`strict` input to fail on skipped, missing or failing RustKube specs. For
+local analysis, `compare.py --retry DIR` writes the original result alongside
+each retry in `retry.tsv`. Retries leave the original verdict intact.
+
+Render 25 checksum-pinned application charts with Helm 3.22.1. The first run
+downloads the archives. Omit `--fetch` to repeat from the local cache.
+
+```bash
+python3 -IB tools/cluster-compat/charts.py --cache "$HOME/.cache/rk-charts" --fetch
+```
+
+For a live test, run inside a fresh disposable guest. Set `DISPOSABLE_RK_VM=1`
+and supply `--chart NAME --kubeconfig PATH` to the same command. The test installs,
+upgrades, rolls back and uninstalls one release. Add `--upgrade-values FILE` to
+require a manifest change on upgrade. Helm can leave CRDs and other resources
+behind, so discard the guest after testing. Rendering alone establishes no
+runtime compatibility.
+
+To check continuity, quiesce writers and capture an inventory before cutover.
+Repeat against the restored RustKube and rollback clusters with the same source
+profile (`k3s` or `kubeadm`) and their respective kubeconfigs.
+
+```bash
+python3 -IB tools/cluster-compat/continuity.py capture --distribution k3s --kubeconfig "$SOURCE" > before.json
+python3 -IB tools/cluster-compat/continuity.py capture --distribution k3s --kubeconfig "$RESTORED" > restored.json
+python3 -IB tools/cluster-compat/continuity.py capture --distribution k3s --kubeconfig "$ROLLBACK" > rollback.json
+python3 -IB tools/cluster-compat/continuity.py compare before.json restored.json rollback.json
+```
+
+The inventory contains hashes for selected resources. Review any missing,
+added, recreated or changed objects. This read-only comparison does not move
+data or inspect Secrets. Verify application reads, writes, network policies
+and storage recovery separately.
+
 ## Prove conformance on one release
 
 The [release workflow](.github/workflows/release.yml) sends its Linux amd64 GNU package through [two serial Sonobuoy runs](.github/workflows/conformance-proof.yml) before publishing a tag's assets. Each run uses certified-conformance mode on a fresh two-node cluster. The second starts only after the first passes all 467 Kubernetes v1.38.0 ledger tests on one Ginkgo worker. Neither run rebuilds the package or retries a subset of tests.

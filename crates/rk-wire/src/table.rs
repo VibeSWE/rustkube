@@ -43,7 +43,7 @@ use rk_api_meta::{
 use rk_api_rbac::rbac_v1::{ClusterRole, ClusterRoleBinding, RoleBinding, Subject};
 
 use crate::error::WireError;
-use crate::json::{encode_json, write_i64};
+use crate::json::{FieldWriter, JsonWriter, encode_json, write_key};
 use crate::media::MetaVersion;
 use crate::partial::{encode_partial_json, object_meta_field};
 use crate::protobuf::{registered_gvk, type_meta_field};
@@ -142,37 +142,53 @@ impl TableOptions {
 pub struct Row {
     cells: Vec<Any>,
     conditions: Vec<TableRowCondition>,
-    buf: Vec<u8>,
 }
 
-const _: () = assert!(core::mem::size_of::<Row>() <= 72);
+const _: () = assert!(core::mem::size_of::<Row>() <= 48);
+
+mod cell_text;
+use cell_text::{label_pairs, push_rbac_subjects};
 
 impl Row {
-    fn push_raw(&mut self) {
-        self.cells
-            .push(Any::from_json(&self.buf).unwrap_or_default());
+    fn with_columns(count: usize) -> Self {
+        Self {
+            cells: Vec::with_capacity(count),
+            conditions: Vec::new(),
+        }
     }
 
     /// Appends a string cell.
     pub fn push_str(&mut self, s: &str) {
-        self.buf.clear();
-        write_json_string(s, &mut self.buf);
-        self.push_raw();
+        self.cells.push(Any::from(s));
+    }
+
+    /// Appends a Kubernetes Age cell without allocating a temporary string.
+    pub fn push_age(&mut self, t: &Time, now_unix: i64) {
+        self.push_str(age_text(t, now_unix, &mut [0; 16]));
+    }
+
+    /// Append the elapsed duration between timestamps, including a zero start time.
+    pub fn push_duration(&mut self, start: &Time, end: &Time) {
+        let secs = elapsed_seconds(
+            end.unix_seconds(),
+            start.unix_seconds(),
+            start.nanos() - end.nanos(),
+        );
+        self.push_str(duration_text(secs, &mut [0; 16]));
+    }
+
+    fn push_or(&mut self, value: &str, fallback: &str) {
+        self.push_str(if value.is_empty() { fallback } else { value });
     }
 
     /// Appends an integer cell (`int64`).
     pub fn push_int(&mut self, v: i64) {
-        self.buf.clear();
-        write_i64(&mut self.buf, v);
-        self.push_raw();
+        self.cells.push(Any::from(v));
     }
 
     /// Appends a boolean cell (`bool`).
     pub fn push_bool(&mut self, v: bool) {
-        self.buf.clear();
-        self.buf
-            .extend_from_slice(if v { b"true" } else { b"false" });
-        self.push_raw();
+        self.cells.push(Any::from(v));
     }
 
     /// Appends a row condition.
@@ -201,19 +217,21 @@ pub trait Printer: Message {
 // ===========================================================================
 
 fn new_table(columns: &[Column], opts: &TableOptions) -> Table {
-    let defs = columns
-        .iter()
-        .map(|c| TableColumnDefinition {
-            name: c.name.to_owned(),
-            type_: c.type_.to_owned(),
-            format: c.format.to_owned(),
-            description: c.description.to_owned(),
-            priority: c.priority,
-        })
-        .collect();
+    let column_definitions = (!opts.no_headers).then(|| {
+        columns
+            .iter()
+            .map(|c| TableColumnDefinition {
+                name: c.name.to_owned(),
+                type_: c.type_.to_owned(),
+                format: c.format.to_owned(),
+                description: c.description.to_owned(),
+                priority: c.priority,
+            })
+            .collect()
+    });
     Table {
         type_meta: TypeMeta::new(opts.meta_version.api_version(), "Table"),
-        column_definitions: (!opts.no_headers).then_some(defs),
+        column_definitions,
         ..Table::default()
     }
 }
@@ -262,77 +280,73 @@ fn row_object<M: Message>(obj: &M, opts: &TableOptions) -> Result<RawExtension, 
     Ok(RawExtension::new(buf))
 }
 
-/// Reads the inline `TypeMeta` of an object.
-struct ReadTypeMeta(Option<TypeMeta>);
+/// Emit a Table row's embedded object in one pass. Override only the inline
+/// TypeMeta so nested objects still use the ordinary wire encoder.
+struct VersionedFields<'w, 'o> {
+    fields: FieldWriter<'w, 'o>,
+    type_meta: u8,
+    gvk: rk_api_meta::schema::Gvk,
+}
 
-impl FieldVisitor for ReadTypeMeta {
-    fn field<T: Value>(&mut self, _idx: u8, value: &T) {
-        if let Some(tm) = (value as &dyn StdAny).downcast_ref::<TypeMeta>() {
-            self.0 = Some(tm.clone());
+impl FieldVisitor for VersionedFields<'_, '_> {
+    fn field<T: Value>(&mut self, idx: u8, value: &T) {
+        if idx == self.type_meta {
+            if let Some(tm) = (value as &dyn StdAny).downcast_ref::<TypeMeta>() {
+                self.write_type_meta(tm);
+                return;
+            }
+        }
+        self.fields.field(idx, value);
+    }
+}
+
+impl VersionedFields<'_, '_> {
+    fn write_type_meta(&mut self, tm: &TypeMeta) {
+        let out = &mut *self.fields.w.out;
+        let gvk = self.gvk;
+        write_key(out, "kind", self.fields.first);
+        write_json_string(
+            if tm.kind.is_empty() {
+                gvk.kind
+            } else {
+                &tm.kind
+            },
+            out,
+        );
+        write_key(out, "apiVersion", self.fields.first);
+        if !tm.api_version.is_empty() {
+            write_json_string(&tm.api_version, out);
+        } else if gvk.group.is_empty() {
+            write_json_string(gvk.version, out);
+        } else {
+            write_json_string(&format!("{}/{}", gvk.group, gvk.version), out);
         }
     }
 }
 
-/// `ConvertToVersion(item, kind.GroupVersion())` as JSON: the object with
-/// `kind` / `apiVersion` stamped from its registered GVK when unset (list
-/// items usually carry an empty `TypeMeta`).
+/// `ConvertToVersion(item, kind.GroupVersion())` fills missing kind and
+/// apiVersion independently without modifying the list item.
 fn versioned_object_json<M: Message>(obj: &M, buf: &mut Vec<u8>) -> Result<(), WireError> {
-    let (Some(gvk), Some(idx)) = (
-        registered_gvk::<M>(),
-        M::schema().as_ref().and_then(type_meta_field),
-    ) else {
+    let (Some(gvk), Some(schema)) = (registered_gvk::<M>(), M::schema()) else {
         return encode_json(obj, buf);
     };
-    let mut r = ReadTypeMeta(None);
-    obj.visit_field(idx, &mut r);
-    let tm = r.0.unwrap_or_default();
-    if !tm.kind.is_empty() && !tm.api_version.is_empty() {
+    let Some(type_meta) = type_meta_field(&schema) else {
         return encode_json(obj, buf);
-    }
-    let mut body = Vec::new();
-    encode_json(obj, &mut body)?;
-    // The encoder writes the inline TypeMeta first: `{"kind":..,"apiVersion":..`
-    // (each omitted when empty). Strip what it wrote, then write both.
-    let mut prefix = vec![b'{'];
-    let mut sep = "";
-    for (key, v) in [("kind", &tm.kind), ("apiVersion", &tm.api_version)] {
-        if !v.is_empty() {
-            prefix.extend_from_slice(sep.as_bytes());
-            prefix.push(b'"');
-            prefix.extend_from_slice(key.as_bytes());
-            prefix.extend_from_slice(b"\":");
-            write_json_string(v, &mut prefix);
-            sep = ",";
-        }
-    }
-    let Some(rest) = body.strip_prefix(prefix.as_slice()) else {
-        buf.extend_from_slice(&body);
-        return Ok(());
     };
-    let rest = rest.strip_prefix(b",").unwrap_or(rest);
-    let kind = if tm.kind.is_empty() {
-        gvk.kind
-    } else {
-        &tm.kind
-    };
-    let api_version = if tm.api_version.is_empty() {
-        if gvk.group.is_empty() {
-            gvk.version.to_owned()
-        } else {
-            format!("{}/{}", gvk.group, gvk.version)
-        }
-    } else {
-        tm.api_version
-    };
-    buf.extend_from_slice(b"{\"kind\":");
-    write_json_string(kind, buf);
-    buf.extend_from_slice(b",\"apiVersion\":");
-    write_json_string(&api_version, buf);
-    if rest != b"}" {
-        buf.push(b',');
-    }
-    buf.extend_from_slice(rest);
-    Ok(())
+    let mut w = JsonWriter::new(buf);
+    w.out.push(b'{');
+    let mut first = true;
+    obj.visit_fields(&mut VersionedFields {
+        fields: FieldWriter {
+            w: &mut w,
+            schema,
+            first: &mut first,
+        },
+        type_meta,
+        gvk,
+    });
+    w.out.push(b'}');
+    w.finish()
 }
 
 fn finish_row<M: Message>(obj: &M, row: Row, opts: &TableOptions) -> Result<TableRow, WireError> {
@@ -344,7 +358,7 @@ fn finish_row<M: Message>(obj: &M, row: Row, opts: &TableOptions) -> Result<Tabl
 }
 
 fn printed_row<P: Printer>(obj: &P, opts: &TableOptions) -> Result<TableRow, WireError> {
-    let mut row = Row::default();
+    let mut row = Row::with_columns(P::COLUMNS.len());
     obj.print_row(opts.now_unix, &mut row);
     finish_row(obj, row, opts)
 }
@@ -365,14 +379,7 @@ pub fn table_for_list<P: Printer>(
     list: &ListMeta,
     opts: &TableOptions,
 ) -> Result<Table, WireError> {
-    let mut t = new_table(P::COLUMNS, opts);
-    copy_list_meta(&mut t.metadata, list);
-    let rows = items
-        .iter()
-        .map(|item| printed_row(item, opts))
-        .collect::<Result<Vec<_>, _>>()?;
-    t.rows = Some(rows);
-    Ok(t)
+    table_for_list_with(items, list, P::COLUMNS, opts, P::print_row)
 }
 
 /// `TableConvertor.ConvertToTable` for one object with caller-supplied columns
@@ -391,7 +398,7 @@ pub fn table_for_object_with<M: Message>(
             t.metadata.resource_version.clone_from(&m.resource_version);
         }),
     );
-    let mut row = Row::default();
+    let mut row = Row::with_columns(columns.len());
     print(obj, opts.now_unix, &mut row);
     t.rows = Some(vec![finish_row(obj, row, opts)?]);
     Ok(t)
@@ -410,7 +417,7 @@ pub fn table_for_list_with<M: Message>(
     copy_list_meta(&mut t.metadata, list);
     let mut rows = Vec::with_capacity(items.len());
     for item in items {
-        let mut row = Row::default();
+        let mut row = Row::with_columns(columns.len());
         print(item, opts.now_unix, &mut row);
         rows.push(finish_row(item, row, opts)?);
     }
@@ -431,7 +438,7 @@ impl<F: FnMut(&ObjectMeta)> FieldVisitor for WithMeta<F> {
 
 fn default_row<M: Message>(obj: &M, opts: &TableOptions) -> Result<TableRow, WireError> {
     let idx = object_meta_field::<M>()?;
-    let mut row = Row::default();
+    let mut row = Row::with_columns(2);
     obj.visit_field(
         idx,
         &mut WithMeta(|m: &ObjectMeta| {
@@ -468,10 +475,10 @@ pub fn default_table_for_list<M: Message>(
 ) -> Result<Table, WireError> {
     let mut t = new_table(&[NAME, CREATED_AT], opts);
     copy_list_meta(&mut t.metadata, list);
-    let rows = items
-        .iter()
-        .map(|item| default_row(item, opts))
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut rows = Vec::with_capacity(items.len());
+    for item in items {
+        rows.push(default_row(item, opts)?);
+    }
     t.rows = (!rows.is_empty()).then_some(rows);
     Ok(t)
 }
@@ -483,64 +490,71 @@ pub fn default_table_for_list<M: Message>(
 /// `duration.HumanDuration` for a whole number of seconds.
 #[must_use]
 pub fn human_duration(secs: i64) -> String {
-    if secs < -1 {
-        return "<invalid>".to_owned();
-    }
-    if secs < 0 {
-        return "0s".to_owned();
-    }
-    if secs < 120 {
-        return format!("{secs}s");
-    }
-    let minutes = secs / 60;
-    if minutes < 10 {
-        return match secs % 60 {
-            0 => format!("{minutes}m"),
-            s => format!("{minutes}m{s}s"),
-        };
-    }
-    if minutes < 180 {
-        return format!("{minutes}m");
-    }
-    human_hours(secs / 3600, minutes)
+    duration_text(secs, &mut [0; 16]).to_owned()
 }
 
-fn human_hours(hours: i64, minutes: i64) -> String {
+// The longest result even for i64::MAX seconds is 12 year digits and 'y'.
+// Formatting into stack storage lets Table cells use the HTML-safe JSON
+// encoder directly, including for the two angle-bracket placeholders.
+fn duration_text(secs: i64, buf: &mut [u8; 16]) -> &str {
+    use std::io::Write as _;
+
+    if secs < -1 {
+        return "<invalid>";
+    }
+    let secs = secs.max(0);
+    let minutes = secs / 60;
+    let hours = minutes / 60;
     let days = hours / 24;
-    if hours < 8 {
-        return match minutes % 60 {
-            0 => format!("{hours}h"),
-            m => format!("{hours}h{m}m"),
-        };
+    let (major, unit, minor, suffix) = if secs < 120 {
+        (secs, 's', 0, 's')
+    } else if minutes < 10 {
+        (minutes, 'm', secs % 60, 's')
+    } else if minutes < 180 {
+        (minutes, 'm', 0, 's')
+    } else if hours < 8 {
+        (hours, 'h', minutes % 60, 'm')
+    } else if hours < 48 {
+        (hours, 'h', 0, 'm')
+    } else if days < 8 {
+        (days, 'd', hours % 24, 'h')
+    } else if days < 730 {
+        (days, 'd', 0, 'h')
+    } else if days < 8 * 365 {
+        (days / 365, 'y', days % 365, 'd')
+    } else {
+        (days / 365, 'y', 0, 'd')
+    };
+    let mut out = buf.as_mut_slice();
+    if write!(out, "{major}{unit}").is_err()
+        || (minor != 0 && write!(out, "{minor}{suffix}").is_err())
+    {
+        return "<invalid>";
     }
-    if hours < 48 {
-        return format!("{hours}h");
+    let len = 16 - out.len();
+    std::str::from_utf8(buf.split_at(len).0).unwrap_or("<invalid>")
+}
+
+// Go time.Time.Sub saturates at the limits of a signed nanosecond
+// duration. HumanDuration truncates fractional seconds toward zero.
+fn elapsed_seconds(now: i64, then: i64, start_minus_end_nanos: i32) -> i64 {
+    let delta = now.saturating_sub(then);
+    let whole = delta - i64::from(delta > 0 && start_minus_end_nanos > 0)
+        + i64::from(delta < 0 && start_minus_end_nanos < 0);
+    whole.clamp(i64::MIN / 1_000_000_000, i64::MAX / 1_000_000_000)
+}
+
+fn age_text<'a>(t: &Time, now: i64, buf: &'a mut [u8; 16]) -> &'a str {
+    if t.is_zero() {
+        return "<unknown>";
     }
-    if hours < 24 * 8 {
-        return match hours % 24 {
-            0 => format!("{days}d"),
-            h => format!("{days}d{h}h"),
-        };
-    }
-    if hours < 24 * 365 * 2 {
-        return format!("{days}d");
-    }
-    if hours < 24 * 365 * 8 {
-        return match days % 365 {
-            0 => format!("{}y", days / 365),
-            dy => format!("{}y{dy}d", days / 365),
-        };
-    }
-    format!("{}y", days / 365)
+    duration_text(elapsed_seconds(now, t.unix_seconds(), t.nanos()), buf)
 }
 
 /// `translateTimestampSince`.
 #[must_use]
 pub fn since(t: &Time, now_unix: i64) -> String {
-    if t.is_zero() {
-        return "<unknown>".to_owned();
-    }
-    human_duration(now_unix.saturating_sub(t.unix_seconds()))
+    age_text(t, now_unix, &mut [0; 16]).to_owned()
 }
 
 /// `translateMicroTimestampSince`.
@@ -549,7 +563,7 @@ pub fn since_micro(t: &MicroTime, now_unix: i64) -> String {
     if t.is_zero() {
         return "<unknown>".to_owned();
     }
-    human_duration(now_unix.saturating_sub(t.unix_seconds()))
+    human_duration(elapsed_seconds(now_unix, t.unix_seconds(), t.nanos()))
 }
 
 /// `t.UTC().Format(time.RFC3339)`.
@@ -562,19 +576,9 @@ fn rfc3339(t: &Time) -> String {
 /// `labels.FormatLabels`: sorted `k=v,...` or `<none>`.
 #[must_use]
 pub fn format_labels(labels: Option<&BTreeMap<String, String>>) -> String {
-    let mut out = String::new();
-    for (k, v) in labels.into_iter().flatten() {
-        if !out.is_empty() {
-            out.push(',');
-        }
-        out.push_str(k);
-        out.push('=');
-        out.push_str(v);
-    }
-    if out.is_empty() {
-        out.push_str("<none>");
-    }
-    out
+    labels
+        .filter(|m| !m.is_empty())
+        .map_or_else(|| "<none>".to_owned(), cell_text::format_pairs)
 }
 
 /// `labels.Selector.String()` of `LabelSelectorAsSelector(sel)`; `None`
@@ -585,53 +589,65 @@ pub fn selector_string(sel: Option<&LabelSelector>) -> Option<String> {
         return Some(String::new());
     };
     sel.validate().ok()?;
-    let mut reqs: Vec<(&str, String)> = Vec::new();
-    for (k, v) in sel.match_labels.iter().flatten() {
-        reqs.push((k, requirement(k, "=", std::slice::from_ref(v))));
+    if sel.match_expressions.is_empty() {
+        return Some(
+            sel.match_labels
+                .as_ref()
+                .map_or_else(String::new, label_pairs),
+        );
+    }
+
+    // Sort borrowed descriptors, preserving the order of equal keys. A
+    // requirement's values stay in their original order in the API object.
+    let labels = sel.match_labels.as_ref();
+    let mut reqs =
+        Vec::with_capacity(labels.map_or(0, BTreeMap::len) + sel.match_expressions.len());
+    let mut capacity = 0;
+    for (k, v) in labels.into_iter().flatten() {
+        capacity += k.len() + v.len() + 2;
+        reqs.push((k.as_str(), "=", std::slice::from_ref(v)));
     }
     for e in &sel.match_expressions {
-        reqs.push((&e.key, requirement(&e.key, &e.operator, &e.values)));
+        capacity += e.key.len() + 10 + e.values.iter().map(|v| v.len() + 1).sum::<usize>();
+        reqs.push((e.key.as_str(), e.operator.as_str(), e.values.as_slice()));
     }
     reqs.sort_by(|a, b| a.0.cmp(b.0));
-    let mut out = String::new();
-    for (i, (_, r)) in reqs.iter().enumerate() {
+    let mut out = String::with_capacity(capacity);
+    for (i, (key, op, values)) in reqs.into_iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
-        out.push_str(r);
+        if op == "DoesNotExist" {
+            out.push('!');
+        }
+        out.push_str(key);
+        match op {
+            "=" => out.push('='),
+            "In" => out.push_str(" in ("),
+            "NotIn" => out.push_str(" notin ("),
+            _ => continue,
+        }
+        if values.is_sorted() {
+            push_values(&mut out, values.iter().map(String::as_str));
+        } else {
+            let mut sorted: Vec<_> = values.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            push_values(&mut out, sorted.into_iter());
+        }
+        if op != "=" {
+            out.push(')');
+        }
     }
     Some(out)
 }
 
-/// `labels.Requirement.String()`.
-fn requirement(key: &str, op: &str, values: &[String]) -> String {
-    let (prefix, sep, parens) = match op {
-        "=" => ("", "=", false),
-        "In" => ("", " in ", true),
-        "NotIn" => ("", " notin ", true),
-        "DoesNotExist" => ("!", "", false),
-        _ => ("", "", false),
-    };
-    let mut s = format!("{prefix}{key}");
-    if matches!(op, "Exists" | "DoesNotExist") {
-        return s;
-    }
-    let mut sorted: Vec<&str> = values.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    s.push_str(sep);
-    if parens {
-        s.push('(');
-    }
-    for (i, v) in sorted.iter().enumerate() {
+fn push_values<'a>(out: &mut String, values: impl Iterator<Item = &'a str>) {
+    for (i, value) in values.enumerate() {
         if i > 0 {
-            s.push(',');
+            out.push(',');
         }
-        s.push_str(v);
+        out.push_str(value);
     }
-    if parens {
-        s.push(')');
-    }
-    s
 }
 
 /// `metav1.FormatLabelSelector`: `<error>` / `<none>` placeholders.
@@ -642,24 +658,6 @@ pub fn format_label_selector(sel: Option<&LabelSelector>) -> String {
         Some(s) if s.is_empty() => "<none>".to_owned(),
         Some(s) => s,
     }
-}
-
-/// `layoutContainerCells`: comma-joined names and images.
-fn container_cells(containers: &[Container]) -> (String, String) {
-    let seps = containers.len().saturating_sub(1);
-    let names_len = containers.iter().map(|c| c.name.len()).sum::<usize>() + seps;
-    let images_len = containers.iter().map(|c| c.image.len()).sum::<usize>() + seps;
-    let mut names = String::with_capacity(names_len);
-    let mut images = String::with_capacity(images_len);
-    for (i, c) in containers.iter().enumerate() {
-        if i > 0 {
-            names.push(',');
-            images.push(',');
-        }
-        names.push_str(&c.name);
-        images.push_str(&c.image);
-    }
-    (names, images)
 }
 
 /// Returns `s` when non-empty, otherwise `placeholder`.
@@ -713,12 +711,14 @@ const POD_COLUMNS: &[Column] = &[
 ];
 
 /// Running totals of the Pod status state machine.
-struct PodSummary {
+struct PodSummary<'a> {
     ready: i64,
     restarts: i64,
     last_restart: Time,
-    reason: String,
+    reason: PodReason<'a>,
 }
+
+const _: () = assert!(core::mem::size_of::<PodSummary<'static>>() <= 56);
 
 fn is_restartable(c: Option<&Container>) -> bool {
     c.is_some_and(|c| c.restart_policy.as_deref() == Some("Always"))
@@ -732,30 +732,11 @@ fn last_terminated(cs: &ContainerStatus) -> Option<Time> {
     cs.last_state.terminated.as_deref().map(|t| t.finished_at)
 }
 
-/// Reason of a failing / waiting / pending init container (`None` = the
-/// container is done and the loop continues).
-fn init_reason(cs: &ContainerStatus, started_sidecar: bool, i: usize, n: usize) -> Option<String> {
-    let term = cs.state.terminated.as_deref();
-    if term.is_some_and(|t| t.exit_code == 0) || started_sidecar {
-        return None;
-    }
-    if let Some(t) = term {
-        return Some(match (t.reason.is_empty(), t.signal) {
-            (false, _) => format!("Init:{}", t.reason),
-            (true, 0) => format!("Init:ExitCode:{}", t.exit_code),
-            (true, sig) => format!("Init:Signal:{sig}"),
-        });
-    }
-    match cs.state.waiting.as_deref() {
-        Some(w) if !w.reason.is_empty() && w.reason != "PodInitializing" => {
-            Some(format!("Init:{}", w.reason))
-        }
-        _ => Some(format!("Init:{i}/{n}")),
-    }
-}
+mod pod_reason;
+use pod_reason::{PodReason, container_reason, init_reason};
 
 /// Init-container pass; returns `(initializing, sidecar restarts, sidecar last restart)`.
-fn pod_init(pod: &Pod, s: &mut PodSummary) -> (bool, i64, Time) {
+fn pod_init<'a>(pod: &'a Pod, s: &mut PodSummary<'a>) -> (bool, i64, Time) {
     let specs = &pod.spec.init_containers;
     let (mut side_restarts, mut side_last) = (0_i64, Time::ZERO);
     for (i, cs) in pod.status.init_container_statuses.iter().enumerate() {
@@ -786,27 +767,14 @@ fn pod_init(pod: &Pod, s: &mut PodSummary) -> (bool, i64, Time) {
     (false, side_restarts, side_last)
 }
 
-/// Reason a regular container contributes (waiting / terminated).
-fn container_reason(cs: &ContainerStatus) -> Option<String> {
-    if let Some(w) = cs.state.waiting.as_deref().filter(|w| !w.reason.is_empty()) {
-        return Some(w.reason.clone());
-    }
-    let t = cs.state.terminated.as_deref()?;
-    Some(match (t.reason.is_empty(), t.signal) {
-        (false, _) => t.reason.clone(),
-        (true, 0) => format!("ExitCode:{}", t.exit_code),
-        (true, sig) => format!("Signal:{sig}"),
-    })
-}
-
 /// Regular-container pass (iterated last to first, like upstream
 /// `printers.go` `printPod`): the reason of the lowest-index container that
 /// terminated with a non-zero exit code is remembered as `errorReason` and
 /// replaces a final `Completed` (another container exited 0) unless a
 /// running container keeps a Ready pod `Running`.
-fn pod_containers(pod: &Pod, s: &mut PodSummary) {
+fn pod_containers<'a>(pod: &'a Pod, s: &mut PodSummary<'a>) {
     let mut has_running = false;
-    let mut error_reason: Option<String> = None;
+    let mut error_reason = None;
     for cs in pod.status.container_statuses.iter().rev() {
         s.restarts += i64::from(cs.restart_count);
         s.last_restart = s
@@ -824,7 +792,7 @@ fn pod_containers(pod: &Pod, s: &mut PodSummary) {
                     .as_deref()
                     .is_some_and(|t| t.exit_code != 0);
             if failed {
-                error_reason = Some(reason.clone());
+                error_reason = Some(reason);
             }
             s.reason = reason;
         } else if cs.ready && cs.state.running.is_some() {
@@ -832,37 +800,36 @@ fn pod_containers(pod: &Pod, s: &mut PodSummary) {
             s.ready += 1;
         }
     }
-    if s.reason == "Completed" {
+    if matches!(s.reason, PodReason::Text("Completed")) {
         if has_running && has_condition(&pod.status.conditions, "Ready") {
-            "Running".clone_into(&mut s.reason);
+            s.reason = PodReason::Text("Running");
         } else if let Some(reason) = error_reason {
             s.reason = reason;
         } else if has_running {
-            "NotReady".clone_into(&mut s.reason);
+            s.reason = PodReason::Text("NotReady");
         }
     }
 }
 
-fn pod_summary(pod: &Pod) -> PodSummary {
+fn pod_summary(pod: &Pod) -> PodSummary<'_> {
     let st = &pod.status;
     let mut reason = if st.reason.is_empty() {
-        &st.phase
+        st.phase.as_str()
     } else {
-        &st.reason
-    }
-    .clone();
+        st.reason.as_str()
+    };
     if st
         .conditions
         .iter()
         .any(|c| c.type_ == "PodScheduled" && c.reason == "SchedulingGated")
     {
-        "SchedulingGated".clone_into(&mut reason);
+        reason = "SchedulingGated";
     }
     let mut s = PodSummary {
         ready: 0,
         restarts: 0,
         last_restart: Time::ZERO,
-        reason,
+        reason: PodReason::Text(reason),
     };
     let (initializing, side_restarts, side_last) = pod_init(pod, &mut s);
     if !initializing || has_condition(&st.conditions, "Initialized") {
@@ -873,18 +840,19 @@ fn pod_summary(pod: &Pod) -> PodSummary {
     let terminal = matches!(st.phase.as_str(), "Succeeded" | "Failed");
     if pod.metadata.deletion_timestamp.is_some() {
         if st.reason == "NodeLost" {
-            "Unknown".clone_into(&mut s.reason);
+            s.reason = PodReason::Text("Unknown");
         } else if !terminal {
-            "Terminating".clone_into(&mut s.reason);
+            s.reason = PodReason::Text("Terminating");
         }
     }
     s
 }
 
-fn readiness_gates(pod: &Pod) -> String {
+fn push_readiness_gates(row: &mut Row, pod: &Pod) {
     let gates = &pod.spec.readiness_gates;
     if gates.is_empty() {
-        return "<none>".to_owned();
+        row.push_str("<none>");
+        return;
     }
     let ok = gates
         .iter()
@@ -896,7 +864,7 @@ fn readiness_gates(pod: &Pod) -> String {
                 .is_some_and(|c| c.status == "True")
         })
         .count();
-    format!("{ok}/{}", gates.len())
+    row.push_formatted(format_args!("{ok}/{}", gates.len()));
 }
 
 impl Printer for Pod {
@@ -926,15 +894,21 @@ impl Printer for Pod {
             "Failed" => row.push_condition("Completed", "True", "Failed", "The pod failed."),
             _ => {}
         }
-        let mut restarts = s.restarts.to_string();
-        if s.restarts != 0 && !s.last_restart.is_zero() {
-            restarts = format!("{} ({} ago)", s.restarts, since(&s.last_restart, now_unix));
-        }
         row.push_str(&self.metadata.name);
-        row.push_str(&format!("{}/{total}", s.ready));
-        row.push_str(&s.reason);
-        row.push_str(&restarts);
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_formatted(format_args!("{}/{total}", s.ready));
+        s.reason.push(row);
+        if s.restarts == 0 {
+            row.push_str("0");
+        } else if s.last_restart.is_zero() {
+            row.push_formatted(format_args!("{}", s.restarts));
+        } else {
+            row.push_formatted(format_args!(
+                "{} ({} ago)",
+                s.restarts,
+                age_text(&s.last_restart, now_unix, &mut [0; 16])
+            ));
+        }
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
         let ip = self
             .status
             .pod_ips
@@ -942,10 +916,10 @@ impl Printer for Pod {
             .map(|p| p.ip.as_str())
             .filter(|s| !s.is_empty())
             .unwrap_or(self.status.pod_ip.as_str());
-        row.push_str(&or_placeholder(ip, "<none>"));
-        row.push_str(&or_placeholder(&self.spec.node_name, "<none>"));
-        row.push_str(&or_placeholder(&self.status.nominated_node_name, "<none>"));
-        row.push_str(&readiness_gates(self));
+        row.push_or(ip, "<none>");
+        row.push_or(&self.spec.node_name, "<none>");
+        row.push_or(&self.status.nominated_node_name, "<none>");
+        push_readiness_gates(row, self);
     }
 }
 
@@ -993,79 +967,55 @@ impl Printer for Service {
             .spec
             .cluster_ips
             .first()
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .or_else(|| (!self.spec.cluster_ip.is_empty()).then_some(self.spec.cluster_ip.as_str()))
-            .unwrap_or("<none>");
-        let ports = port_string(&self.spec.ports);
+            .map_or("<none>", String::as_str);
         row.push_str(&self.metadata.name);
         row.push_str(&self.spec.type_);
         row.push_str(cluster_ip);
-        row.push_str(&service_external_ip(self));
-        row.push_str(&or_placeholder(&ports, "<none>"));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        row.push_str(&format_labels(self.spec.selector.as_ref()));
-    }
-}
-
-/// `makePortString`.
-fn port_string(ports: &[ServicePort]) -> String {
-    let mut out = String::new();
-    for (i, p) in ports.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
+        let external = &self.spec.external_ips;
+        match self.spec.type_.as_str() {
+            "ExternalName" => row.push_str(&self.spec.external_name),
+            "ClusterIP" | "NodePort" => {
+                row.push_load_balancer(std::iter::empty(), external, "<none>");
+            }
+            "LoadBalancer" => {
+                let addresses = self
+                    .status
+                    .load_balancer
+                    .ingress
+                    .iter()
+                    .map(|i| (i.ip.as_str(), i.hostname.as_str()));
+                row.push_load_balancer(addresses, external, "<pending>");
+            }
+            _ => row.push_str("<unknown>"),
         }
-        let r = if p.node_port > 0 {
-            write!(out, "{}:{}/{}", p.port, p.node_port, p.protocol)
+        if self.spec.ports.is_empty() {
+            row.push_str("<none>");
         } else {
-            write!(out, "{}/{}", p.port, p.protocol)
-        };
-        if r.is_err() {
-            break;
+            row.push_formatted(format_args!("{}", ServicePorts(&self.spec.ports)));
         }
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
+        row.push_labels(self.spec.selector.as_ref());
     }
-    out
 }
 
-/// `loadBalancerStatusStringer(s, wide=true)`: sorted unique IPs / hostnames.
-fn lb_ingress(svc: &Service) -> Vec<&str> {
-    let mut v: Vec<&str> = svc
-        .status
-        .load_balancer
-        .ingress
-        .iter()
-        .filter_map(|i| {
-            if !i.ip.is_empty() {
-                Some(i.ip.as_str())
-            } else if !i.hostname.is_empty() {
-                Some(i.hostname.as_str())
-            } else {
-                None
+/// Kubernetes makePortString preserves the original port order.
+struct ServicePorts<'a>(&'a [ServicePort]);
+
+const _: () = assert!(core::mem::size_of::<ServicePorts<'static>>() <= 16);
+
+impl std::fmt::Display for ServicePorts<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (i, p) in self.0.iter().enumerate() {
+            if i != 0 {
+                f.write_char(',')?;
             }
-        })
-        .collect();
-    v.sort_unstable();
-    v.dedup();
-    v
-}
-
-/// `getServiceExternalIP(svc, wide=true)`.
-fn service_external_ip(svc: &Service) -> String {
-    let ext = &svc.spec.external_ips;
-    match svc.spec.type_.as_str() {
-        "ClusterIP" | "NodePort" if ext.is_empty() => "<none>".to_owned(),
-        "ClusterIP" | "NodePort" => ext.join(","),
-        "LoadBalancer" => {
-            let mut all = lb_ingress(svc);
-            all.extend(ext.iter().map(String::as_str));
-            if all.is_empty() {
-                "<pending>".to_owned()
+            if p.node_port > 0 {
+                write!(f, "{}:{}/{}", p.port, p.node_port, p.protocol)?;
             } else {
-                all.join(",")
+                write!(f, "{}/{}", p.port, p.protocol)?;
             }
         }
-        "ExternalName" => svc.spec.external_name.clone(),
-        _ => "<unknown>".to_owned(),
+        Ok(())
     }
 }
 
@@ -1114,66 +1064,46 @@ impl Printer for Node {
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         let info = &self.status.node_info;
         row.push_str(&self.metadata.name);
-        row.push_str(&node_status(self));
-        row.push_str(&node_roles(self));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        let status = node_status(self);
+        if self.spec.unschedulable {
+            row.push_formatted(format_args!("{status},SchedulingDisabled"));
+        } else {
+            row.push_str(status);
+        }
+        row.push_node_roles(self.metadata.labels.as_ref());
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
         row.push_str(&info.kubelet_version);
         row.push_str(node_address(self, "InternalIP"));
         row.push_str(node_address(self, "ExternalIP"));
-        row.push_str(&or_placeholder(&info.os_image, "<unknown>"));
+        row.push_or(&info.os_image, "<unknown>");
         // Upstream `pkg/printers/internalversion/printers.go:2060-2069`:
         // default empty `kernelVersion` to `<unknown>`, then append
         // ` (<architecture>)` whenever `nodeInfo.architecture` is non-empty.
-        let mut kernel = or_placeholder(&info.kernel_version, "<unknown>");
-        if !info.architecture.is_empty() {
-            kernel.push_str(" (");
-            kernel.push_str(&info.architecture);
-            kernel.push(')');
+        let kernel = if info.kernel_version.is_empty() {
+            "<unknown>"
+        } else {
+            &info.kernel_version
+        };
+        if info.architecture.is_empty() {
+            row.push_str(kernel);
+        } else {
+            row.push_formatted(format_args!("{kernel} ({})", info.architecture));
         }
-        row.push_str(&kernel);
-        row.push_str(&or_placeholder(
-            &info.container_runtime_version,
-            "<unknown>",
-        ));
+        row.push_or(&info.container_runtime_version, "<unknown>");
     }
 }
 
-fn node_status(node: &Node) -> String {
+fn node_status(node: &Node) -> &'static str {
     let ready = node
         .status
         .conditions
         .iter()
         .rev()
         .find(|c| c.type_ == "Ready");
-    let mut s = match ready {
+    match ready {
         Some(c) if c.status == "True" => "Ready",
         Some(_) => "NotReady",
         None => "Unknown",
-    }
-    .to_owned();
-    if node.spec.unschedulable {
-        s.push_str(",SchedulingDisabled");
-    }
-    s
-}
-
-fn node_roles(node: &Node) -> String {
-    let mut roles: Vec<&str> = node
-        .metadata
-        .labels
-        .iter()
-        .flatten()
-        .filter_map(|(k, v)| match k.strip_prefix("node-role.kubernetes.io/") {
-            Some(role) => (!role.is_empty()).then_some(role),
-            None => (k == "kubernetes.io/role" && !v.is_empty()).then_some(v.as_str()),
-        })
-        .collect();
-    roles.sort_unstable();
-    roles.dedup();
-    if roles.is_empty() {
-        "<none>".to_owned()
-    } else {
-        roles.join(",")
     }
 }
 
@@ -1199,7 +1129,7 @@ impl Printer for Namespace {
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         row.push_str(&self.metadata.name);
         row.push_str(&self.status.phase);
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
 }
 
@@ -1249,7 +1179,14 @@ impl Printer for Deployment {
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         let st = &self.status;
         let desired = self.spec.replicas.unwrap_or(0);
-        let (names, images) = container_cells(
+        let selector = selector_string(self.spec.selector.as_deref())
+            .unwrap_or_else(|| "<invalid>".to_owned());
+        row.push_str(&self.metadata.name);
+        row.push_formatted(format_args!("{}/{desired}", st.ready_replicas));
+        row.push_int(i64::from(st.updated_replicas));
+        row.push_int(i64::from(st.available_replicas));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
+        row.push_containers(
             self.spec
                 .template
                 .spec
@@ -1257,15 +1194,6 @@ impl Printer for Deployment {
                 .as_deref()
                 .unwrap_or_default(),
         );
-        let selector = selector_string(self.spec.selector.as_deref())
-            .unwrap_or_else(|| "<invalid>".to_owned());
-        row.push_str(&self.metadata.name);
-        row.push_str(&format!("{}/{desired}", st.ready_replicas));
-        row.push_int(i64::from(st.updated_replicas));
-        row.push_int(i64::from(st.available_replicas));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        row.push_str(&names);
-        row.push_str(&images);
         row.push_str(&selector);
     }
 }
@@ -1303,7 +1231,12 @@ impl Printer for ReplicaSet {
     }
 
     fn print_row(&self, now_unix: i64, row: &mut Row) {
-        let (names, images) = container_cells(
+        row.push_str(&self.metadata.name);
+        row.push_int(i64::from(self.spec.replicas.unwrap_or(0)));
+        row.push_int(i64::from(self.status.replicas));
+        row.push_int(i64::from(self.status.ready_replicas));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
+        row.push_containers(
             self.spec
                 .template
                 .spec
@@ -1311,14 +1244,7 @@ impl Printer for ReplicaSet {
                 .as_deref()
                 .unwrap_or_default(),
         );
-        row.push_str(&self.metadata.name);
-        row.push_int(i64::from(self.spec.replicas.unwrap_or(0)));
-        row.push_int(i64::from(self.status.replicas));
-        row.push_int(i64::from(self.status.ready_replicas));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        row.push_str(&names);
-        row.push_str(&images);
-        row.push_str(&format_label_selector(self.spec.selector.as_deref()));
+        row.push_label_selector(self.spec.selector.as_deref());
     }
 }
 
@@ -1372,7 +1298,6 @@ impl Printer for DaemonSet {
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         let st = &self.status;
         let pod = &self.spec.template.spec;
-        let (names, images) = container_cells(pod.containers.as_deref().unwrap_or_default());
         row.push_str(&self.metadata.name);
         for n in [
             st.desired_number_scheduled,
@@ -1383,11 +1308,10 @@ impl Printer for DaemonSet {
         ] {
             row.push_int(i64::from(n));
         }
-        row.push_str(&format_labels(pod.node_selector.as_ref()));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        row.push_str(&names);
-        row.push_str(&images);
-        row.push_str(&format_label_selector(self.spec.selector.as_deref()));
+        row.push_labels(pod.node_selector.as_ref());
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
+        row.push_containers(pod.containers.as_deref().unwrap_or_default());
+        row.push_label_selector(self.spec.selector.as_deref());
     }
 }
 
@@ -1419,7 +1343,7 @@ impl Printer for ConfigMap {
         row.push_int(
             map_len(self.data.as_ref()).saturating_add(map_len(self.binary_data.as_ref())),
         );
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
 }
 
@@ -1455,7 +1379,7 @@ impl Printer for Secret {
         row.push_str(&self.metadata.name);
         row.push_str(&self.type_);
         row.push_int(n);
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
 }
 
@@ -1527,52 +1451,111 @@ impl Printer for Event {
     }
 
     fn print_row(&self, now_unix: i64, row: &mut Row) {
-        let first = if self.first_timestamp.is_zero() {
-            since_micro(&self.event_time, now_unix)
-        } else {
-            since(&self.first_timestamp, now_unix)
-        };
-        let mut last = if self.last_timestamp.is_zero() {
-            first.clone()
-        } else {
-            since(&self.last_timestamp, now_unix)
-        };
-        let mut count = self.count;
-        if let Some(series) = self.series.as_deref() {
-            last = since_micro(&series.last_observed_time, now_unix);
-            count = series.count;
-        } else if count == 0 {
-            count = 1;
+        EventRow {
+            first: &self.first_timestamp,
+            last: &self.last_timestamp,
+            event_time: &self.event_time,
+            count: self.count,
+            series: self
+                .series
+                .as_deref()
+                .map(|s| (s.count, &s.last_observed_time)),
+            object: &self.involved_object,
+            source: &self.source,
+            controller: &self.reporting_component,
+            instance: &self.reporting_instance,
+            type_: &self.type_,
+            reason: &self.reason,
+            message: &self.message,
+            name: &self.metadata.name,
         }
-        let obj = &self.involved_object;
-        let kind = obj.kind.to_lowercase();
-        let target = if obj.name.is_empty() {
-            kind
-        } else {
-            format!("{kind}/{}", obj.name)
-        };
-        row.push_str(&last);
-        row.push_str(&self.type_);
-        row.push_str(&self.reason);
-        row.push_str(&target);
-        row.push_str(&obj.field_path);
-        row.push_str(&event_source(self));
-        row.push_str(self.message.trim());
-        row.push_str(&first);
-        row.push_int(i64::from(count));
-        row.push_str(&self.metadata.name);
+        .print(now_unix, row);
     }
 }
 
-/// `formatEventSource`.
-fn event_source(e: &Event) -> String {
-    let first = |a: &str, b: &str| if a.is_empty() { b } else { a }.to_owned();
-    let component = first(&e.source.component, &e.reporting_component);
-    let instance = first(&e.source.host, &e.reporting_instance);
-    if instance.is_empty() {
-        component
-    } else {
-        format!("{component}, {instance}")
+/// Borrowed inputs to the common core/v1 and events.k8s.io/v1 Event printer.
+/// Both versions use the same columns and precedence rules in Kubernetes.
+pub struct EventRow<'a> {
+    /// Legacy first observation.
+    pub first: &'a Time,
+    /// Legacy last observation.
+    pub last: &'a Time,
+    /// First observation when the legacy field is absent.
+    pub event_time: &'a MicroTime,
+    /// Legacy occurrence count.
+    pub count: i32,
+    /// Series count and last observation override their legacy counterparts.
+    pub series: Option<(i32, &'a MicroTime)>,
+    /// Object the Event concerns.
+    pub object: &'a rk_api_core::ObjectReference,
+    /// Legacy source of the Event.
+    pub source: &'a rk_api_core::EventSource,
+    /// Fallback reporting component.
+    pub controller: &'a str,
+    /// Fallback reporting host.
+    pub instance: &'a str,
+    /// Event severity.
+    pub type_: &'a str,
+    /// Machine-readable reason.
+    pub reason: &'a str,
+    /// Human-readable note.
+    pub message: &'a str,
+    /// Event metadata name.
+    pub name: &'a str,
+}
+
+const _: () = assert!(core::mem::size_of::<EventRow<'_>>() <= 160);
+
+impl EventRow<'_> {
+    /// Append the cells for [`EVENT_COLUMNS`].
+    pub fn print(self, now_unix: i64, row: &mut Row) {
+        let first = if self.first.is_zero() {
+            since_micro(self.event_time, now_unix)
+        } else {
+            since(self.first, now_unix)
+        };
+        let count = if let Some((count, time)) = self.series {
+            row.push_str(&since_micro(time, now_unix));
+            count
+        } else {
+            if self.last.is_zero() {
+                row.push_str(&first);
+            } else {
+                row.push_age(self.last, now_unix);
+            }
+            if self.count == 0 { 1 } else { self.count }
+        };
+        row.push_str(self.type_);
+        row.push_str(self.reason);
+        let obj = self.object;
+        let mut target = String::with_capacity(obj.kind.len() + 1 + obj.name.len());
+        // Go strings.ToLower uses simple, one-code-point case mappings.
+        target.extend(obj.kind.chars().filter_map(|ch| ch.to_lowercase().next()));
+        if !obj.name.is_empty() {
+            target.push('/');
+            target.push_str(&obj.name);
+        }
+        row.push_str(&target);
+        row.push_str(&obj.field_path);
+        let component = if self.source.component.is_empty() {
+            self.controller
+        } else {
+            &self.source.component
+        };
+        let instance = if self.source.host.is_empty() {
+            self.instance
+        } else {
+            &self.source.host
+        };
+        if instance.is_empty() {
+            row.push_str(component);
+        } else {
+            row.push_formatted(format_args!("{component}, {instance}"));
+        }
+        row.push_str(self.message.trim());
+        row.push_str(&first);
+        row.push_int(i64::from(count));
+        row.push_str(self.name);
     }
 }
 
@@ -1594,45 +1577,64 @@ impl Printer for Lease {
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         row.push_str(&self.metadata.name);
         row.push_str(self.spec.holder_identity.as_deref().unwrap_or(""));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
 }
 
-/// `listWithMoreString`.
-fn list_with_more(list: &[String], count: usize) -> String {
-    let joined = list.join(",");
-    if count > 3 {
-        return format!("{joined} + {} more...", count - 3);
+/// `listWithMoreString`: display only the first three entries. Reserve
+/// space for commas and the optional suffix in the same output buffer.
+fn list_with_more<T>(
+    items: impl Iterator<Item = T> + Clone,
+    count: usize,
+    width: impl Fn(T) -> usize,
+    append: impl Fn(&mut String, T) -> std::fmt::Result,
+) -> String {
+    let shown = items.take(3);
+    let suffix = if count > 3 { 32 } else { 0 };
+    let capacity =
+        shown.clone().map(width).sum::<usize>() + count.min(3).saturating_sub(1) + suffix;
+    let mut out = String::with_capacity(capacity);
+    for (i, item) in shown.enumerate() {
+        if i != 0 {
+            out.push(',');
+        }
+        if append(&mut out, item).is_err() {
+            return out;
+        }
     }
-    if joined.is_empty() {
-        "<unset>".to_owned()
-    } else {
-        joined
+    if count > 3 && write!(out, " + {} more...", count - 3).is_err() {
+        return out;
     }
+    out
 }
 
 /// `formatDiscoveryPorts`.
 fn discovery_ports(ports: &[EndpointPort]) -> String {
-    let list: Vec<String> = ports
-        .iter()
-        .take(3)
-        .map(|p| match (p.port, p.name.as_deref()) {
-            (Some(n), _) => n.to_string(),
-            (None, Some(name)) => name.to_owned(),
-            (None, None) => "*".to_owned(),
-        })
-        .collect();
-    list_with_more(&list, ports.len())
+    list_with_more(
+        ports.iter(),
+        ports.len(),
+        |p| {
+            if p.port.is_some() {
+                11
+            } else {
+                p.name.as_ref().map_or(1, String::len)
+            }
+        },
+        |out, p| match p.port {
+            Some(n) => write!(out, "{n}"),
+            None => out.write_str(p.name.as_deref().unwrap_or("*")),
+        },
+    )
 }
 
-/// `formatDiscoveryEndpoints`.
+/// `formatDiscoveryEndpoints`. Count addresses from the slice lengths so
+/// addresses beyond the three displayed ones never need to be visited.
 fn discovery_endpoints(endpoints: &[Endpoint]) -> String {
-    if endpoints.is_empty() {
-        return "<unset>".to_owned();
-    }
-    let all = endpoints.iter().flat_map(|e| e.addresses.iter().flatten());
-    let list: Vec<String> = all.clone().take(3).cloned().collect();
-    list_with_more(&list, all.count())
+    let addresses = endpoints.iter().filter_map(|e| e.addresses.as_deref());
+    let count = addresses.clone().map(<[_]>::len).sum();
+    list_with_more(addresses.flatten(), count, String::len, |out, addr| {
+        out.write_str(addr)
+    })
 }
 
 impl Printer for EndpointSlice {
@@ -1663,11 +1665,15 @@ impl Printer for EndpointSlice {
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         row.push_str(&self.metadata.name);
         row.push_str(&self.address_type);
-        row.push_str(&discovery_ports(self.ports.as_deref().unwrap_or_default()));
-        row.push_str(&discovery_endpoints(
-            self.endpoints.as_deref().unwrap_or_default(),
-        ));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_or(
+            &discovery_ports(self.ports.as_deref().unwrap_or_default()),
+            "<unset>",
+        );
+        row.push_or(
+            &discovery_endpoints(self.endpoints.as_deref().unwrap_or_default()),
+            "<unset>",
+        );
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
 }
 
@@ -1760,7 +1766,7 @@ impl Printer for Endpoints {
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         row.push_str(&self.metadata.name);
         row.push_str(&format_endpoints(self));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
 }
 
@@ -1773,7 +1779,7 @@ impl Printer for ServiceAccount {
 
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         row.push_str(&self.metadata.name);
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
 }
 
@@ -1897,7 +1903,7 @@ impl Printer for PersistentVolume {
         row.push_str(storage_class);
         row.push_str(vac);
         row.push_str(&self.status.reason);
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
         row.push_str(vol_mode);
     }
 }
@@ -1981,7 +1987,7 @@ impl Printer for PersistentVolumeClaim {
         row.push_str(&access_modes);
         row.push_str(storage_class);
         row.push_str(vac);
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
         row.push_str(vol_mode);
     }
 }
@@ -2029,7 +2035,7 @@ impl Printer for ResourceQuota {
         row.push_str(&self.metadata.name);
         row.push_str(&req_col);
         row.push_str(&lim_col);
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
 }
 
@@ -2072,15 +2078,13 @@ impl Printer for ReplicationController {
             .as_deref()
             .and_then(|t| t.spec.containers.as_deref())
             .unwrap_or_default();
-        let (names, images) = container_cells(containers);
         row.push_str(&self.metadata.name);
         row.push_int(i64::from(self.spec.replicas.unwrap_or(0)));
         row.push_int(i64::from(self.status.replicas));
         row.push_int(i64::from(self.status.ready_replicas));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        row.push_str(&names);
-        row.push_str(&images);
-        row.push_str(&format_labels(self.spec.selector.as_ref()));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
+        row.push_containers(containers);
+        row.push_labels(self.spec.selector.as_ref());
     }
 }
 
@@ -2105,12 +2109,9 @@ impl Printer for PodTemplate {
     }
 
     fn print_row(&self, _now_unix: i64, row: &mut Row) {
-        let (names, images) =
-            container_cells(self.template.spec.containers.as_deref().unwrap_or_default());
         row.push_str(&self.metadata.name);
-        row.push_str(&names);
-        row.push_str(&images);
-        row.push_str(&format_labels(self.template.metadata.labels.as_ref()));
+        row.push_containers(self.template.spec.containers.as_deref().unwrap_or_default());
+        row.push_labels(self.template.metadata.labels.as_ref());
     }
 }
 
@@ -2129,7 +2130,10 @@ impl Printer for StatefulSet {
 
     fn print_row(&self, now_unix: i64, row: &mut Row) {
         let desired = self.spec.replicas.unwrap_or(0);
-        let (names, images) = container_cells(
+        row.push_str(&self.metadata.name);
+        row.push_formatted(format_args!("{}/{desired}", self.status.ready_replicas));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
+        row.push_containers(
             self.spec
                 .template
                 .spec
@@ -2137,11 +2141,6 @@ impl Printer for StatefulSet {
                 .as_deref()
                 .unwrap_or_default(),
         );
-        row.push_str(&self.metadata.name);
-        row.push_str(&format!("{}/{desired}", self.status.ready_replicas));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        row.push_str(&names);
-        row.push_str(&images);
     }
 }
 
@@ -2182,41 +2181,8 @@ impl Printer for ControllerRevision {
         row.push_str(&self.metadata.name);
         row.push_str(&controller);
         row.push_int(self.revision);
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
     }
-}
-
-/// `rbac.SubjectsStrings`: splits subjects into `(users, groups, service_accounts)`.
-fn rbac_subject_cells(subjects: &[Subject]) -> (String, String, String) {
-    let mut users = String::new();
-    let mut groups = String::new();
-    let mut sas = String::new();
-    for s in subjects {
-        match s.kind.as_str() {
-            "User" => {
-                if !users.is_empty() {
-                    users.push_str(", ");
-                }
-                users.push_str(&s.name);
-            }
-            "Group" => {
-                if !groups.is_empty() {
-                    groups.push_str(", ");
-                }
-                groups.push_str(&s.name);
-            }
-            "ServiceAccount" => {
-                if !sas.is_empty() {
-                    sas.push_str(", ");
-                }
-                sas.push_str(&s.namespace);
-                sas.push('/');
-                sas.push_str(&s.name);
-            }
-            _ => {}
-        }
-    }
-    (users, groups, sas)
 }
 
 impl Printer for RoleBinding {
@@ -2242,13 +2208,13 @@ impl Printer for RoleBinding {
     }
 
     fn print_row(&self, now_unix: i64, row: &mut Row) {
-        let (users, groups, sas) = rbac_subject_cells(&self.subjects);
         row.push_str(&self.metadata.name);
-        row.push_str(&format!("{}/{}", self.role_ref.kind, self.role_ref.name));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        row.push_str(&users);
-        row.push_str(&groups);
-        row.push_str(&sas);
+        row.push_formatted(format_args!(
+            "{}/{}",
+            self.role_ref.kind, self.role_ref.name
+        ));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
+        push_rbac_subjects(row, &self.subjects);
     }
 }
 
@@ -2275,13 +2241,13 @@ impl Printer for ClusterRoleBinding {
     }
 
     fn print_row(&self, now_unix: i64, row: &mut Row) {
-        let (users, groups, sas) = rbac_subject_cells(&self.subjects);
         row.push_str(&self.metadata.name);
-        row.push_str(&format!("{}/{}", self.role_ref.kind, self.role_ref.name));
-        row.push_str(&since(&self.metadata.creation_timestamp, now_unix));
-        row.push_str(&users);
-        row.push_str(&groups);
-        row.push_str(&sas);
+        row.push_formatted(format_args!(
+            "{}/{}",
+            self.role_ref.kind, self.role_ref.name
+        ));
+        row.push_age(&self.metadata.creation_timestamp, now_unix);
+        push_rbac_subjects(row, &self.subjects);
     }
 }
 
@@ -2315,6 +2281,64 @@ mod tests {
     }
 
     #[test]
+    fn age_cells_follow_go_duration_precision_and_range() {
+        for (secs, nanos, expected) in [
+            (0, 0, "2m"),
+            (0, 1_000, "119s"),
+            (119, 999_999_000, "0s"),
+            (121, 999_999_000, "0s"),
+            (122, 0, "<invalid>"),
+            (-62_135_596_800, 0, "<unknown>"),
+            (-62_135_596_799, 0, "292y"),
+        ] {
+            let t = Time::from_unix(secs, nanos);
+            let mt = MicroTime::from_unix(secs, nanos);
+            assert_eq!(since(&t, 120), expected);
+            assert_eq!(since_micro(&mt, 120), expected);
+            let mut row = Row::default();
+            row.push_age(&t, 120);
+            assert_eq!(row.cells, [Any::from(expected)]);
+        }
+        assert_eq!(human_duration(i64::MAX), "292471208677y");
+    }
+
+    #[test]
+    fn table_label_sets_sort_rendered_pairs_but_selectors_sort_keys() {
+        for count in [0, 9] {
+            let mut map = BTreeMap::from([
+                ("app".to_owned(), "web".to_owned()),
+                ("app.kubernetes.io/name".to_owned(), "nginx".to_owned()),
+                ("app_1".to_owned(), "worker".to_owned()),
+                ("app-1".to_owned(), String::new()),
+            ]);
+            for i in 0..count {
+                map.insert(format!("z{i}"), i.to_string());
+            }
+            let mut pairs = map
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>();
+            let by_key = pairs.join(",");
+            pairs.sort();
+            let by_pair = pairs.join(",");
+            assert_ne!(by_pair, by_key);
+            assert_eq!(format_labels(Some(&map)), by_pair);
+            let mut row = Row::default();
+            row.push_labels(Some(&map));
+            let selector = LabelSelector {
+                match_labels: Some(map),
+                ..Default::default()
+            };
+            row.push_label_selector(Some(&selector));
+            assert_eq!(format_label_selector(Some(&selector)), by_key);
+            assert_eq!(
+                row.cells,
+                [Any::from(by_pair.as_str()), Any::from(by_key.as_str())]
+            );
+        }
+    }
+
+    #[test]
     fn selectors_format_like_labels_package() {
         let sel = LabelSelector {
             match_labels: Some([("b".to_owned(), "2".to_owned())].into()),
@@ -2327,6 +2351,32 @@ mod tests {
         assert_eq!(selector_string(Some(&sel)).unwrap(), "a in (x,y),b=2");
         assert_eq!(format_label_selector(None), "<none>");
         assert_eq!(format_labels(None), "<none>");
+        assert_eq!(sel.match_expressions.first().unwrap().values, ["y", "x"]);
+        let mut mixed = sel;
+        for (key, op, values) in [
+            ("b", "Exists", vec![]),
+            ("z", "DoesNotExist", vec![]),
+            ("d", "NotIn", vec!["a".into(), "b".into()]),
+        ] {
+            mixed
+                .match_expressions
+                .push(rk_api_meta::LabelSelectorRequirement {
+                    key: key.into(),
+                    operator: op.into(),
+                    values,
+                });
+        }
+        assert_eq!(
+            format_label_selector(Some(&mixed)),
+            "a in (x,y),b=2,b,d notin (a,b),!z"
+        );
+        let mut labels = LabelSelector {
+            match_labels: Some([("k".into(), String::new())].into()),
+            ..Default::default()
+        };
+        assert_eq!(format_label_selector(Some(&labels)), "k=");
+        labels.match_labels = Some([("not valid".into(), String::new())].into());
+        assert_eq!(format_label_selector(Some(&labels)), "<error>");
     }
 
     fn col_summary(t: &Table) -> Vec<(&str, &str, i32)> {

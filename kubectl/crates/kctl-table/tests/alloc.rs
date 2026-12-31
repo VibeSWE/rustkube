@@ -115,12 +115,14 @@ fn table_fixture() -> Table {
 #[test]
 fn warmed_format_and_quantity_paths_are_zero_alloc() {
     let table = table_fixture();
+    let label_columns = vec!["app".to_owned(), "tier".to_owned()];
     let wide = TableFormatOptions {
         wide: true,
         show_labels: true,
         show_kind: true,
         all_namespaces: true,
         kind_prefix: Some("pod"),
+        label_columns: Some(&label_columns),
         no_headers: false,
     };
     let standard = TableFormatOptions {
@@ -130,6 +132,7 @@ fn warmed_format_and_quantity_paths_are_zero_alloc() {
         show_kind: false,
         all_namespaces: false,
         kind_prefix: None,
+        label_columns: None,
     };
     let fractional = parse_quantity("1500m").expect("parse fractional quantity");
     let binary = parse_quantity("1.5Gi").expect("parse binary quantity");

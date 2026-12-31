@@ -601,6 +601,13 @@ def assess(result: dict[str, Any]) -> dict[str, Any]:
     sli = (result.get("api") or {}).get(SLI_METRIC) or {}
     errors = []
     gaps = []
+    cluster = result.get("cluster") or {}
+    ready = cluster.get("nodes_ready")
+    wanted = cluster.get("nodes_wanted")
+    if type(ready) is not int or ready <= 0:
+        gaps.append("no positive ready node count")
+    elif wanted is not None and (type(wanted) is not int or ready != wanted):
+        errors.append(f"{ready} ready nodes, expected {wanted}")
     if result.get("cl2_exit") is None:
         gaps.append("unknown ClusterLoader2 exit code")
     elif result["cl2_exit"] != 0:
@@ -622,6 +629,17 @@ def assess(result: dict[str, Any]) -> dict[str, Any]:
     elif sli["slo_violations"]:
         errors.append(f"{len(sli['slo_violations'])} request latency SLO violations")
     return {"status": "failed" if errors else "incomplete" if gaps else "passed", "reasons": errors + gaps}
+
+
+def comparison_problem(rk: dict[str, Any], up: dict[str, Any]) -> str:
+    if not rk or not up:
+        return ""
+    if not rk.get("config") or rk.get("config") != up.get("config"):
+        return "workload configurations differ or are missing"
+    nodes = [(side.get("cluster") or {}).get("nodes_ready") for side in (rk, up)]
+    if any(type(n) is not int or n <= 0 for n in nodes) or nodes[0] != nodes[1]:
+        return "ready node counts differ or are missing"
+    return ""
 
 
 def render_summary(rk: dict[str, Any], up: dict[str, Any], note: str, *, upstream: bool = True,
@@ -660,6 +678,10 @@ def render_summary(rk: dict[str, Any], up: dict[str, Any], note: str, *, upstrea
     if gaps:
         lines += ["", "#### RustKube metric gaps", ""]
         lines += [f"- `{g['metric']}` {g['problem']} -> {g['consumer']}" for g in gaps]
+    problem = comparison_problem(rk, up)
+    if problem:
+        lines += ["", f"Comparison withheld because {problem}."]
+        return "\n".join(lines) + "\n"
     rows = comparison_rows(rk, up)
     if rows:
         lines += ["", "| measurement | stat | RustKube | upstream | RK/up |" if upstream else
@@ -689,7 +711,10 @@ def cmd_compare(a: argparse.Namespace) -> int:
     up = read(a.up, "upstream")
     checks = {"rustkube": assess(rk), "upstream": assess(up) if a.up else {"status": "disabled"}}
     a.out.mkdir(parents=True, exist_ok=True)
-    rows = [{"measurement": n, "stat": s, "rustkube": r, "upstream": u} for n, s, r, u in comparison_rows(rk, up)]
+    problem = comparison_problem(rk, up)
+    if problem:
+        checks["comparison"] = {"status": "incomplete", "reasons": [problem]}
+    rows = [] if problem else [{"measurement": n, "stat": s, "rustkube": r, "upstream": u} for n, s, r, u in comparison_rows(rk, up)]
     (a.out / "compare.json").write_text(json.dumps({"rows": rows, "assessment": checks, "rk_gaps": rk.get("metric_gaps"),
                                                     "up_gaps": up.get("metric_gaps")}, indent=1))
     (a.out / "summary.txt").write_text(render_summary(rk, up, a.note, upstream=a.up is not None, config=a.config))
