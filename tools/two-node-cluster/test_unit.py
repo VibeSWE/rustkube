@@ -283,6 +283,14 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
 
 
 class Rendering(unittest.TestCase):
+    def test_dual_stack_service_route_requires_node_source(self):
+        p = plan(dual_stack=True, cni_profile="conformance", iface="host0")
+        route = [{"dev": "host0", "prefsrc": "fd77:1::1"}]
+        self.assertFalse(p.ipv6_service_route_ok("server", []))
+        self.assertTrue(p.ipv6_service_route_ok("server", route))
+        self.assertFalse(p.ipv6_service_route_ok("agent", route))
+        self.assertFalse(p.ipv6_service_route_ok("server", [{"dev": "lo", "prefsrc": "fd77:1::1"}]))
+
     def test_dual_stack_routed_node_blocks(self):
         p = plan(dual_stack=True, cni_profile="conformance", iface="host0")
         for index, role in enumerate(p.roles(), 1):

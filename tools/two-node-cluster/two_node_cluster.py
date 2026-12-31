@@ -352,11 +352,18 @@ class Plan:
         iptables nat rules carry it, so teardown can find exactly them)."""
         return f"{CNI_NETWORK}-{self.run_id}" if self.cni_profile == "conformance" else CNI_NETWORK
 
+    def ipv6_address(self, role: str) -> str:
+        return f"fd77:1::{self.roles().index(role) + 1}"
+
+    def ipv6_service_route_ok(self, role: str, routes: list) -> bool:
+        return any(r.get("dev") == self.iface and r.get("prefsrc") == self.ipv6_address(role)
+                   for r in routes)
+
     def ipv6_args(self, role: str) -> list[str]:
         if not self.dual_stack:
             return []
         index = self.roles().index(role) + 1
-        return ["--ipv6-node-network", f"fd77:1::{index},fd77:2:0:{index}::/64"]
+        return ["--ipv6-node-network", f"{self.ipv6_address(role)},fd77:2:0:{index}::/64"]
 
     def conflist(self, role: str) -> dict:
         config = cni_conflist(
@@ -1329,6 +1336,8 @@ def node_preflight(plan: Plan, role: str) -> dict:
         tools.append("iptables")  # ptp ipMasq / portmap backend, and the cni-nat teardown sweep
     if plan.dual_stack:
         tools.append("ip6tables")
+        if not plan.ipv6_service_route_ok(role, sh_json(["ip", "-j", "-6", "route", "get", "fd77:3::1"])):
+            viol.append(f"IPv6 Service range fd77:3::/112 needs a route via {plan.iface} from {plan.ipv6_address(role)}")
         if _read(PROC / "sys/net/ipv6/conf/all/forwarding").strip() != "1":
             viol.append("dual-stack needs IPv6 forwarding")
     for t in tools:

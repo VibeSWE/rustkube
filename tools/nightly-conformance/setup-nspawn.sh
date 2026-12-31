@@ -200,8 +200,11 @@ for M in $NODES; do
   for i in $(seq 1 60); do sudo -u "$DRV" ssh -o BatchMode=yes -o ConnectTimeout=3 "$M" true 2>/dev/null && break; sleep 2; done
   if [ "${RK_2N_DUAL_STACK:-}" = 1 ]; then
     case "$M" in rkA) local_id=1; peer=2 ;; rkB) local_id=2; peer=1 ;; esac
+    # Locally generated packets need an initial route before nftables OUTPUT
+    # can DNAT the Service VIP. The isolated nodes have no IPv6 default route.
     sudo -u "$DRV" ssh -o BatchMode=yes "$M" "sudo -n sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.host0.disable_ipv6=0 net.ipv6.conf.all.forwarding=1 &&
       sudo -n ip -6 addr add fd77:1::$local_id/64 dev host0 nodad &&
+      sudo -n ip -6 route add fd77:3::/112 dev host0 src fd77:1::$local_id &&
       sudo -n ip -6 route add fd77:2:0:$peer::/64 via fd77:1::$peer dev host0"
     if [ "${RK_2N_IPV6_EGRESS:-}" = 1 ]; then
       sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'sudo -n ip -6 route add default via fd77:1::ff dev host0'
