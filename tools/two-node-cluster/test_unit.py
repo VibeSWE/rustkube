@@ -717,6 +717,34 @@ class Rendering(unittest.TestCase):
         self.assertFalse(any("--node-log-query" in v for v in t.plan_violations(p)))
         self.assertTrue(any("--node-log-query" in v for v in t.plan_violations(plan(node_log_query=True))))
 
+    def test_journal_bastion_uses_only_this_runs_node_names(self):
+        with self.assertRaises(t.HarnessError):
+            plan().journal_hosts()
+        p = plan(node_log_query=True, kubelet_service=True, cni_profile="conformance")
+        self.assertEqual(p.journal_hosts().splitlines(), [
+            "192.0.2.10 rk2n-abcd1234-cp # rk-journal-abcd1234",
+            "192.0.2.11 rk2n-abcd1234-wk # rk-journal-abcd1234",
+        ])
+        # Feed the real redacted report to the shell driver's renderer without
+        # SSH or any access to the machine's hosts file.
+        driver = (REPO / "tools/nightly-conformance/nightly-2n.sh").read_text()
+        renderer = driver.split("<<'PYHOSTS'", 1)[1].split("\n", 1)[1].split("\nPYHOSTS", 1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "cluster-up.json"
+            report.write_text(json.dumps(t.Cluster(p, []).report(None)))
+            cmd = [sys.executable, "-I", "-", str(Path(t.__file__).parent), str(report)]
+            good = subprocess.run([*cmd, p.run_id], input=renderer, text=True, capture_output=True, check=True)
+            self.assertEqual(good.stdout, p.journal_hosts())
+            bad = subprocess.run([*cmd, "other000"], input=renderer, text=True, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, "")
+        p.agent_ip = "192.0.2.11 other"
+        with self.assertRaises(ValueError):
+            p.journal_hosts()
+        p.run_id = "other run"
+        with self.assertRaises(t.HarnessError):
+            p.journal_hosts()
+
     def test_kubelet_journal_unit_is_run_scoped(self):
         p = plan(cni_profile="conformance", kubelet_service=True, node_log_query=True)
         orig = (t.sh, t.UNIT_FILE_DIR)
@@ -726,7 +754,13 @@ class Rendering(unittest.TestCase):
                 t.sh = lambda argv, timeout=None: (calls.append(argv), (0, "", ""))[1]
                 t.UNIT_FILE_DIR = d
                 path = os.path.join(d, "kubelet.service")
-                t._start_kubelet_journal(p)
+                t._start_kubelet_journal(p, "agent")
+                self.assertIn(p.paths("agent")["log"], Path(path).read_text())
+                with self.assertRaises(t.HarnessError):
+                    t._start_kubelet_journal(p, "server")
+                self.assertTrue(t._stop_kubelet_journal(p.run_id))
+                t._start_kubelet_journal(p, "server")
+                self.assertIn(p.paths("server")["log"], Path(path).read_text())
                 self.assertEqual(calls[-1], ["systemctl", "start", "kubelet.service"])
                 self.assertEqual(t._stop_kubelet_journal("other000"), "")  # another run's stays
                 self.assertTrue(os.path.exists(path))
@@ -744,7 +778,7 @@ class Rendering(unittest.TestCase):
             argv = shlex.split(exec_start.removeprefix("ExecStart="))
             argv[2] = argv[2].replace(" -F ", " ")  # end at the end of the file
             out = subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout.splitlines()
-            self.assertEqual(out, [f"kubelet log from {log}", "rustkube level=INFO component=csi event=a", "kubelet dra: c"])
+            self.assertEqual(out, ["rustkube level=INFO component=csi event=a", "kubelet dra: c"])
 
     def test_mvcc_stats_env_is_opt_in_and_server_only(self):
         u = "rk2n-abcd1234-server-server.service"

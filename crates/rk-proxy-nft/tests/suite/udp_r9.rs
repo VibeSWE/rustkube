@@ -81,6 +81,51 @@ pub(super) fn with_ext(mut svc: Service, ip: &str) -> Service {
     svc
 }
 
+#[test]
+fn load_balancer_udp_port_change_replaces_only_the_published_frontend() {
+    let vip = Ipv4Addr::new(203, 0, 113, 4);
+    let mut service = svc(
+        "dns",
+        "10.96.30.1",
+        30_553,
+        Some(("203.0.113.4", &["192.0.2.0/24"])),
+    );
+    let eps: &[(&str, Eps<'_>)] = &[("dns", &[("10.244.75.4", READY)])];
+    let before = state(&[service.clone()], eps);
+    service.spec.ports[0].port = 54;
+    let after = state(&[service.clone()], eps);
+    service.spec.type_ = "ClusterIP".to_owned();
+    service.spec.ports[0].node_port = 0;
+    service.status = ServiceStatus::default();
+    let released = state(&[service], eps);
+
+    let mut applier = fresh(&shim::cleaner());
+    let mut previous = None;
+    for (current, published) in [(&before, Some(53)), (&after, Some(54)), (&released, None)] {
+        if let Some(prior) = previous {
+            applier.apply_diff(&diff(prior, current), current).unwrap();
+        } else {
+            applier.sync_full(current).unwrap();
+        }
+        let snap = applier.backend().state_snapshot();
+        let table = &snap.tables[&(NFPROTO_INET, RUSTKUBE_TABLE.to_owned())];
+        let map = &table.sets[SET_SVC_VMAP_V4].elements;
+        for port in [53, 54] {
+            let key = encode_svc_key_v4(vip, Protocol::Udp, port).to_vec();
+            if Some(port) == published {
+                assert!(
+                    matches!(map.get(&key), Some(rk_proxy_nft::SetElemData::Verdict {
+                    chain: Some(chain), ..
+                }) if chain.starts_with("fw_"))
+                );
+            } else {
+                assert!(!map.contains_key(&key));
+            }
+        }
+        previous = Some(current);
+    }
+}
+
 /// One Service's `(ip, (ready, serving, terminating))` endpoints.
 pub(super) type Eps<'a> = &'a [(&'a str, (bool, bool, bool))];
 
@@ -1021,4 +1066,113 @@ fn r9_sctp_is_never_judged_and_never_triggers_in_either_family() {
         );
         assert_eq!(cleaner.entries(), vec![sctp_stale], "{sctp_vip}");
     }
+}
+
+/// Exercise the kernel dataplane in a new, loopback-only network namespace.
+/// Run explicitly on Linux where unprivileged user namespaces and nftables are available.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires unshare -Urn, iproute2 and nftables"]
+fn linux_load_balancer_udp_dataplane() {
+    use std::net::UdpSocket;
+    use std::process::Command;
+    use std::time::Duration;
+
+    let netns = std::fs::read_link("/proc/self/ns/net").unwrap();
+    let Some(parent) = std::env::var_os("RK_LB_PARENT_NETNS") else {
+        let status = Command::new("unshare")
+            .arg("-Urn")
+            .arg(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact"])
+            .arg(std::thread::current().name().expect("libtest test name"))
+            .env("RK_LB_PARENT_NETNS", netns)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    };
+    assert_ne!(netns.as_os_str(), parent);
+    let devices = std::fs::read_to_string("/proc/net/dev").unwrap();
+    let interfaces: Vec<_> = devices
+        .lines()
+        .skip(2)
+        .map(|line| line.split_once(':').unwrap().0.trim())
+        .collect();
+    assert_eq!(interfaces, ["lo"]);
+    for args in [
+        "link set lo up",
+        "addr add 10.244.75.4/32 dev lo",
+        "addr add 192.0.2.1/32 dev lo",
+        "addr add 192.0.2.2/32 dev lo",
+        "addr add 203.0.113.4/32 dev lo",
+    ] {
+        assert!(
+            Command::new("ip")
+                .args(args.split_whitespace())
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+    let backend = UdpSocket::bind("10.244.75.4:5353").unwrap();
+    backend
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    #[derive(Clone, Copy)]
+    enum Delivery {
+        Forward,
+        Unpublished,
+        Drop,
+    }
+    use Delivery::{Drop, Forward, Unpublished};
+    let probe = |src: &str, port: u16, expected: Delivery| {
+        let client = UdpSocket::bind((src, 0)).unwrap();
+        let payload = client.local_addr().unwrap().port().to_be_bytes();
+        let sent = client.send_to(&payload, ("203.0.113.4", port));
+        // A local OUTPUT drop returns EPERM. An unpublished port still accepts
+        // sendto, but must never deliver the packet to our backend.
+        if matches!(expected, Drop) {
+            assert_eq!(sent.unwrap_err().raw_os_error(), Some(1));
+        } else {
+            assert_eq!(sent.unwrap(), payload.len());
+        }
+        let mut buf = [0; 16];
+        let result = backend.recv_from(&mut buf);
+        if matches!(expected, Forward) {
+            assert_eq!(result.unwrap().0, payload.len());
+            assert_eq!(&buf[..2], &payload);
+        } else {
+            assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        }
+    };
+    let mut applier = ProxyNftApplier::open_netlink().unwrap();
+    let mut service = svc("dns", "10.96.30.1", 30_553, Some(("203.0.113.4", &[])));
+    let snapshot = |s: &Service| {
+        state(
+            std::slice::from_ref(s),
+            &[("dns", &[("10.244.75.4", READY)])],
+        )
+    };
+    let initial = snapshot(&service);
+    applier.sync_full(&initial).unwrap();
+    probe("192.0.2.2", 53, Forward);
+    probe("192.0.2.2", 30_553, Forward);
+    service.spec.ports[0].node_port = 30_554;
+    service.spec.ports[0].port = 54;
+    service.spec.load_balancer_source_ranges = vec!["192.0.2.1/32".to_owned()];
+    let limited = snapshot(&service);
+    applier
+        .apply_diff(&diff(&initial, &limited), &limited)
+        .unwrap();
+    probe("192.0.2.1", 54, Forward);
+    probe("192.0.2.1", 30_554, Forward);
+    probe("192.0.2.1", 30_553, Unpublished);
+    probe("192.0.2.1", 53, Unpublished);
+    probe("192.0.2.2", 54, Drop);
+    service.spec.load_balancer_source_ranges = vec!["0.0.0.0/1".into(), "128.0.0.0/1".into()];
+    let reopened = snapshot(&service);
+    applier
+        .apply_diff(&diff(&limited, &reopened), &reopened)
+        .unwrap();
+    probe("192.0.2.2", 54, Forward);
 }

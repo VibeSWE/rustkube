@@ -205,9 +205,11 @@ for M in $NODES; do
   RKH=$(chroot "$R" getent passwd rk | cut -d: -f6)/.ssh   # the node user's ssh dir, inside the node root
   install -d -m 0700 "$R$RKH"; cp "$S/id_ed25519.pub" "$R$RKH/authorized_keys"
   if [ "$NSSH" = 1 ]; then
+    install -d -m 0700 "$R/var/lib/rk-e2e-ssh"
+    touch "$R/var/lib/rk-e2e-ssh/nspawn"
     cat "$NK/key.pub" >> "$R$RKH/authorized_keys"
     chroot "$R" usermod -aG systemd-journal rk # the specs read a node's journal without sudo
-    [ "$M" != "${NODES%% *}" ] || { install -d -m 0700 "$R/var/lib/rk-e2e-ssh"; install -m 0600 "$NK/key" "$NK/user" "$R/var/lib/rk-e2e-ssh/"; }
+    [ "$M" != "${NODES%% *}" ] || install -m 0600 "$NK/key" "$NK/user" "$R/var/lib/rk-e2e-ssh/"
   fi
   chroot "$R" chown -R rk:rk "$RKH"
   echo "$IP $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
