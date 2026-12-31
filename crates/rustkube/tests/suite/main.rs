@@ -32,6 +32,7 @@ use rk_store_api::{KvEntry, Revision, TxnOutcome, TxnRequest};
 use rk_wal::{Geometry, LinuxStoreConfig};
 
 mod agent_join;
+mod dual_stack_flags;
 mod export_live;
 mod export_snapshot;
 mod f320_legacy_crd_roundtrip;

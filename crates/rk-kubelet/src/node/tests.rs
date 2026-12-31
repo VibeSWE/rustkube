@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn dual_stack_registration_preserves_the_primary_range_and_address_order() {
+    let mut cfg = KubeletConfig::new("dual-node");
+    cfg.internal_ips = vec!["192.0.2.10".into(), "fd01::10".into()];
+    cfg.pod_cidr = Some("10.0.0.0/24".into());
+    cfg.secondary_pod_cidr = Some("fd02::/64".into());
+    let node = build_node(&cfg, HealthSnapshot::default(), SystemTime::UNIX_EPOCH);
+    assert_eq!(node.spec.pod_cidr, "10.0.0.0/24");
+    assert_eq!(node.spec.pod_cidrs, ["10.0.0.0/24", "fd02::/64"]);
+    let ips = node
+        .status
+        .addresses
+        .iter()
+        .filter(|a| a.type_ == "InternalIP")
+        .map(|a| &a.address);
+    assert!(ips.eq(&cfg.internal_ips));
+}
+
+#[test]
 fn only_kubelet_owned_resources_and_conditions_are_rewritten() {
     let existing = BTreeMap::from([
         ("cpu".to_owned(), qty(1)),

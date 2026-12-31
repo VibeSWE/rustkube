@@ -109,3 +109,71 @@ pub fn configure_node_ips(
     }
     kcfg.secondary_pod_cidr = secondary.map(|net| net.pods.to_string());
 }
+
+/// Collect the optional IPv6 halves of the node and pod flags in either order.
+/// Each occurrence replaces both halves of its flag, including a single IPv4 value.
+#[derive(Debug, Default)]
+pub struct NodeNetworkPairs {
+    address: Option<String>,
+    pods: Option<String>,
+}
+
+impl NodeNetworkPairs {
+    /// Return the primary node address for the existing listener and certificate parser.
+    ///
+    /// # Errors
+    /// A dual-stack address list must start with a unicast IPv4 address.
+    pub fn node_ip(&mut self, value: String) -> Result<String, String> {
+        let primary = Self::primary(value, &mut self.address);
+        if self.address.is_some() {
+            let ip = primary
+                .parse::<std::net::Ipv4Addr>()
+                .map_err(|err| format!("dual-stack --node-ip requires IPv4 first ({err})"))?;
+            if ip.is_unspecified()
+                || ip.is_loopback()
+                || ip.is_multicast()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+            {
+                return Err("dual-stack --node-ip requires a unicast IPv4 node address".into());
+            }
+        }
+        Ok(primary)
+    }
+
+    /// Return the primary CIDR for the IPv4 allocator.
+    pub fn pod_cidr(&mut self, value: String) -> String {
+        Self::primary(value, &mut self.pods)
+    }
+
+    fn primary(value: String, secondary: &mut Option<String>) -> String {
+        if let Some((first, second)) = value.split_once(',') {
+            *secondary = Some(second.trim().to_owned());
+            first.trim().to_owned()
+        } else {
+            *secondary = None;
+            value
+        }
+    }
+
+    /// Resolve the routed subnet using the same validation as `--ipv6-node-network`.
+    ///
+    /// # Errors
+    /// Both IPv6 values must be present, valid, and supplied through only one syntax.
+    pub fn resolve(
+        &self,
+        explicit: Option<Ipv6NodeNetwork>,
+    ) -> Result<Option<Ipv6NodeNetwork>, String> {
+        match (&self.address, &self.pods) {
+            (None, None) => Ok(explicit),
+            _ if explicit.is_some() => {
+                Err("cannot combine --ipv6-node-network with paired --node-ip or --pod-cidr".into())
+            }
+            (Some(ip), Some(cidr)) => format!("{ip},{cidr}").parse().map(Some),
+            _ => Err(
+                "dual-stack requires both --node-ip IPv4,IPv6 and --pod-cidr IPv4CIDR,IPv6CIDR"
+                    .into(),
+            ),
+        }
+    }
+}
