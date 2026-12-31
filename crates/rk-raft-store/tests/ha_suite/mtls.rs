@@ -542,6 +542,11 @@ fn mtls_first_frame_after_peer_restart_reaches_the_new_process() {
     );
     assert_eq!(t2.stats().connects, 2, "redialed once");
     t2.shutdown();
+    let usage = t2.outbound_stats(1).expect("registered peer");
+    assert!(usage.peak_queue_bytes > 0 && usage.peak_batch_bytes > 0);
+    assert_eq!(usage.queue_bytes + usage.batch_bytes, 0);
+    assert_eq!(usage.queue_frames + usage.batch_frames, 0);
+    assert_eq!(usage.byte_drops + usage.count_drops, 0);
     new.shutdown();
 }
 

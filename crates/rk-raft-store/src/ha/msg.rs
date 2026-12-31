@@ -303,26 +303,26 @@ impl Message {
     #[must_use]
     pub fn encoded_len(&self) -> usize {
         // magic + version + tag + cluster/from/to/term (+ lineage) + trailing CRC.
-        let mut n = 2 + 1 + 1 + 8 * 4 + 4;
+        let mut n: usize = 2 + 1 + 1 + 8 * 4 + 4;
         if self.lineage_id != 0 {
             n += 8;
         }
-        n + match &self.body {
-            MsgBody::Append { entries, .. } => {
-                8 * 3 + 4 + entries.iter().map(|e| 4 + e.raw.len()).sum::<usize>()
-            }
+        n.saturating_add(match &self.body {
+            MsgBody::Append { entries, .. } => entries.iter().fold(8 * 3 + 4usize, |len, e| {
+                len.saturating_add(4).saturating_add(e.raw.len())
+            }),
             // AppendResp: success u8 + 2 x u64; SnapshotResp: 2 x u64 + u8 (same 17 bytes).
             MsgBody::AppendResp { .. } | MsgBody::SnapshotResp { .. } => 1 + 8 + 8,
             MsgBody::Vote { .. } => 1 + 1 + 8 + 8,
             MsgBody::VoteResp { .. } => 1 + 1,
             MsgBody::Heartbeat { .. } | MsgBody::ReadIndex { .. } => 8 + 8,
             MsgBody::HeartbeatResp { .. } => 8,
-            MsgBody::Snapshot(c) => 8 + 8 + 8 + 4 + 8 + 4 + c.data.len(),
+            MsgBody::Snapshot(c) => c.data.len().saturating_add(8 + 8 + 8 + 4 + 8 + 4),
             MsgBody::ReadIndexResp { .. } => 8 + 8 + 8 + 1,
             MsgBody::TimeoutNow => 0,
-            MsgBody::Forward { data, .. } => 8 + 8 + 4 + data.len(),
-            MsgBody::ForwardResp { data, .. } => 8 + 8 + 8 + 4 + data.len(),
-        }
+            MsgBody::Forward { data, .. } => data.len().saturating_add(8 + 8 + 4),
+            MsgBody::ForwardResp { data, .. } => data.len().saturating_add(8 + 8 + 8 + 4),
+        })
     }
 
     /// Encodes into a fresh buffer sized exactly to [`Self::encoded_len`]: one
