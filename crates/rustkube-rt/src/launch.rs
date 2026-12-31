@@ -4165,23 +4165,12 @@ pub const fn pod_volume_attrs(read_only: bool) -> rk_mount::MountAttrs {
 /// ([`rk_mount::MountPropagation::authorize`]):
 /// * `None` (`rprivate`) is always allowed and isolates the bind from
 ///   incoming or outgoing mounts;
-/// * **any** propagating mode (`HostToContainer` or `Bidirectional`, across
-///   every volume type: `hostPath`, passed-fd, CSI publish, `emptyDir` on a
-///   shared source, `local`, etc.) requires the **explicit** `privileged`
-///   authorization ([`crate::api::ContainerSpec::privileged`]) **and**
-///   `caps` holding every capability ([`PRIVILEGED_CAPS`], what
-///   `rustkube-kubelet-rt` grants exactly `privileged: true`; `None` =
-///   capabilities left untouched is refused) — neither alone suffices.
-///   Deliberate security divergence from upstream Kubernetes
-///   (`pkg/kubelet/kubelet_pods.go:468`): Linux `MS_SLAVE` / `MS_SHARED`
-///   propagates late host submounts with raw host flags, bypassing startup
-///   `nodev,nosuid` and kernel-filesystem `ro,noexec` hardening. Operator
-///   effect: non-privileged `HostToContainer` pods (such as `node-exporter`)
-///   fail before payload startup with `CreateContainerConfigError` /
-///   `CreateContainerError` unless switched to `None` or `privileged: true`;
-/// * any propagating mode requires a writable mount and a sandbox without a
-///   user namespace (`hostUsers: false`): a submount propagated in later is
-///   neither read-only nor idmapped.
+/// * Linux allows `HostToContainer` on read-only and writable mounts
+///   regardless of the container's privileges. Late submounts carry host flags.
+/// * `Bidirectional` requires a writable mount, explicit `privileged`
+///   authorization and all of [`PRIVILEGED_CAPS`].
+/// * Both modes require Linux and a sandbox outside a user namespace.
+///
 ///
 /// # Errors
 /// [`io::ErrorKind::PermissionDenied`] naming the violated rule.
@@ -10329,8 +10318,7 @@ mod tests {
     /// the volume source before the container starts, as upstream node e2e
     /// `mount_rro_linux_test.go` does) is remounted `ro` and verified
     /// ([`harden_volume_tree`] over the volume's mount tree), and no
-    /// submount can arrive later (propagation is refused on a read-only
-    /// mount, [`rk_mount::MountPropagation::authorize`]). A writable bind of
+    /// submount can arrive later on this private mount. A writable bind of
     /// the same volume keeps the submount writable. This is what lets the
     /// kubelet treat the native runtime as supporting
     /// `recursiveReadOnly: Enabled`.
@@ -10676,11 +10664,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Defense-in-depth: the launcher itself refuses **any** propagating mode
-    /// (`HostToContainer` or `Bidirectional`) unless the container is
-    /// **explicitly** privileged and holds every capability (`PRIVILEGED_CAPS`),
-    /// and refuses any propagating mode on a read-only bind or in a
-    /// user-namespaced sandbox; `None` (`rprivate`) passes for every container.
+    /// Only bidirectional propagation requires explicit privilege, all
+    /// capabilities and a writable bind. Neither mode permits a user namespace.
     #[test]
     fn launcher_authorizes_bidirectional_only_for_privileged_writable_host_userns() {
         use rk_mount::MountPropagation as P;
@@ -10758,13 +10743,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// B1 (Astra R2 P0): late host submounts arriving via `MS_SLAVE` /
-    /// `MS_SHARED` carry raw host flags and bypass startup hardening on **any**
-    /// volume type (CSI publish, `emptyDir` on a shared source, `hostPath`, or
-    /// passed-fd), so the launcher refuses non-privileged `HostToContainer`
-    /// regardless of `host_path`/`source_fd` even when all capabilities are set
-    /// without `privileged: true`. `None` (`rprivate`) stays allowed for every
-    /// container.
+    /// One-way propagation uses the same authorization for every volume
+    /// source, including host paths and mounts passed by file descriptor.
     #[test]
     fn launcher_allows_non_privileged_host_to_container_for_any_volume_type_outside_userns() {
         use rk_mount::MountPropagation as P;

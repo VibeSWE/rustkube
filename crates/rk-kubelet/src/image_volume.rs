@@ -2495,7 +2495,7 @@ mod privileged_tests {
                 "{what}"
             );
         }
-        // Every bind is read-only, never atomic-writer, never propagating,
+        // By default each bind is private, read-only, never atomic-writer,
         // and resolves `subPath` without following any symlink.
         let c = v1::Container {
             name: "c".to_owned(),
@@ -2524,16 +2524,27 @@ mod privileged_tests {
             vec![true, true, false, false],
             "symlink subPaths refused"
         );
-        for prop in ["HostToContainer", "Bidirectional"] {
+        // The shared Linux policy allows one-way propagation on read-only
+        // mounts outside user namespaces. It must not make an image writable.
+        let propagated = |prop, userns| {
             let c = v1::Container {
                 volume_mounts: vec![vm("", Some(prop))],
                 ..v1::Container::default()
             };
-            assert!(
-                container_mounts(&c, &v, &BTreeSet::new(), false, true, &str::to_owned).is_err(),
-                "{prop} on an image volume"
-            );
-        }
+            container_mounts(&c, &v, &BTreeSet::new(), userns, true, &str::to_owned)
+        };
+        let one_way = propagated("HostToContainer", false).expect("one-way image mount");
+        let [mount] = one_way.as_slice() else {
+            panic!("expected one image mount");
+        };
+        assert!(mount.read_only && !mount.non_recursive_read_only);
+        assert_eq!(
+            mount.propagation,
+            rk_mount::MountPropagation::HostToContainer
+        );
+        assert!(propagated("HostToContainer", true).is_err());
+        assert!(propagated("Bidirectional", false).is_err());
+        drop(one_way);
         // Idempotent re-setup reuses the very mounts (nothing stacked).
         let again = mgr.setup(uid, &plans).expect("re-setup");
         assert_eq!(root_id(&again, "volume"), root_id(&v, "volume"));
