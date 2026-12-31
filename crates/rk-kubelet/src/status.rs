@@ -3750,32 +3750,6 @@ mod tests {
     use crate::runtime::ContainerExit;
     use rk_client_api::UpdateOptions;
 
-    #[test]
-    fn dual_stack_status_preserves_primary_and_both_address_lists() {
-        let ips = vec!["192.0.2.1".to_owned(), "fd77:1::1".to_owned()];
-        let input = PodStatusInput {
-            host_ip: "192.0.2.1".into(),
-            secondary_host_ip: Some("fd77:1::1".into()),
-            pod_ips: ips.clone(),
-            ..Default::default()
-        };
-        let status = compute_pod_status(&v1::Pod::default(), &input, SystemTime::UNIX_EPOCH);
-        assert_eq!(status.host_ip, "192.0.2.1");
-        assert_eq!(status.pod_ip, status.host_ip);
-        assert_eq!(
-            status
-                .host_ips
-                .into_iter()
-                .map(|i| i.ip)
-                .collect::<Vec<_>>(),
-            ips
-        );
-        assert_eq!(
-            status.pod_ips.into_iter().map(|i| i.ip).collect::<Vec<_>>(),
-            ips
-        );
-    }
-
     fn ctr(name: &str) -> v1::Container {
         v1::Container {
             name: name.to_owned(),

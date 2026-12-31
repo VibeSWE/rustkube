@@ -3017,11 +3017,11 @@ impl AgentKubelet {
         AgentError,
     > {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
-        kcfg.internal_ips = vec![cfg.node_ip.clone()];
-        if let Some(net) = cfg.ipv6_node_network {
-            kcfg.internal_ips.push(net.address.to_string());
-            kcfg.secondary_pod_cidr = Some(net.pods.to_string());
-        }
+        rustkube_server_single::config::configure_node_ips(
+            &mut kcfg,
+            cfg.node_ip.clone(),
+            cfg.ipv6_node_network,
+        );
         loopback.apply_ports(&mut kcfg, kubelet_port);
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.set_log_layout(&cfg.log_layout());
