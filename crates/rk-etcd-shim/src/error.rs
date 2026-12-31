@@ -122,10 +122,12 @@ pub fn map_store_error(err: StoreError) -> Box<Status> {
         )),
         StoreError::Transient(msg) if msg.contains("future") => future_rev(),
         StoreError::Transient(msg) => Box::new(Status::new(Code::Unavailable, msg)),
-        StoreError::UncertainWrite => Box::new(Status::new(
-            Code::DeadlineExceeded,
-            "etcdserver: request timed out",
-        )),
+        // Match rpctypes.ErrGRPCTimeout. The v3 Go client retries DeadlineExceeded
+        // while its caller's context is live, even for a mutation that may already
+        // have committed. Unavailable with this message preserves at-most-once RPCs.
+        StoreError::UncertainWrite => {
+            Box::new(Status::unavailable("etcdserver: request timed out"))
+        }
         StoreError::EntityTooLarge => request_too_large(),
     }
 }
