@@ -246,6 +246,7 @@ async fn journalctl_dies_with_its_client() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires systemd-journal-remote and journalctl"]
 async fn linux_journal_current_boot_and_since_time() {
+    use std::fmt::Write as _;
     use std::process::Command;
 
     let r = Rig::start(|cfg| cfg).await;
@@ -264,7 +265,11 @@ async fn linux_journal_current_boot_and_since_time() {
         (1767225599, boot.as_str(), "before cutoff"),
         (1767225600, boot.as_str(), "at cutoff"),
     ] {
-        export.push_str(&format!("__REALTIME_TIMESTAMP={ts}000000\n_BOOT_ID={id}\n_SYSTEMD_UNIT=kubelet.service\nSYSLOG_IDENTIFIER=kubelet\nMESSAGE={msg}\n\n"));
+        writeln!(
+            export,
+            "__REALTIME_TIMESTAMP={ts}000000\n_BOOT_ID={id}\n_SYSTEMD_UNIT=kubelet.service\nSYSLOG_IDENTIFIER=kubelet\nMESSAGE={msg}\n"
+        )
+        .unwrap();
     }
     std::fs::write(dir.join("input.export"), export).unwrap();
     assert!(
