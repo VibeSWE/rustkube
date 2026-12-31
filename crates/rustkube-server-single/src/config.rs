@@ -634,9 +634,8 @@ pub struct ServerConfig {
     /// Serves the cluster-TLS authenticated/authorized `/metrics` endpoint with
     /// storage controller histograms and scrape-time PV/AD snapshots.
     pub controller_manager_port: u16,
-    /// Loopback-only (`127.0.0.1`) HTTPS scheduler `/metrics` port
-    /// (`--scheduler-port`; `0` disables, upstream uses `10259`). Serves the
-    /// cluster-TLS authenticated/authorized `/metrics` endpoint.
+    /// Authenticated cluster-TLS scheduler `/metrics` on 127.0.0.1.
+    /// `--scheduler-port` defaults to 0 (off). Upstream uses 10259.
     pub scheduler_port: u16,
     /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` non-kubelet
     /// node-port backends reached through `nodes/proxy` may chain to, in
@@ -714,6 +713,8 @@ pub struct ServerConfig {
     /// scheduler, bootstrap, and metrics/healthz while skipping the in-process
     /// kubelet, container runtime, CNI, `rk-proxy`, and local-node registration.
     pub disable_agent: bool,
+    /// Leave scheduling to an external scheduler on a standalone control plane.
+    pub disable_scheduler: bool,
     /// `true` when `server` chose control plane only on its own because a non-root user
     /// gave no node flags (the runtime, CNI and Service proxy need root). Only adds a
     /// start-up note saying so; behaviour is exactly `--disable-agent`.
@@ -1218,6 +1219,7 @@ impl ServerConfig {
             aggregation_resolver: None,
             psa_exemptions: rk_admission::PodSecurityExemptions::default(),
             disable_agent: false,
+            disable_scheduler: false,
             unprivileged_control_plane: false,
             pki_dir: None,
             kms: None,
@@ -1590,6 +1592,13 @@ impl ServerConfig {
                     "--volume-plugin-dir must be a non-empty absolute path",
                 ));
             }
+        }
+        if self.disable_scheduler
+            && (!self.disable_agent || self.ha.is_some() || self.scheduler_port != 0)
+        {
+            return Err(err_config(
+                "--disable-scheduler requires --no-agent without HA or --scheduler-port",
+            ));
         }
         if self.disable_agent && self.managed_runtime.is_some() {
             return Err(err_config(

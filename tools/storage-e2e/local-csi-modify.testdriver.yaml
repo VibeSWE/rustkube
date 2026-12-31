@@ -1,0 +1,10 @@
+# Apply local-csi-vac.yaml before running the volume-modify suite.
+StorageClass:
+  FromExistingClassName: local-csi
+VolumeAttributesClass:
+  FromExistingClassName: local-csi-private
+DriverInfo:
+  Name: local.csi.rustkube.io
+  Capabilities:
+    persistence: true
+    singleNodeVolume: true

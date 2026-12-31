@@ -113,9 +113,15 @@ pub struct VolumeRecord {
     pub subvolume: bool,
     /// Provenance.
     pub origin: Origin,
+    /// A private loop backing image instead of an exposed directory.
+    #[serde(default)]
+    pub raw_block: bool,
+    /// One outstanding raw device publication (including interrupted setup).
+    #[serde(default)]
+    pub block_target: Option<PathBuf>,
     /// Provisioned capacity (`0` = unlimited / unknown).
     pub capacity_bytes: u64,
-    /// Whether `capacity_bytes` is applied as a kernel qgroup limit.
+    /// Whether `capacity_bytes` is applied as a kernel quota.
     pub quota_enforced: bool,
     /// Pre-population source.
     pub source: Option<SourceRef>,
@@ -265,6 +271,9 @@ pub struct SnapshotRecord {
     pub id: String,
     /// Source volume id.
     pub source_volume_id: String,
+    /// Restore only to the same volume mode.
+    #[serde(default)]
+    pub raw_block: bool,
     /// Absolute snapshot directory.
     pub path: PathBuf,
     /// btrfs subvolume (read-only) or a plain directory tree. Recorded in
@@ -1340,6 +1349,8 @@ mod tests {
             id: id.into(),
             path: PathBuf::from("/x").join(id),
             subvolume: true,
+            raw_block: false,
+            block_target: None,
             origin: Origin::LocalPath {
                 root: "/opt/local-path-provisioner".into(),
                 namespace: "default".into(),

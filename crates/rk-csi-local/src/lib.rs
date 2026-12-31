@@ -20,6 +20,10 @@
 //!   the limit online; snapshots are `btrfs subvolume snapshot -r` and
 //!   restores are writable snapshots of them (O(1) CoW). An unprivileged
 //!   driver keeps subvolumes/snapshots but reports quotas as advisory.
+//! * **XFS** uses directory volumes with kernel project quotas when
+//!   `RK_LOCAL_CSI_XFS_MOUNT` names a dedicated XFS mount containing the
+//!   storage root. Mount it with `prjquota,inode32`, reserve project IDs for
+//!   the driver and install `xfsprogs`. Restores use the portable copy path.
 //! * **portable** fallback (any filesystem, e.g. ext4 CI hosts): volumes are
 //!   directories, capacity is recorded and overuse is reported through
 //!   `VolumeCondition`; snapshots / restores are `FICLONE` reflink trees
@@ -51,7 +55,7 @@
 //!
 //! Intent records (`Creating` / `Deleting`) are persisted before storage is
 //! touched; [`LocalDriver::open`] rolls back half-created volumes, finishes
-//! half-deleted ones, re-verifies adopted identities and re-applies qgroup
+//! half-deleted ones, re-verifies adopted identities and re-applies quota
 //! limits ([`RecoveryReport`]). Concurrent operations on the same volume,
 //! snapshot or target path get `ABORTED` (retried by the CO); independent
 //! ones run in parallel.
@@ -69,6 +73,8 @@
 )]
 
 mod backend;
+mod block;
+pub use block::enabled as block_enabled;
 pub mod btrfs;
 pub mod btrfs_ioctl;
 pub mod confine;
@@ -86,6 +92,7 @@ pub mod stamp;
 pub mod state;
 pub mod storage;
 pub mod testing;
+mod xfs;
 
 pub use backend::HybridBackend;
 pub use btrfs::{Btrfs, CmdOutput, CommandRunner, SubvolumeInfo, SystemRunner};
@@ -102,7 +109,7 @@ pub use recovery::{
     check_no_adopted_publications_outside_enabled_roots, check_upgrade_ready,
     clear_stale_publication, format_adopted_publications_refusal,
 };
-pub use service::{ControllerClient, RegistrationService, ServedDriver, serve};
+pub use service::{ControllerClient, RegistrationService, ServedDriver, serve, serve_snapshotter};
 pub use state::{
     Origin, Phase, PublicationKind, PublicationRecord, RetainedRecord, SnapshotRecord, SourceRef,
     VolumeRecord,

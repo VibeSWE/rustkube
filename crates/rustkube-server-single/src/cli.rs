@@ -105,6 +105,7 @@ Options:
   --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
                                (mandatory with --ha-cluster)
   --no-agent                   Same as --disable-agent
+  --disable-scheduler          Leave scheduling to an external scheduler (standalone --no-agent)
   --disable <LIST>             Turn off built-in components, comma-separated / repeatable:
                                agent, proxy, controllers, metrics, metrics-api, csi, aggregation,
                                coredns, default-cni
@@ -1196,6 +1197,7 @@ fn apply_runtime_flag(state: &mut ParseState, flag: &str, value: &str) -> bool {
 fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
     let set: fn(&mut ServerConfig, bool) = match flag {
         "--disable-agent" | "--no-agent" => |c, on| c.disable_agent = on,
+        "--disable-scheduler" => |c, on| c.disable_scheduler = on,
         "--no-controllers" => |c, on| c.enable_controllers = !on,
         "--no-proxy" => |c, on| c.enable_proxy = !on,
         "--no-coredns" => |c, on| c.coredns = !on,
@@ -3125,6 +3127,24 @@ mod tests {
     }
 
     mod quickstart_tests;
+
+    #[test]
+    fn external_scheduler_is_opt_in_for_agentless_server() {
+        for (arg, disabled) in [
+            ("--disable-scheduler", true),
+            ("--disable-scheduler=false", false),
+        ] {
+            let Command::RunSingleNode(cfg) = parse_args(["server", "--no-agent", arg]).unwrap()
+            else {
+                panic!("expected standalone server");
+            };
+            assert_eq!(cfg.disable_scheduler, disabled);
+        }
+        let Command::RunSingleNode(cfg) = parse_args(["server", "--no-agent"]).unwrap() else {
+            panic!("expected standalone server");
+        };
+        assert!(!cfg.disable_scheduler);
+    }
 
     #[test]
     fn disable_list_and_no_agent_alias() {

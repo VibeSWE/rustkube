@@ -109,7 +109,7 @@ fn leader_crash_failover_p99_within_budget_at_production_timing() {
 
 /// Voter `id` of `{1, 2, 3}` at the production timing. Every replica gets the SAME
 /// effective jitter stream (`RaftNode` XORs `id * 0x9E37_79B9_7F4A_7C15` into the
-/// seed), so their randomized election timeouts are equal: the lockstep worst case.
+/// seed). Staggered first-round windows can still differ despite equal jitter.
 fn twin(id: u64) -> RaftNode {
     twin_of(id, &[1, 2, 3])
 }
@@ -177,7 +177,7 @@ fn pump_lossy(nodes: &mut BTreeMap<u64, RaftNode>, order: &[u64], lost: Lost<'_>
 }
 
 /// Survivors 2 and 3 of leader 1 (term 1), node 3 optionally one entry ahead; both
-/// tick in lockstep until their election timers fire. Returns the survivors.
+/// reach their first timeout before either receives a pre-vote.
 fn survivors(three_ahead: bool) -> BTreeMap<u64, RaftNode> {
     let mut nodes: BTreeMap<u64, RaftNode> = [(2, twin(2)), (3, twin(3))].into();
     for (&id, n) in &mut nodes {
@@ -196,20 +196,20 @@ fn survivors(three_ahead: bool) -> BTreeMap<u64, RaftNode> {
         ));
     }
     pump(&mut nodes, &[2, 3]);
-    let mut ticks = 0;
-    while nodes.values().all(|n| n.role() == Role::Follower) {
-        for n in nodes.values_mut() {
+    // Model skewed last-heartbeat times. Advance each clock exactly to
+    // its first campaign, holding all traffic until both pre-votes exist.
+    for (id, n) in &mut nodes {
+        let mut ticks = 0;
+        while n.role() == Role::Follower {
             n.tick();
+            ticks += 1;
+            assert!(ticks < 2 * ELECTION_TICKS, "no election timeout");
         }
-        ticks += 1;
-        assert!(ticks < 2 * ELECTION_TICKS, "no election timeout");
-    }
-    assert!(ticks >= ELECTION_TICKS, "timed out after {ticks} ticks");
-    for (id, n) in &nodes {
+        assert!(ticks >= ELECTION_TICKS, "timed out after {ticks} ticks");
         assert_eq!(
             n.role(),
             Role::PreCandidate,
-            "replica {id}: lockstep timers"
+            "replica {id}: concurrent pre-votes"
         );
         assert_eq!(n.term(), 1);
     }
@@ -344,6 +344,20 @@ fn unanswered_pre_vote_retries_quickly_but_real_elections_keep_the_full_window()
         },
     });
     assert_eq!((n.role(), n.term()), (Role::Candidate, term + 1));
+    // Time an unanswered election from the point at which the durable
+    // self-vote actually lets both requests go out on the wire.
+    let (_, jobs) = n.take_ready();
+    for job in jobs {
+        n.on_persisted(job.seq, job.last());
+    }
+    let (requests, _) = n.take_ready();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|m| matches!(m.body, MsgBody::Vote { pre: false, .. }))
+            .count(),
+        2
+    );
     let retry = ticks_to_next_campaign(&mut n);
     assert!(
         retry >= ELECTION_TICKS,
@@ -406,7 +420,7 @@ fn a_lease_dropped_first_pre_vote_is_retried_within_the_short_window() {
 // ------------------------------------------------------------------ F-076
 
 /// Live voters `alive` of `voters` (leader 1 crashed): all followed leader 1 of term 1
-/// with equal (empty) logs and identical jitter streams (lockstep timers).
+/// with equal (empty) logs and identical jitter streams.
 fn lockstep_survivors(voters: &[u64], alive: &[u64]) -> BTreeMap<u64, RaftNode> {
     let mut nodes: BTreeMap<u64, RaftNode> =
         alive.iter().map(|&id| (id, twin_of(id, voters))).collect();
@@ -477,7 +491,7 @@ fn tie_break_never_livelocks_an_electable_partial_partition() {
 /// lost. No Raft can elect here (either winner needs a message over 2 -> 3: 3 needs 2's
 /// grant, 2 needs its own (pre-)vote delivered), so the requirement is that both keep
 /// retrying harmlessly (no term inflation: pre-votes only) and elect once the link
-/// heals. The twins' retries fire in the same tick (identical jitter streams), so the
+/// heals. The twins' retries can overlap despite staggered initial windows, so the
 /// first healed retry round may split (retry rounds carry no tie-break); the split's
 /// re-campaign is a first round again, which the tie-break resolves.
 #[test]

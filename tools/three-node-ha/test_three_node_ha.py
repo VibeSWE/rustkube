@@ -8,7 +8,7 @@ Topology (all from the SHIPPED release binaries):
   * three voters `rustkube-server-single server --ha-cluster --disable-agent`
     sharing `ha-pki` cluster PKI + Raft peer mTLS, an `rk-crypto-kms` key,
     a bootstrap-token file (agent join) and production Raft timing (default
-    100 ms tick: 2-4 s election timeout); controller/scheduler Leases at
+    100 ms tick: 2 s minimum election timeout); controller/scheduler Leases at
     3000/2000/500 ms;
   * one worker `rustkube agent --fake-runtime --bootstrap-kubeconfig ...`
     joined through a FOLLOWER (its CSR, Node and Lease writes are forwarded
@@ -70,6 +70,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import ExitStack
 import importlib.util
 import json
 import math
@@ -295,7 +296,8 @@ class OpLog:
 
     def fail(self, t: float, kind: str, detail: str) -> None:
         with self.lock:
-            self.failures.append({"t": round(t, 3), "kind": kind, "detail": detail[:300]})
+            # Rounding before window selection can hide a boundary failure.
+            self.failures.append({"t": t, "kind": kind, "detail": detail[:300]})
 
     def retried(self) -> None:
         with self.lock:
@@ -304,7 +306,7 @@ class OpLog:
     def window(self, start: float, end: float) -> dict[str, Any]:
         with self.lock:
             succ = list(self.successes)
-            fails = [f for f in self.failures if start <= f["t"] <= end]
+            fails = [dict(f, t=round(f["t"], 3)) for f in self.failures if start <= f["t"] <= end]
         # Integrity violations are always kept (the rest is a sample).
         stale = [f for f in fails if str(f["kind"]).endswith(STALE_READ)]
         other = [f for f in fails if not str(f["kind"]).endswith(STALE_READ)]
@@ -489,6 +491,21 @@ def ring_from(voters: list[int], start: int) -> list[int]:
 # ---------------------------------------------------------------------------
 
 
+def place_voters(cluster: Cluster, disks: list[Path] | None, stack: ExitStack, report: dict[str, Any]) -> None:
+    """Allocate private data directories on independently mounted voter filesystems."""
+    if disks is None:
+        return
+    check(len(disks) == len(VOTER_IDS), "one filesystem per voter required")
+    mounts = [disk.resolve(strict=True) for disk in disks]
+    check(all(disk.is_dir() and disk.is_mount() for disk in mounts), "voter disks must be mount points")
+    devices = [disk.stat().st_dev for disk in mounts]
+    check(len(set(devices)) == len(mounts), "voter disks must be distinct filesystems")
+    for vid, disk in zip(VOTER_IDS, mounts):
+        private = stack.enter_context(tempfile.TemporaryDirectory(dir=disk, prefix="rk-voter-"))
+        cluster.data_dirs[vid] = Path(private) / f"node-{vid}"
+    report["voter_mounts"] = {str(i): str(m) for i, m in zip(VOTER_IDS, mounts)}
+
+
 class Cluster:
     """Voters, the gate's load-balancer view (`up`) and the probers."""
 
@@ -665,7 +682,9 @@ class Cluster:
         deadline = time.monotonic() + OP_BUDGET_S
         attempt = 0
         last = ""
-        while time.monotonic() < deadline and not self.stop.is_set():
+        # A stop can arrive between the write ACK and the first read. Finish
+        # that read within its normal budget before comparing voter state.
+        while time.monotonic() < deadline:
             ring = ring_from(self.up_voters(), seq + 1 + attempt)
             if not ring:
                 time.sleep(0.05)
@@ -718,7 +737,8 @@ class Cluster:
         deadline = time.monotonic() + OP_BUDGET_S
         attempt = 0
         last = ""
-        while time.monotonic() < deadline and not self.stop.is_set():
+        # As for the API prober, drain the read after an acknowledged write.
+        while time.monotonic() < deadline and (kind == "read" or not self.stop.is_set()):
             ring = ring_from(self.up_voters(), seq + attempt + (1 if kind == "read" else 0))
             if not ring:
                 time.sleep(0.05)
@@ -881,6 +901,25 @@ def restart_voter(c: Cluster, vid: int, binary: Path) -> dict[str, Any]:
     return rec
 
 
+def fence_probes(c: Cluster) -> tuple[str, str]:
+    """Order the final reads after the probes and any already-proposed writes.
+
+    A client timeout does not cancel a Raft proposal. Require a new committed
+    marker in every voter's list, without retrying stale or inconsistent reads.
+    """
+    check(not any(t.is_alive() for t in c.threads), "probe still running at integrity check")
+    leader, _ = c.leader_among(list(VOTER_IDS))
+    check(leader in VOTER_IDS, "no leader for integrity fence")
+    name, value = "probe-fence", secrets.token_hex(16)
+    result = c.kubectl(leader, ["create", "-f", "-", "-o", "json"],
+                       json.dumps(probe_cm_manifest(name, value)), timeout=60.0)
+    check(result.returncode == 0, "could not commit integrity fence")
+    obj = json.loads(result.stdout)
+    check(obj.get("metadata", {}).get("name") == name and cm_value(obj) == value,
+          "wrong integrity fence returned")
+    return name, value
+
+
 def final_integrity(c: Cluster, report: dict[str, Any]) -> None:
     with c.data_lock:
         acked = dict(c.acked)
@@ -888,11 +927,13 @@ def final_integrity(c: Cluster, report: dict[str, Any]) -> None:
     report["checks"]["acked_writes"] = len(acked)
     report["checks"]["ambiguous_writes"] = len(ambiguous)
     check(len(acked) > 0, "no acknowledged probe writes")
+    fence, value = fence_probes(c)
     views: dict[int, dict[str, str | None]] = {}
     for vid in VOTER_IDS:
         res = c.kubectl(vid, ["get", "configmaps", "-n", "default", "-l", f"{PROBE_LABEL}={PROBE_LABEL_VALUE}", "-o", "json"], timeout=60.0)
         check(res.returncode == 0, f"voter {vid}: kubectl list probe ConfigMaps failed: {res.stderr}")
         observed = parse_cm_list(json.loads(res.stdout))
+        check(observed.pop(fence, None) == value, f"voter {vid}: missing or corrupt integrity fence")
         diff = integrity_diff(acked, set(ambiguous), observed)
         bad_ambiguous = sorted(n for n, v in ambiguous.items() if n in observed and observed[n] != v)
         check(not diff["missing"], f"voter {vid}: LOST acknowledged writes: {diff['missing'][:10]}")
@@ -900,7 +941,11 @@ def final_integrity(c: Cluster, report: dict[str, Any]) -> None:
         check(not diff["unexpected"], f"voter {vid}: phantom objects: {diff['unexpected'][:10]}")
         check(not bad_ambiguous, f"voter {vid}: ambiguous writes with a foreign value: {bad_ambiguous[:10]}")
         views[vid] = observed
-    check(views[1] == views[2] == views[3], "voters disagree on the probe ConfigMap set")
+    disagreement = sorted(set.union(*(set(view) for view in views.values()))
+                          - set.intersection(*(set(view) for view in views.values())))
+    check(views[1] == views[2] == views[3],
+          f"voters disagree on the probe ConfigMap set: {disagreement[:10]}")
+    report["checks"]["integrity_fence"] = True
     report["checks"]["integrity"] = {"objects_per_voter": len(views[1]), "identical_on_all_voters": True}
 
     for vid in VOTER_IDS:
@@ -966,8 +1011,9 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
     report.update({"binary": str(binary), "upgrade_binary": str(upgrade) if upgrade else None, "kubectl": str(kubectl_bin)})
     validate_lease_timings(*LEASE_TIMINGS_MS)
 
-    with tempfile.TemporaryDirectory(prefix="rk-three-node-ha-") as tmp:
+    with ExitStack() as stack, tempfile.TemporaryDirectory(prefix="rk-three-node-ha-") as tmp:
         c = Cluster(Path(tmp), binary, kubectl_bin, upgrade)
+        place_voters(c, args.voter_disks, stack, report)
         checks_passed = False
         shutdown: dict[int, dict[str, Any]] = {}
         try:
@@ -1017,6 +1063,8 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
                 time.sleep(0.5)
             report["checks"]["agent_joined_via"] = {"voter": via, "follower": via != leader}
 
+            # The monotonic clock includes guest uptime before probing began.
+            load_start = time.monotonic()
             c.start_load()
             time.sleep(3.0)
             t_base = time.monotonic()
@@ -1067,7 +1115,7 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             c.stop_load()
             t_end = time.monotonic()
             # Integrity over the WHOLE run (baseline, settles and rejoins included).
-            whole = {"api": c.api_log.window(0.0, t_end), "kubectl": c.kubectl_log.window(0.0, t_end)}
+            whole = {"api": c.api_log.window(load_start, t_end), "kubectl": c.kubectl_log.window(load_start, t_end)}
             for label, w in whole.items():
                 bad = integrity_violations(w)
                 check(not bad, f"{len(bad)} {label} integrity violations during the gate: {bad[:5]}")
@@ -1080,8 +1128,8 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             # 5. Integrity, discovery, agent, Leases on every voter.
             final_integrity(c, report)
             report["checks"]["totals"] = {
-                "api": c.api_log.window(0.0, time.monotonic()) | {"retries": c.api_log.retries},
-                "kubectl": c.kubectl_log.window(0.0, time.monotonic()) | {"retries": c.kubectl_log.retries},
+                "api": whole["api"] | {"retries": c.api_log.retries},
+                "kubectl": whole["kubectl"] | {"retries": c.kubectl_log.retries},
             }
             checks_passed = True
         finally:
@@ -1142,8 +1190,9 @@ def run_leader_kills(args: argparse.Namespace, report: dict[str, Any]) -> None:
     report.update({"mode": "leader-kills", "binary": str(binary), "budget_s": FAILOVER_BUDGET_S})
     rounds: list[dict[str, Any]] = []
     report["rounds"] = rounds
-    with tempfile.TemporaryDirectory(prefix="rk-three-node-ha-kills-") as tmp:
+    with ExitStack() as stack, tempfile.TemporaryDirectory(prefix="rk-three-node-ha-kills-") as tmp:
         c = Cluster(Path(tmp), binary, binary, None)
+        place_voters(c, args.voter_disks, stack, report)
         checks_passed = False
         try:
             c.kms_key.write_bytes(os.urandom(32))
@@ -1159,6 +1208,7 @@ def run_leader_kills(args: argparse.Namespace, report: dict[str, Any]) -> None:
             for vid in VOTER_IDS:
                 c.wait_ready(vid)
                 c.set_up(vid, True)
+            load_start = time.monotonic()
             for target, name in ((c.api_prober, "api"), (c.raft_monitor, "raft")):
                 t = threading.Thread(target=target, name=f"{GATE}-{name}", daemon=True)
                 t.start()
@@ -1198,7 +1248,7 @@ def run_leader_kills(args: argparse.Namespace, report: dict[str, Any]) -> None:
             times = [float(r["failover_s"]) for r in rounds if r.get("failover_s") is not None]
             if times:
                 report["failover"] = failover_summary(times)
-            whole = c.api_log.window(0.0, time.monotonic())
+            whole = c.api_log.window(load_start, time.monotonic())
             report["api"] = whole | {"retries": c.api_log.retries}
             bad = integrity_violations(whole)
             check(not bad, f"{len(bad)} api integrity violations during the leader kills: {bad[:5]}")
@@ -1237,6 +1287,8 @@ def run_self_test() -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="3-voter RustKube HA rolling-upgrade / failover release gate")
     p.add_argument("--bin-dir", help="Directory with release rustkube-server-single + rustkube")
+    p.add_argument("--voter-disks", type=Path, nargs=3, metavar="MOUNT",
+                   help="Separate mounted filesystems for voters 1, 2 and 3. Use fresh private subdirectories.")
     p.add_argument("--upgrade-bin-dir", help="Roll every voter onto rustkube-server-single from this directory")
     p.add_argument("--report-out", help="Write the JSON report to this path")
     p.add_argument("--rc", help="Policy-18 RC manifest.json: verify staged binaries and record result")

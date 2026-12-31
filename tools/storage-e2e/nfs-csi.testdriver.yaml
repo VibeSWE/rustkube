@@ -1,0 +1,26 @@
+# Shared NFSv4 profile for the multi-node suite. Requires install-nfs.py.
+StorageClass:
+  FromExistingClassName: rk-nfs
+SnapshotClass:
+  FromName: true
+DriverInfo:
+  Name: nfs.csi.k8s.io
+  SupportedMountOption:
+    vers=4.1: {}
+  Capabilities:
+    persistence: true
+    exec: true
+    multipods: true
+    RWX: true
+    capReadOnlyMany: true
+    singleNodeVolume: false
+    multiplePVsSameID: true
+    pvcDataSource: true
+    snapshotDataSource: true
+    controllerExpansion: true
+    nodeExpansion: true
+    onlineExpansion: true
+    offlineExpansion: true
+    # The export owns permissions under root_squash.
+    fsGroup: false
+    block: false

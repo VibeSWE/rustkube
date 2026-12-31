@@ -1,0 +1,23 @@
+# Disposable Linux lab only. Requires RK_LOCAL_CSI_BLOCK=1 on the server,
+# util-linux, /dev/loop-control, loop devices and the local snapshotter.
+# For filesystem expansion and snapshot size assertions, mount dedicated
+# XFS with prjquota,inode32 and set RK_LOCAL_CSI_XFS_MOUNT to its root.
+# A plain directory reports the entire host filesystem's size.
+# Pin the Immediate class to the source node via install-local-snapshotter.sh.
+StorageClass:
+  FromExistingClassName: local-csi-snapshots
+SnapshotClass:
+  FromExistingClassName: local-csi-snapshots
+DriverInfo:
+  Name: local.csi.rustkube.io
+  SupportedSizeRange:
+    Min: 1Mi
+  Capabilities:
+    persistence: true
+    singleNodeVolume: true
+    block: true
+    snapshotDataSource: true
+    pvcDataSource: true
+    controllerExpansion: true
+    onlineExpansion: true
+    offlineExpansion: true
