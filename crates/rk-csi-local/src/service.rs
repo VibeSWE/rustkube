@@ -140,6 +140,42 @@ impl LocalDriver {
     }
 }
 
+struct Snapshotter(LocalDriver);
+
+impl GrpcHandler for Snapshotter {
+    async fn call(&self, method: &str, request: Bytes) -> Result<Vec<u8>, Status> {
+        match method {
+            IDENTITY_GET_PLUGIN_INFO
+            | IDENTITY_GET_PLUGIN_CAPABILITIES
+            | IDENTITY_PROBE
+            | CONTROLLER_GET_CAPABILITIES
+            | CONTROLLER_CREATE_SNAPSHOT
+            | CONTROLLER_DELETE_SNAPSHOT
+            | CONTROLLER_LIST_SNAPSHOTS => self.0.dispatch(method, &request).await,
+            _ => Err(error::status(Code::Unimplemented, "snapshotter endpoint")),
+        }
+    }
+}
+
+/// Serve only identity and snapshot RPCs on a private socket shared with a
+/// trusted external-snapshotter. Never expose node or volume mutation RPCs.
+///
+/// # Errors
+/// Returns socket bind errors.
+pub fn serve_snapshotter(driver: &LocalDriver, path: &Path) -> std::io::Result<ServedDriver> {
+    Ok(ServedDriver {
+        csi: rk_csi_node::server::serve_uds_with(
+            path,
+            Arc::new(Snapshotter(driver.clone())),
+            rk_csi_node::server::ServeOptions {
+                socket_mode: Some(0o600),
+                ..Default::default()
+            },
+        )?,
+        registration: None,
+    })
+}
+
 impl GrpcHandler for LocalDriver {
     async fn call(&self, method: &str, request: Bytes) -> Result<Vec<u8>, Status> {
         self.dispatch(method, &request).await

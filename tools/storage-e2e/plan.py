@@ -59,7 +59,7 @@ def read_names(path):
             m = _LISTED.match(line)
             if m:
                 out.append(m.group(1))
-            elif line.startswith("[") and not line.startswith("#"):
+            elif line.startswith(("[", "External Storage [Driver: ")):
                 out.append(line)
     return sorted(set(out))
 

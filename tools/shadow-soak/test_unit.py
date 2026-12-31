@@ -6276,7 +6276,8 @@ class R7HaVoterCliTests(VoterHelpers):
     the shipped `rustkube-server-ha` HA voter CLI exactly."""
 
     def test_fixture_is_the_shipped_usage(self) -> None:
-        src_path = os.path.join(REPO, "crates", "rustkube-server-single", "src", "cli.rs")
+        repo = os.environ.get("SHADOW_SOAK_REPO") or REPO
+        src_path = os.path.join(repo, "crates", "rustkube-server-single", "src", "cli.rs")
         src = read(src_path) if os.path.exists(src_path) else ""
         if "--ha-cluster" not in src:
             self.skipTest("rustkube-server-ha CLI source not on this branch yet")
@@ -6982,6 +6983,9 @@ def usage_from_cli_rs(src: str) -> str:
     return src[start:src.index('";\n', start)]
 
 
+MERGED_SERVER_HELP = read(os.path.join(FIXTURES, "rustkube-server-ha-merged-usage.txt"))
+
+
 class R8HaUsageFixtureTests(unittest.TestCase):
     """R8 P1 #1: the fixture IS the merged rustkube-server-ha USAGE."""
 
@@ -7000,14 +7004,14 @@ class R8HaUsageFixtureTests(unittest.TestCase):
         usage = usage_from_cli_rs(self.shipped_cli_rs())
         self.assertIn("--ha-cluster", usage)
         self.assertEqual(len(usage.splitlines()), 256)
-        self.assertEqual(SERVER_HELP, usage)
+        self.assertEqual(MERGED_SERVER_HELP, usage)
         self.assertEqual(set(ss.VOTER_REQUIRED_SERVER_FLAGS) - ss.parse_usage_flags(usage), set())
 
     def test_r7_gate_logic_passes_on_the_merged_source(self) -> None:
         # the R7HaVoterCliTests gate, fed the merged commit's cli.rs instead of this branch's
         src = self.shipped_cli_rs()
         start = src.index('pub const USAGE: &str = "\\\n') + len('pub const USAGE: &str = "\\\n')
-        self.assertEqual(src[start:src.index('";\n', start)], SERVER_HELP)
+        self.assertEqual(src[start:src.index('";\n', start)], MERGED_SERVER_HELP)
 
 
 class R8IsActiveExit4Tests(VoterHelpers):

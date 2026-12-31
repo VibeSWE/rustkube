@@ -35,6 +35,36 @@ _spec.loader.exec_module(g)
 PEM = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 
 
+class VoterStorageTests(unittest.TestCase):
+    def test_rejects_shared_mount(self):
+        with contextlib.ExitStack() as stack, self.assertRaisesRegex(g.GateError, "distinct"):
+            g.place_voters(mock.Mock(), [Path("/")] * 3, stack, {})
+
+    def test_private_paths_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            disks = [Path(tmp) / str(i) for i in g.VOTER_IDS]
+            for disk in disks:
+                disk.mkdir()
+                (disk / "keep").touch()
+            cluster = mock.Mock(data_dirs={})
+            report = {}
+            original = Path.stat
+            def stat(path, *args, **kwargs):
+                result = original(path, *args, **kwargs)
+                if path in disks:
+                    return mock.Mock(st_dev=disks.index(path), st_mode=result.st_mode)
+                return result
+            with contextlib.ExitStack() as stack:
+                with mock.patch.object(Path, "is_mount", return_value=True), mock.patch.object(Path, "stat", stat):
+                    g.place_voters(cluster, disks, stack, report)
+                for vid, disk in zip(g.VOTER_IDS, disks):
+                    self.assertEqual(cluster.data_dirs[vid].parent.parent, disk)
+                    cluster.data_dirs[vid].mkdir()
+                    self.assertEqual(report["voter_mounts"][str(vid)], str(disk))
+            for disk in disks:
+                self.assertEqual(list(disk.iterdir()), [disk / "keep"])
+
+
 class TokenAndKubeconfig(unittest.TestCase):
     def test_token_shape(self) -> None:
         for _ in range(50):
@@ -111,6 +141,37 @@ class Order(unittest.TestCase):
             self.assertNotEqual(g.ring_from([1, 3], seq)[0], g.ring_from([1, 3], seq + 1)[0])
 
 
+class IntegrityFence(unittest.TestCase):
+    def setUp(self):
+        self.c = mock.Mock(threads=[], acked={"old": "v"}, ambiguous={}, data_lock=threading.Lock())
+        self.c.leader_among.return_value = (2, 7)
+        self.c.kubectl.side_effect = lambda vid, args, body, **kw: subprocess.CompletedProcess(args, 0, body)
+
+    def test_fence_uses_current_leader(self):
+        name, value = g.fence_probes(self.c)
+        vid, _, body = self.c.kubectl.call_args.args
+        self.assertEqual(vid, 2)
+        self.assertEqual(json.loads(body), g.probe_cm_manifest(name, value))
+
+    def test_unfinished_write_and_no_leader(self):
+        self.c.threads = [mock.Mock()]
+        with self.assertRaisesRegex(g.GateError, "still running"):
+            g.fence_probes(self.c)
+        self.c.threads = []
+        self.c.leader_among.return_value = (0, 0)
+        with self.assertRaisesRegex(g.GateError, "no leader"):
+            g.fence_probes(self.c)
+        self.c.kubectl.assert_not_called()
+
+    def test_fence_does_not_excuse_missing_writes(self):
+        for name, message in (("old", "missing or corrupt"), ("probe-fence", "LOST acknowledged")):
+            listing = json.dumps({"items": [g.probe_cm_manifest(name, "v")]})
+            self.c.kubectl.side_effect = [subprocess.CompletedProcess([], 0, listing)]
+            with mock.patch.object(g, "fence_probes", return_value=("probe-fence", "v")):
+                with self.assertRaisesRegex(g.GateError, message):
+                    g.final_integrity(self.c, {"checks": {}})
+
+
 class Verdicts(unittest.TestCase):
     def test_max_gap(self) -> None:
         self.assertEqual(g.max_gap([], 0.0, 4.0), 4.0)
@@ -158,6 +219,15 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(len(g.assess_window("p", good, failed, True)), 1)
         none = {"ok": 0, "failed": 0, "failures": [], "max_gap_s": 0.1}
         self.assertEqual(len(g.assess_window("p", none, None, False)), 1)
+
+    def test_probe_window_excludes_uptime_and_keeps_boundary_failures(self) -> None:
+        log = g.OpLog()
+        log.fail(900.0002, "api-write", "first")
+        log.ok(901.0)
+        log.fail(901.9998, "api-write", "last")
+        window = log.window(900.0001, 901.9999)
+        self.assertEqual(window["max_gap_s"], 1.0)
+        self.assertEqual([f["detail"] for f in window["failures"]], ["first", "last"])
 
     def test_oplog_window_is_thread_safe(self) -> None:
         log = g.OpLog()
@@ -238,6 +308,22 @@ class Verdicts(unittest.TestCase):
 
 
 class ConflictReadback(unittest.TestCase):
+    def test_stop_drains_last_acknowledged_read(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c = g.Cluster(root, root / "server", root / "kubectl", None)
+            c.set_up(1, True)
+            c.stop.set()
+            for value, expected in (("mine", True), ("other", False)):
+                with mock.patch.object(c, "_api_get_value", return_value=(200, value)) as read:
+                    self.assertEqual(c._api_read(1, "probe", "mine"), expected)
+                    read.assert_called_once()
+                reply = subprocess.CompletedProcess([], 0, json.dumps({"data": {"v": value}}), "")
+                with mock.patch.object(c, "kubectl", return_value=reply) as read:
+                    self.assertEqual(c._kubectl_op(1, "read", "probe", "mine", ["get"], None), expected)
+                    read.assert_called_once()
+
+
     def test_conflict_then_missing_or_foreign_value_is_an_integrity_violation(self) -> None:
         self.assertEqual(g.conflict_readback(200, "v", "v"), "ok")
         self.assertEqual(g.conflict_readback(200, "other", "v"), g.STALE_READ)

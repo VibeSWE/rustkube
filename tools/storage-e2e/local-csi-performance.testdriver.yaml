@@ -1,0 +1,20 @@
+# Separate profile for the two serial performance suites. FromName makes
+# an Immediate class. Neither suite supports WaitForFirstConsumer.
+StorageClass:
+  FromName: true
+DriverInfo:
+  Name: local.csi.rustkube.io
+  SupportedSizeRange:
+    Min: 1Mi
+  Capabilities:
+    persistence: true
+    singleNodeVolume: true
+    block: false
+  PerformanceTestOptions:
+    ProvisioningOptions:
+      Count: 16
+      VolumeSize: 16Mi
+      # v1.38 measures creation to Bound in nanoseconds and PVCs/second.
+      ExpectedMetrics:
+        AvgLatency: 10000000000
+        Throughput: 1

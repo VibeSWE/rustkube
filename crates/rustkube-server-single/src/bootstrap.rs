@@ -2687,13 +2687,24 @@ pub(crate) async fn grant_local_csi_provisioner_rbac<C: RkClient, S: KvStore>(
     store: &S,
     enabled: bool,
 ) -> Result<(), ServerError> {
-    if !enabled || read_local_csi_rbac_marker(store).await?.is_some() {
+    if !enabled {
         return Ok(());
     }
-    let role = local_csi_provisioner_cluster_role();
+    match read_local_csi_rbac_marker(store).await?.as_deref() {
+        None => {
+            let role = local_csi_provisioner_cluster_role();
+            let label = format!("ClusterRole/{}", role.metadata.name);
+            create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
+            let binding = local_csi_provisioner_cluster_role_binding();
+            let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+            create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+        }
+        Some(crate::authz::MIGRATION_V1_LOCAL_CSI_PROVISIONER) => {}
+        Some(_) => return Ok(()),
+    }
+    let (role, binding) = crate::authz::local_csi_source_reader();
     let label = format!("ClusterRole/{}", role.metadata.name);
     create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
-    let binding = local_csi_provisioner_cluster_role_binding();
     let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
     create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
     write_local_csi_rbac_marker(store).await

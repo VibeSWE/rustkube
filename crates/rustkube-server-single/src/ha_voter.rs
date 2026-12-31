@@ -91,8 +91,8 @@ pub const MAX_WAL_STALL: Duration = Duration::from_secs(30);
 pub const MAX_VOTERS: usize = 7;
 /// Default HA WAL ring: 8 segments (the HA log keeps a snapshot-gated suffix).
 pub const DEFAULT_HA_WAL_SLOTS: u32 = 8;
-/// Default `--raft-election-ticks`: 20 ticks (2-4 s at the default 100 ms tick), so a
-/// ~1 s disk stall on one voter never costs the cluster its leader.
+/// Default `--raft-election-ticks`: at a 100 ms tick, wait at least 2 s.
+/// Established three-voter PreVote followers campaign after 2.0–2.4 or 3.0–3.4 s.
 pub const DEFAULT_HA_ELECTION_TICKS: u32 = 20;
 /// Heartbeat interval of every HA voter, in ticks.
 pub const HA_HEARTBEAT_TICKS: u32 = 2;

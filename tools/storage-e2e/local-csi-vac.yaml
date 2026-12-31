@@ -1,0 +1,7 @@
+apiVersion: storage.k8s.io/v1
+kind: VolumeAttributesClass
+metadata:
+  name: local-csi-private
+driverName: local.csi.rustkube.io
+parameters:
+  directoryMode: "0750"

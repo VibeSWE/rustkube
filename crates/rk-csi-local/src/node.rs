@@ -883,6 +883,18 @@ impl LocalDriver {
         let rec = self
             .inner
             .resolve_volume(&req.volume_id, &req.volume_context)?;
+        if req
+            .volume_capability
+            .as_ref()
+            .is_some_and(VolumeCapability::is_block)
+            != rec.raw_block
+        {
+            return Err(error::invalid("volume mode mismatch"));
+        }
+        if rec.raw_block {
+            drop(self.inner.open_volume_for_use(&rec)?);
+            return Ok(NodeStageVolumeResponse {});
+        }
         Inner::require_adopted_ownership_handoff(&rec, &req.volume_context)?;
         self.inner
             .publish_recorded(&rec, &t, PublicationKind::Stage, false)?;
@@ -978,6 +990,18 @@ impl LocalDriver {
         let rec = self
             .inner
             .resolve_volume(&req.volume_id, &req.volume_context)?;
+        if req
+            .volume_capability
+            .as_ref()
+            .is_some_and(VolumeCapability::is_block)
+            != rec.raw_block
+        {
+            return Err(error::invalid("volume mode mismatch"));
+        }
+        if rec.raw_block {
+            self.inner.publish_block(rec, &t, req.readonly)?;
+            return Ok(NodePublishVolumeResponse {});
+        }
         Inner::require_adopted_ownership_handoff(&rec, &req.volume_context)?;
         single_writer_elsewhere(
             req.volume_capability.as_ref(),
@@ -1030,6 +1054,14 @@ impl LocalDriver {
         req: &NodeUnpublishVolumeRequest,
     ) -> Result<NodeUnpublishVolumeResponse, Status> {
         require("volume_id", &req.volume_id)?;
+        if self.volume(&req.volume_id).is_some_and(|r| r.raw_block) {
+            let t = self.inner.target("target_path", &req.target_path)?;
+            let _guard = self.inner.begin(&op_keys(&req.volume_id, &t))?;
+            if let Some(rec) = self.volume(&req.volume_id).filter(|r| r.raw_block) {
+                self.inner.unpublish_block(rec, &t)?;
+            }
+            return Ok(NodeUnpublishVolumeResponse {});
+        }
         let t = self.inner.teardown_target(
             "target_path",
             &req.target_path,
@@ -1079,6 +1111,19 @@ impl LocalDriver {
     ) -> Result<NodeGetVolumeStatsResponse, Status> {
         require("volume_id", &req.volume_id)?;
         require("volume_path", &req.volume_path)?;
+        if self.volume(&req.volume_id).is_some_and(|r| r.raw_block) {
+            let _guard = self.inner.begin(&[vol_key(&req.volume_id)])?;
+            let rec = self.recorded_publication(&req.volume_id, &req.volume_path)?;
+            // A raw device has no filesystem usage or inode counters.
+            return Ok(NodeGetVolumeStatsResponse {
+                usage: vec![VolumeUsage {
+                    total: i64_of(rec.capacity_bytes),
+                    unit: UsageUnit::Bytes.as_i32(),
+                    ..VolumeUsage::default()
+                }],
+                volume_condition: Some(self.condition_of(&rec)),
+            });
+        }
         let rec = self.volume_at(&req.volume_id, &req.volume_path)?;
         let fd = self.inner.open_volume(&rec)?;
         let fs = fs_capacity(&rec.path)?;
@@ -1148,6 +1193,10 @@ impl LocalDriver {
             .inner
             .target("volume_path", volume_path)
             .map_err(|_unconfined| not_published())?;
+        if rec.raw_block {
+            self.inner.verify_block(&rec, &t)?;
+            return Ok(rec);
+        }
         let recorded = self.inner.tables().publications.get(t.path()).cloned();
         let Some(p) = recorded.filter(|p| p.volume_id == rec.id) else {
             return Err(not_published());

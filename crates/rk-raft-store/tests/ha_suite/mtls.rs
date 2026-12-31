@@ -185,6 +185,20 @@ fn write(s: &HaRaftStore, key: &str, val: &str) -> u64 {
         ))) {
             Ok(TxnOutcome::Committed { rev, .. }) => Some(rev.get()),
             Ok(other) => panic!("put {key}: {other:?}"),
+            // These fixtures use distinct values per update and a single writer.
+            // A lost acknowledgement can follow a durable commit. Reconcile it
+            // with a linearizable read, without submitting a duplicate update.
+            Err(StoreError::UncertainWrite) => Some(wait_for(
+                "linearizable confirmation of an uncertain write",
+                Duration::from_secs(10),
+                || match block_on(s.get(key.as_bytes(), None)) {
+                    Ok((Some(entry), _)) if entry.value.as_ref() == val.as_bytes() => {
+                        Some(entry.mod_rev.get())
+                    }
+                    Ok(_) | Err(StoreError::Transient(_)) => None,
+                    Err(e) => panic!("confirm put {key}: {e:?}"),
+                },
+            )),
             Err(StoreError::Transient(_)) => None,
             Err(e) => panic!("put {key}: {e:?}"),
         },

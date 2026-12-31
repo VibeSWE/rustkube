@@ -1185,7 +1185,9 @@ fn reapply_quota(
     dirty: &mut bool,
     fd: BorrowedFd<'_>,
 ) -> Option<String> {
-    if rec.capacity_bytes == 0 || !rec.subvolume {
+    if rec.capacity_bytes == 0
+        || (!rec.subvolume && (!inner.storage.uses_xfs() || rec.origin.is_adopted()))
+    {
         return None;
     }
     let (enforced, reason) =

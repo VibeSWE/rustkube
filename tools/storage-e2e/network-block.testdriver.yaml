@@ -1,0 +1,13 @@
+# Single-host nspawn nodes with a shared network disk. The pool supplies
+# pre-created PVs for dynamically created claims, not a CSI provisioning API.
+StorageClass:
+  FromExistingClassName: rk-netpool
+DriverInfo:
+  Name: netpool.rustkube.io
+  SupportedSizeRange:
+    Min: 1Mi
+    Max: 1Gi
+  Capabilities:
+    persistence: true
+    block: true
+    singleNodeVolume: false

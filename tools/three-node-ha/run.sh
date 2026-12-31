@@ -16,6 +16,10 @@
 #                              [--report-out <json>] [--no-download] [--self-test]
 #   tools/three-node-ha/run.sh --leader-kills <N> [--bin-dir <dir>] [--report-out <json>]
 #     (failover-latency gate: N >= 20 leader SIGKILLs, p99 failover < 5 s)
+# Both modes accept --voter-disks /mnt/1 /mnt/2 /mnt/3. Mount three durable
+# filesystems before starting. Each voter reuses its own private directory
+# across restarts within the run. For QEMU give each drive its own IOThread
+# and honor flushes. Separate guest disks can still share a physical device.
 #
 # Without --bin-dir (or RK_THREE_NODE_HA_BIN_DIR) builds the release
 # `rustkube-server-single` and `rustkube` binaries unless --self-test is given.

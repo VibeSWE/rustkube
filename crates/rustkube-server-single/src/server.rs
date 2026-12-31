@@ -353,52 +353,8 @@ pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> 
     volumes.with_csi(host)
 }
 
-/// [`build_rt_volume_manager_with`] with synced `CSINode` and DRA registry.
-fn build_rt_volume_manager_synced<S>(
-    config: &ServerConfig,
-    local: &LocalCsi,
-    loopback: AuditingLoopback<S>,
-) -> Result<(HostVolumeManager, Option<rk_csi_node::DraPluginRegistry>), ServerError>
-where
-    S: KvStore + 'static,
-    S::Watch: 'static,
-{
-    let kcfg = build_kubelet_config(config, None, 0);
-    let volumes = HostVolumeManager::new(&kcfg.root_dir, true)
-        .with_volume_plugin_dir(&kcfg.volume_plugin_dir);
-    let (host, dra) = crate::csi::node_kubelet_csi_host_synced_with_dra(
-        local,
-        &kcfg.root_dir,
-        &config.data_dir,
-        &config.node_name,
-        loopback,
-    )
-    .map_err(err_config)?;
-    Ok((volumes.with_csi(host), dra))
-}
-
-/// Spawns the in-process `local.csi.rustkube.io` / `rancher.io/local-path`
-/// provisioner ([`crate::csi_provisioner`]) when the built-in driver is open.
-fn spawn_local_csi_provisioner<S>(
-    config: &ServerConfig,
-    loopback: &AuditingLoopback<S>,
-    local: &LocalCsi,
-    bg_signal: &ShutdownSignal,
-) -> Option<JoinHandle<()>>
-where
-    S: ControlPlaneStore,
-    S::Watch: 'static,
-{
-    let driver = local.driver()?.clone();
-    Some(tokio::spawn(
-        crate::csi_provisioner::run_local_csi_provisioner(
-            S::wrap_runtime_client(loopback.clone()),
-            driver,
-            config.node_name.clone(),
-            bg_signal.clone(),
-        ),
-    ))
-}
+mod local_storage;
+use local_storage::{build_rt_volume_manager_synced, spawn_local_csi_provisioner};
 
 /// Single-node RustKube server entry point (plain [`RaftStore`]).
 #[cfg(feature = "single-node-server")]
@@ -780,7 +736,10 @@ where
         .then(crate::node_metrics::metrics_api);
     let service_alloc = config.service_alloc_config();
     let controllers_enabled = config.enable_controllers;
-    let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
+    let component_health = Arc::new(ComponentHealthTracker::new(
+        controllers_enabled,
+        !config.disable_scheduler,
+    ));
     component_health.mark_etcd_running();
     // Live API Priority and Fairness: compiled from the stored
     // `flowcontrol.apiserver.k8s.io/v1` objects (bootstrap-maintained
@@ -1493,7 +1452,7 @@ where
     };
 
     let controllers_leading = Arc::new(AtomicBool::new(true));
-    let scheduler_leading = Arc::new(AtomicBool::new(true));
+    let scheduler_leading = Arc::new(AtomicBool::new(!config.disable_scheduler));
 
     // Degraded (corrupt RBAC or corrupt admission configuration at boot):
     // HTTPS is already serving; return the not-ready handle NOW and finish
@@ -1758,19 +1717,21 @@ where
     }
 
     // Only now that all abandoned former Nodes are durably tainted, start `rk-scheduler`.
-    let sched_sig = bg_shutdown.signal();
-    let sched_alive = component_health.start_scheduler();
-    let sched_node = config.node_name.clone();
-    bg_tasks.push(tokio::spawn(async move {
-        let _guard = ComponentTaskGuard(sched_alive);
-        log::info(
-            "scheduler",
-            "started",
-            format!("node={}", log::quote_value(&sched_node)),
-        );
-        let _stats = scheduler.run(sched_sig).await;
-        log::info("scheduler", "stopped", "");
-    }));
+    if !config.disable_scheduler {
+        let sched_sig = bg_shutdown.signal();
+        let sched_alive = component_health.start_scheduler();
+        let sched_node = config.node_name.clone();
+        bg_tasks.push(tokio::spawn(async move {
+            let _guard = ComponentTaskGuard(sched_alive);
+            log::info(
+                "scheduler",
+                "started",
+                format!("node={}", log::quote_value(&sched_node)),
+            );
+            let _stats = scheduler.run(sched_sig).await;
+            log::info("scheduler", "stopped", "");
+        }));
+    }
     // The built-in CSI driver's provisioner (PVC -> CreateVolume -> PV,
     // Released `Delete` PV -> DeleteVolume) under its own identity.
     bg_tasks.extend(spawn_local_csi_provisioner(
@@ -2135,6 +2096,13 @@ where
     drop(bootstrap_loopback);
     pipeline.mark_ready();
 
+    if !config.disable_agent {
+        bg_tasks.extend(crate::control_plane_pods::reconcile_readiness(
+            St::wrap_runtime_client(loopback.clone()),
+            &config,
+            bg_shutdown.signal(),
+        ));
+    }
     ensure_control_plane(&St::wrap_runtime_client(loopback.clone()), &config).await;
     let component_ctx = ComponentMetricsContext {
         pki: &pki,
@@ -2808,7 +2776,10 @@ async fn start_ha_control_plane(
         .then(crate::node_metrics::metrics_api);
     let service_alloc = config.service_alloc_config();
     let controllers_enabled = config.enable_controllers;
-    let component_health = Arc::new(ComponentHealthTracker::new(controllers_enabled));
+    let component_health = Arc::new(ComponentHealthTracker::new(
+        controllers_enabled,
+        !config.disable_scheduler,
+    ));
     component_health.mark_etcd_running();
     let apf = Arc::new(ApfController::with_bootstrap(ApfConfig::default()));
     let (ha_admission_cfg, _) = match config.resolved_admission_config() {
@@ -3996,19 +3967,21 @@ where
     } else {
         None
     };
-    let sched_sig = bg_signal.clone();
-    let sched_alive = component_health.start_scheduler();
-    let sched_node = config.node_name.clone();
-    tasks.push(tokio::spawn(async move {
-        let _guard = ComponentTaskGuard(sched_alive);
-        log::info(
-            "scheduler",
-            "started",
-            format!("node={}", log::quote_value(&sched_node)),
-        );
-        let _stats = scheduler.run(sched_sig).await;
-        log::info("scheduler", "stopped", "");
-    }));
+    if !config.disable_scheduler {
+        let sched_sig = bg_signal.clone();
+        let sched_alive = component_health.start_scheduler();
+        let sched_node = config.node_name.clone();
+        tasks.push(tokio::spawn(async move {
+            let _guard = ComponentTaskGuard(sched_alive);
+            log::info(
+                "scheduler",
+                "started",
+                format!("node={}", log::quote_value(&sched_node)),
+            );
+            let _stats = scheduler.run(sched_sig).await;
+            log::info("scheduler", "stopped", "");
+        }));
+    }
     tasks.extend(spawn_local_csi_provisioner(
         &config, &loopback, &local_csi, &bg_signal,
     ));
@@ -4921,7 +4894,7 @@ pub(crate) struct ComponentHealthTracker {
 }
 
 impl ComponentHealthTracker {
-    pub(crate) fn new(controllers_enabled: bool) -> Self {
+    pub(crate) fn new(controllers_enabled: bool, scheduler_enabled: bool) -> Self {
         let controller_manager = if controllers_enabled {
             ComponentProbe::Unknown("controller-manager probe unavailable: not started".to_owned())
         } else {
@@ -4931,9 +4904,13 @@ impl ComponentHealthTracker {
         };
         Self {
             state: std::sync::Mutex::new(ComponentHealthState {
-                scheduler: ComponentProbe::Unknown(
-                    "scheduler probe unavailable: not started".to_owned(),
-                ),
+                scheduler: if scheduler_enabled {
+                    ComponentProbe::Unknown("scheduler probe unavailable: not started".to_owned())
+                } else {
+                    ComponentProbe::Unhealthy(
+                        "the in-process scheduler is disabled (--disable-scheduler)".to_owned(),
+                    )
+                },
                 controller_manager,
                 etcd: ComponentProbe::Unknown("storage probe unavailable: not started".to_owned()),
             }),
@@ -6079,7 +6056,7 @@ mod component_health_tests {
 
     #[test]
     fn component_health_tracks_live_task_exits_and_unknown_probes() {
-        let tracker = ComponentHealthTracker::new(true);
+        let tracker = ComponentHealthTracker::new(true, true);
 
         // Before tasks start / probe unavailable: all report Unknown (healthy == None).
         let before = tracker.snapshot(None);
@@ -6125,7 +6102,13 @@ mod component_health_tests {
         assert_eq!(tracker.snapshot(None)[2].healthy, None);
 
         // Disabled controller-manager reports Unhealthy explicitly.
-        let no_cm = ComponentHealthTracker::new(false);
+        let no_cm = ComponentHealthTracker::new(false, false);
+        assert_eq!(no_cm.snapshot(Some(false))[0].healthy, Some(false));
+        assert!(
+            no_cm.snapshot(Some(false))[0]
+                .error
+                .contains("--disable-scheduler")
+        );
         assert_eq!(no_cm.snapshot(Some(false))[1].healthy, Some(false));
         assert!(
             no_cm.snapshot(Some(false))[1]
