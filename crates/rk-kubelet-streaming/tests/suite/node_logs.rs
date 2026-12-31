@@ -104,7 +104,23 @@ async fn services_are_read_from_the_journal() {
             "--utc\n--no-pager\n--output=short-precise\n--pager-end\n--lines=3\n--unit=kubelet\n--grep=a b;$(id)\n--boot=0\nhome=\n"
         )
     );
+    for (suffix, args) in [
+        ("", "--unit=kubelet"),
+        ("&boot=0", "--unit=kubelet\n--boot=0"),
+        (
+            "&sinceTime=2026-01-01T00:00:00Z",
+            "--since=@1767225600\n--unit=kubelet",
+        ),
+    ] {
+        let want = format!("--utc\n--no-pager\n--output=short-precise\n{args}\nhome=\n");
+        assert_eq!(
+            r.get(&format!("/logs/?query=kubelet{suffix}")).await,
+            ok(&want)
+        );
+    }
     assert_eq!(r.get("/logs/?query").await.0, 400);
+    assert_eq!(r.get("/logs/?query=").await.0, 400);
+    assert_eq!(r.get("/logs/?query=kubelet&sinceTime=invalid").await.0, 400);
     assert_eq!(r.get("/logs/?query=kubelet;id").await.0, 406);
     assert_eq!(r.get("/logs/x?query=kubelet").await.0, 406);
     assert_eq!(r.get("/logs/").await, ok("logs\n"));
@@ -224,4 +240,96 @@ async fn journalctl_dies_with_its_client() {
     drop((sender, body));
     task.abort();
     wait_until_gone(r.dir.path()).await;
+}
+
+/// A private journal, never the host log. Run explicitly on Linux with systemd-journal-remote.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires systemd-journal-remote and journalctl"]
+async fn linux_journal_current_boot_and_since_time() {
+    use std::fmt::Write as _;
+    use std::process::Command;
+
+    let r = Rig::start(|cfg| cfg).await;
+    let dir = r.dir.path();
+    let boot = std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .unwrap()
+        .trim()
+        .replace('-', "");
+    let mut export = String::new();
+    for (ts, id, msg) in [
+        (
+            1767225598_u64,
+            "11111111111111111111111111111111",
+            "previous boot",
+        ),
+        (1767225599, boot.as_str(), "before cutoff"),
+        (1767225600, boot.as_str(), "at cutoff"),
+    ] {
+        writeln!(
+            export,
+            "__REALTIME_TIMESTAMP={ts}000000\n_BOOT_ID={id}\n_SYSTEMD_UNIT=kubelet.service\nSYSLOG_IDENTIFIER=kubelet\nMESSAGE={msg}\n"
+        )
+        .unwrap();
+    }
+    std::fs::write(dir.join("input.export"), export).unwrap();
+    assert!(
+        Command::new("/usr/lib/systemd/systemd-journal-remote")
+            .current_dir(dir)
+            .args(["--output=test.journal", "input.export"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    std::fs::write(
+        dir.join("journalctl"),
+        r#"#!/bin/sh
+exec /usr/bin/journalctl --file="${0%/*}/test.journal" "$@"
+"#,
+    )
+    .unwrap();
+    for (suffix, extra, expected) in [
+        (
+            "",
+            &[][..],
+            vec!["previous boot", "before cutoff", "at cutoff"],
+        ),
+        (
+            "&boot=0",
+            &["--boot", "0"][..],
+            vec!["before cutoff", "at cutoff"],
+        ),
+        (
+            "&sinceTime=2026-01-01T00:00:00Z",
+            &["--since", "2026-01-01 00:00:00 UTC"][..],
+            vec!["at cutoff"],
+        ),
+    ] {
+        let reference = Command::new(dir.join("journalctl"))
+            .args([
+                "--utc",
+                "--no-pager",
+                "--output=short-precise",
+                "-u",
+                "kubelet",
+            ])
+            .args(extra)
+            .env("LC_ALL", "C.UTF-8")
+            .output()
+            .unwrap();
+        assert!(reference.status.success(), "{reference:?}");
+        let logs = String::from_utf8(reference.stdout).unwrap();
+        assert_eq!(
+            // Journalctl inserts a boot separator between records. The HTTPS
+            // comparison below still checks every byte, including the separator.
+            logs.lines()
+                .filter(|line| !line.starts_with("-- Boot "))
+                .map(|l| l.split_once("kubelet: ").unwrap().1)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            r.get(&format!("/logs/?query=kubelet{suffix}")).await,
+            ok(&logs)
+        );
+    }
 }

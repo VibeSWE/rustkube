@@ -171,6 +171,17 @@ class PlanTest(unittest.TestCase):
         for feat in plan.FEATURE_PROBES:
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in f), f"missing probe Feature:{feat}")
 
+    def test_linux_feature_rechecks_stay_visible(self):
+        features = [name for name in self.names if plan.in_tier(name, "features")]
+        self.assertEqual(sum("with v1beta2 API" in n for n in features), 2)
+        self.assertEqual(sum("Feature:NodeLogQuery" in n and "Windows" not in n for n in features), 4)
+        for part in ("change the type and ports of a UDP service", "load balancer cleanup finalizer",
+                     "only allow access from service loadbalancer source ranges"):
+            self.assertEqual(sum(part in n for n in features), 1)
+        default = [name for name in self.names if plan.in_tier(name, "all")]
+        self.assertEqual(sum("SelfSubjectReview testing SSR in different API groups" in n for n in default), 3)
+        self.assertTrue(any("TCP CLOSE_WAIT timeout" in n for n in default))
+
     def test_zones_tier(self):
         z = {n for n in self.names if plan.in_tier(n, "zones")}
         self.assertLess(z, {n for n in self.names if plan.in_tier(n, "all")})
@@ -556,13 +567,14 @@ class PinsTest(unittest.TestCase):
         for part in ("'rkA rkB rkC' || 'rkA rkB'", "'3' || '2'", "${SSH:+--ssh}", "RK_2N_E2E_SSH: ", 'RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH"'):
             self.assertIn(part, wf)
 
-    def test_features_tier_can_pass_upstream(self):
+    def test_features_tier_configures_both_venues(self):
         # Without these, nine of its specs failed on both sides, so the diff said nothing about RustKube.
         with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
             kind = f.read()
         for part in ('resource.k8s.io/v1beta2: "true"', "enableSystemLogHandler: true", "enableSystemLogQuery: true",
                      "exclude-from-external-load-balancers- ", "cloud-provider-kind --gateway-channel disabled"):
             self.assertIn(part, kind)
+        self.assertIn("--features) FEATURES=1; SSH=1;", kind)
         # Only this tier: the others run on a plain cluster, and a dead provider ends the shard.
         self.assertEqual(kind.count('if [ "$FEATURES" = 1 ]; then'), 3)
         self.assertLess(kind.index("--timeout=180s >/dev/null \\\n    || { tail -40 \"$OUT/cloud-provider-kind.log"), kind.index('"$T/ginkgo" --procs'))

@@ -320,6 +320,10 @@ teardown() {
     RID=""; return 0
   fi
   say "teardown run $RID"
+  if [ -n "$LOGQ" ]; then
+    sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n sed -i '/ # rk-journal-$RID\$/d' /etc/hosts" \
+      || say "could not remove journal aliases on $EN"
+  fi
   "$H/run.sh" teardown --server-host "$SN" --agent-host "$AN" ${XARGS[@]+"${XARGS[@]}"} --run-id "$RID" > "$OUT/cluster-teardown.log" 2>&1
   TD_RC=$?
   say "teardown rc=$TD_RC $(grep -E 'teardown (server|agent):' "$OUT/cluster-teardown.log" | tr '\n' ' ')"
@@ -636,6 +640,22 @@ if [ ${#CLIENT[@]} != 0 ]; then
     && sen "sudo -n $C/upstream/bin/kubectl --kubeconfig $EKC get --raw /readyz >/dev/null" \
     || { say "$EN cannot reach the cluster"; finish setup-failed 4; }
   say "ginkgo runs on $EN, outside the cluster"
+fi
+if [ -n "$LOGQ" ]; then
+  # v1.38 NodeExec asks the bastion (the disposable ginkgo guest) to resolve
+  # the Kubernetes node name. Its /etc/hosts initially knows only itself.
+  python3 -I - "$H" "$OUT/cluster-up.json" "$RID" <<'PYHOSTS' > "$OUT/journal.hosts" || finish setup-failed 4
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from two_node_cluster import Plan
+with open(sys.argv[2]) as f:
+    plan = Plan(**json.load(f)["plan"], server_host="", agent_host="")
+if plan.run_id != sys.argv[3]:
+    raise SystemExit("mismatched journal run")
+print(plan.journal_hosts(), end="")
+PYHOSTS
+  sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n tee -a /etc/hosts >/dev/null" < "$OUT/journal.hosts" \
+    || { say "journal aliases require a disposable nspawn client"; finish setup-failed 4; }
 fi
 say "cluster $RID up: $(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; CoreDNS ready"
 guard; tripped && finish stopped 20

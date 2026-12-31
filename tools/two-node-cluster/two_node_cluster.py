@@ -309,8 +309,8 @@ class Plan:
     # Workers answer to `systemctl <verb> kubelet` as an installed node does (KUBELET_ALIAS, restarted
     # when killed, `/healthz` on 10248), for the upstream specs that stop a node's kubelet over SSH.
     kubelet_service: bool = False
-    # Both kubelets serve node log queries, and node A gets a kubelet.service whose journal holds the
-    # node agent's lines of the server log, which the upstream NodeLogQuery specs read back over SSH.
+    # NodeLogQuery picks the first Linux node in list order. Both nodes need a real
+    # kubelet.service journal, since a systemd alias does not change _SYSTEMD_UNIT.
     node_log_query: bool = False
     dual_stack: bool = False
 
@@ -332,6 +332,12 @@ class Plan:
     # ---- names -----------------------------------------------------------
     def node_name(self, role: str) -> str:
         return f"{PREFIX}-{self.run_id}-{'cp' if role == 'server' else 'wk' + role.removeprefix('agent')}"
+
+    def journal_hosts(self) -> str:
+        """NodeExec sends node names to the SSH bastion, not the machine names."""
+        expect(self.node_log_query and re.fullmatch("[a-z0-9]{8}", self.run_id), "invalid journal run")
+        return "".join(f"{ipaddress.IPv4Address(self.ip(r))} {self.node_name(r)} # rk-journal-{self.run_id}\n"
+                       for r in self.roles())
 
     def unit(self, role: str, comp: str) -> str:
         return f"{PREFIX}-{self.run_id}-{role}-{comp}.service"
@@ -1490,6 +1496,7 @@ def _start_unit(
     env: dict[str, str] | None = None,
     argv0: str | None = None,
     alias: str | None = None,
+    restart: bool = False,
 ) -> None:
     """Start `unit`: a transient systemd-run unit (KillMode=control-group), except a server whose
     stop detaches its managed runtime (server_kill_mode == process), a unit needing a custom
@@ -1503,7 +1510,7 @@ def _start_unit(
         tmp = path + ".tmp"
         if os.path.lexists(tmp):
             os.unlink(tmp)
-        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0, restart=alias is not None), 0o644)
+        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0, restart=restart or alias is not None), 0o644)
         os.replace(tmp, path)
         if alias is not None:
             link = os.path.join(UNIT_FILE_DIR, alias)
@@ -1519,25 +1526,24 @@ def _start_unit(
 
 
 def _kubelet_journal_head(run_id: str) -> str:
-    """First lines of node A's kubelet.service, which also mark it as this run's."""
+    """First lines of kubelet.service, which also mark it as this run's."""
     return f"[Unit]\nDescription=kubelet log of rk two-node {run_id}\n"
 
 
 def kubelet_journal_unit(run_id: str, log_path: str) -> str:
-    """Node A's kubelet.service: the server process is the kubelet there and logs to a file, so this
-    copies the node agent's lines of that file (not the control plane's) to the journal."""
+    """Copy the node agent's lines from the run's log into kubelet.service."""
     expect(re.fullmatch(r"[A-Za-z0-9_./-]+", log_path) is not None, f"refusing log path {log_path!r}")
     return (
         _kubelet_journal_head(run_id) + "\n[Service]\nType=simple\nSyslogIdentifier=kubelet\n"
-        f"ExecStart=/bin/sh -c 'echo \"kubelet log from {log_path}\"; tail -n +1 -F {log_path}"
+        f"ExecStart=/bin/sh -c 'tail -n +1 -F {log_path}"
         " | grep --line-buffered -E \"kubelet|component=(agent|cni|csi|node-network) \"'\n"
     )
 
 
-def _start_kubelet_journal(plan: Plan) -> None:
+def _start_kubelet_journal(plan: Plan, role: str) -> None:
     path = os.path.join(UNIT_FILE_DIR, KUBELET_ALIAS)
     expect(not os.path.lexists(path), f"{path} already exists")
-    write_private(path, kubelet_journal_unit(plan.run_id, plan.paths("server")["log"]), 0o644)
+    write_private(path, kubelet_journal_unit(plan.run_id, plan.paths(role)["log"]), 0o644)
     for argv in (["systemctl", "daemon-reload"], ["systemctl", "start", KUBELET_ALIAS]):
         rc, out, err = sh(argv, timeout=60)
         expect(rc == 0, f"{' '.join(argv)} failed: {(out + err).strip()[-400:]}")
@@ -1634,7 +1640,7 @@ def node_up_server(plan: Plan, token: str) -> dict:
         expect(time.monotonic() < deadline, f"server not ready in 180s: {_tail(paths['log'])}")
         time.sleep(1)
     if plan.node_log_query:
-        _start_kubelet_journal(plan)
+        _start_kubelet_journal(plan, "server")
     ca = Path(paths["ca"]).read_bytes()
     return {"ca_b64": base64.b64encode(ca).decode("ascii"), "admin_kubeconfig": paths["admin_kubeconfig"]}
 
@@ -1685,8 +1691,13 @@ def start_agent_units(plan: Plan, role: str) -> dict:
         paths["workdir"],
         f"rk two-node {plan.run_id} agent",
         argv0=kubelet_argv0,
-        alias=KUBELET_ALIAS if plan.kubelet_service else None,
+        # Only the disruptive tier uses the alias to restart the agent. In the
+        # log-query tier the journal reader owns the canonical unit name.
+        alias=KUBELET_ALIAS if plan.kubelet_service and not plan.node_log_query else None,
+        restart=plan.kubelet_service,
     )
+    if plan.node_log_query:
+        _start_kubelet_journal(plan, role)
     time.sleep(2)
     _, active = unit_state(plan.unit(role, "agent"))
     expect(active in ("active", "activating"), f"agent unit {active}: {_tail(paths['log'])}")
@@ -1868,7 +1879,7 @@ def node_teardown(plan: Plan, role: str) -> dict:
         try:
             if step.startswith("stop:"):
                 results[step] = _stop_unit(plan.unit(role, step.split(":", 1)[1]))
-                if step == "stop:server":
+                if step in ("stop:server", "stop:agent"):
                     results[step] += _stop_kubelet_journal(plan.run_id)
             elif step == "kill-cgroup":
                 results[step] = _kill_cgroup(plan.cgroup(role), plan.run_id)
@@ -2822,7 +2833,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--node-log-query",
             action="store_true",
-            help=f"both kubelets: --enable-system-log-query; node A: a {KUBELET_ALIAS} with the kubelet's log in the journal",
+            help=f"both kubelets: --enable-system-log-query; each node: a {KUBELET_ALIAS} with the kubelet's log in the journal",
         )
         sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"Alpine-compatible image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")

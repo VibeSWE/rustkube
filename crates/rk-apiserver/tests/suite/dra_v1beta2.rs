@@ -109,12 +109,15 @@ fn off_by_default() {
     let a = crate::dra_r4::api();
     let versions = &get(&a, "/apis/resource.k8s.io")["versions"];
     assert_eq!(versions.as_array().unwrap().len(), 1, "{versions}");
-    for url in [CLAIMS, CLASSES, "/apis/resource.k8s.io/v1/"] {
+    for url in [CLAIMS, TEMPLATES, CLASSES, "/apis/resource.k8s.io/v1/"] {
         let (c, o) = req(&a, Method::Get, &beta(url), json!(null));
         assert_eq!(c, 404, "{o}");
     }
-    let (c, o) = req(&a, Method::Post, &beta(CLAIMS), as_beta(claim("c")));
-    assert_eq!(c, 404, "{o}");
+    for (url, obj) in [(CLAIMS, claim("c")), (TEMPLATES, template("t"))] {
+        let (c, o) = req(&a, Method::Post, &beta(url), as_beta(obj.clone()));
+        assert_eq!(c, 404, "{o}");
+        assert_eq!(create(&a, url, obj)["apiVersion"], V1);
+    }
 }
 
 #[test]
