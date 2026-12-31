@@ -1261,7 +1261,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
         }
         "--node-name" => state.cfg.node_name = value,
         "--ipv6-node-network" => {
-            state.cfg.ipv6_node_network = Some(value.parse().map_err(err_config)?)
+            state.cfg.ipv6_node_network = Some(value.parse().map_err(err_config)?);
         }
         "--node-ip" => {
             state.cfg.node_ip = value
