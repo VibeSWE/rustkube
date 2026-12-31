@@ -14,7 +14,7 @@ use rk_raft_store::ha::NodeId;
 
 mod ipv6;
 use ipv6::usable_global_ipv6;
-pub use ipv6::{Ipv6NodeNetwork, configure_node_ips};
+pub use ipv6::{Ipv6NodeNetwork, NodeNetworkPairs, configure_node_ips};
 
 pub use crate::agent_join::AgentJoin;
 use crate::error::{ServerError, err_config};

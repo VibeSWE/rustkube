@@ -184,6 +184,7 @@ options:
                                   bootstrap, no rotation; e.g. K3s / kubeadm)
   --node-name <NAME>              Node name (identity system:node:<NAME>)
   --ipv6-node-network <IP,CIDR> Secondary IPv6 node address and routed local pod subnet
+                                  Alternatively pair --node-ip IPv4,IPv6 with --pod-cidr v4CIDR,v6CIDR
   --node-ip <IP>                  Node InternalIP (default: this host's source address toward
                                   the API server, so peers can route to its pods)
   --kubelet-port <PORT>           kubelet HTTPS endpoint port on the node IP (logs, exec,
@@ -998,6 +999,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut taints = Vec::new();
     let mut labels = BTreeMap::new();
     let mut node_name = None;
+    let mut network = rustkube_server_single::config::NodeNetworkPairs::default();
     let mut ipv6_node_network = None;
     let mut node_ip = None;
     let mut kubelet_port = None;
@@ -1161,7 +1163,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--lb-interface" => lb_interface = Some(value),
             "--node-name" => node_name = Some(value),
             "--ipv6-node-network" => ipv6_node_network = Some(value.parse()?),
-            "--node-ip" => node_ip = Some(value),
+            "--node-ip" => node_ip = Some(network.node_ip(value)?),
             "--kubelet-port" => {
                 kubelet_port = Some(
                     value
@@ -1187,7 +1189,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 pod_manifest_path = (!value.is_empty()).then(|| PathBuf::from(value));
             }
             "--volume-plugin-dir" => volume_plugin_dir = Some(PathBuf::from(value)),
-            "--pod-cidr" => pod_cidr = Some(value),
+            "--pod-cidr" => pod_cidr = Some(network.pod_cidr(value)),
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cri-endpoint" => cri_endpoint = Some(PathBuf::from(value)),
             "--cri-staging-root" => cri_staging_root = Some(PathBuf::from(value)),
@@ -1297,6 +1299,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         }
         i += 1;
     }
+    let ipv6_node_network = network.resolve(ipv6_node_network)?;
     let eviction = eviction
         .build()
         .map_err(|e| format!("invalid --eviction-* flags: {e}"))?;

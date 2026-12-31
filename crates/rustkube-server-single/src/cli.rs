@@ -127,6 +127,7 @@ Options:
   --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
                                else rustkube-node)
   --ipv6-node-network <IP,CIDR> Secondary IPv6 node address and routed local pod subnet
+                                  Alternatively pair --node-ip IPv4,IPv6 with --pod-cidr v4CIDR,v6CIDR
   --node-ip <IP>               Node InternalIP (default: the default-route address with a real
                                runtime, else 127.0.0.1)
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
@@ -746,6 +747,7 @@ fn default_route_ip() -> Option<IpAddr> {
 }
 
 struct ParseState {
+    network: crate::config::NodeNetworkPairs,
     cfg: ServerConfig,
     single_node: bool,
     ha_cluster: bool,
@@ -792,6 +794,7 @@ impl ParseState {
     fn new() -> Self {
         Self {
             cfg: ServerConfig::new(DEFAULT_DATA_DIR),
+            network: crate::config::NodeNetworkPairs::default(),
             single_node: false,
             ha_cluster: false,
             ha_touched: false,
@@ -1245,6 +1248,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.ipv6_node_network = Some(value.parse().map_err(err_config)?);
         }
         "--node-ip" => {
+            let value = state.network.node_ip(value).map_err(err_config)?;
             state.cfg.node_ip = value
                 .parse::<IpAddr>()
                 .map_err(|e| err_config(format!("invalid --node-ip {value:?}: {e}")))?;
@@ -1283,7 +1287,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<rk_apiserver::alloc::NodePortRange>()
                 .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
         }
-        "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
+        "--pod-cidr" => state.cfg.pod_cidr = state.network.pod_cidr(value).parse::<Ipv4Cidr>()?,
 
         "--node-cidr-mask-size" => {
             state.cfg.node_cidr_mask_size = Some(value.parse::<u8>().map_err(|e| {
@@ -1671,6 +1675,10 @@ where
         i += 1;
     }
 
+    state.cfg.ipv6_node_network = state
+        .network
+        .resolve(state.cfg.ipv6_node_network)
+        .map_err(err_config)?;
     apply_quickstart_defaults(&mut state, &seen, &mut spawn_runtime, reseal);
     // An explicit `--cni-conf-dir` already cleared it.
     state.cfg.cni.default_config &= default_cni;
