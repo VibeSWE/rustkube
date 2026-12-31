@@ -646,7 +646,7 @@ class PinsTest(unittest.TestCase):
     def test_workflow_wires_the_tools(self):
         with open(WORKFLOW) as f:
             wf = f.read()
-        self.assertIn('extra+=(--fail-on-incomplete --fail-on-regression)', wf)
+        self.assertIn('extra+=(--fail-on-incomplete)', wf)
         self.assertIn("EXPECT_UPSTREAM: ${{ github.event_name == 'schedule' || inputs.upstream }}", wf)
         self.assertIn('extra+=(--baseline "$base" --fail-on-regression)', wf)
         self.assertIn('if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap)', wf)

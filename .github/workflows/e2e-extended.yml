@@ -423,7 +423,7 @@ jobs:
           extra=(); base=conformance/extended-e2e-pass.txt
           if [ -s "$base" ]; then extra+=(--baseline "$base" --fail-on-regression); fi
           if [[ "$STRICT" == true ]]; then
-            extra+=(--fail-on-incomplete --fail-on-regression)
+            extra+=(--fail-on-incomplete)
           fi
           if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap); fi
           rc=0  # Show and upload the comparison before propagating failure.
