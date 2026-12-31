@@ -979,12 +979,14 @@ fn field_flags(qual: &str, f: &IrField) -> u8 {
     }
     // Upstream validators distinguish present-but-empty `[]` from omitted/`null`
     // despite `omitempty` on these slice fields:
+    // - `copyHPAScalingRules` defaults missing policies but retains an explicit empty list.
     // - `validateWindows` (`validation.go:5048`): `securityContext.SupplementalGroups != nil`
     // - `validateFieldAllowList` (`validation.go:3912`): `ports`, `resizePolicy`,
     //   `restartPolicyRules`, and `resources.claims` on `EphemeralContainerCommon`.
     if matches!(
         (qual, f.go.as_str()),
-        ("core/v1.PodSecurityContext", "SupplementalGroups")
+        ("autoscaling/v2.HPAScalingRules", "Policies")
+            | ("core/v1.PodSecurityContext", "SupplementalGroups")
             | (
                 "core/v1.EphemeralContainerCommon",
                 "Ports" | "ResizePolicy" | "RestartPolicyRules"

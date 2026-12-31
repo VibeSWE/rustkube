@@ -24,6 +24,14 @@ fn v2_paths() {
         paths["/apis/apps/v1/namespaces/{namespace}/deployments/{name}/scale"]["put"]["operationId"],
         "replaceAppsV1NamespacedDeploymentScale"
     );
+    let binding = &paths["/api/v1/namespaces/{namespace}/pods/{name}/binding"]["post"];
+    let names: Vec<_> = binding["parameters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["body", "dryRun", "fieldManager", "fieldValidation"]);
     // Namespaces have no DELETECOLLECTION upstream.
     assert!(paths["/api/v1/namespaces"].get("delete").is_none());
     assert_eq!(

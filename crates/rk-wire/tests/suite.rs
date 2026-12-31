@@ -1508,6 +1508,92 @@ fn pod_status_state_machine() {
 }
 
 #[test]
+fn endpoint_slice_table_counts_addresses_across_endpoints() {
+    let mut es = EndpointSlice::default();
+    let cells = |es: &EndpointSlice| {
+        cells_json(
+            &rk_wire::table_for_object(es, &TableOptions::at(NOW)).unwrap(),
+            0,
+        )
+    };
+    assert_eq!(cells(&es), r#""","","<unset>","<unset>","<unknown>""#);
+    es.ports = Some(vec![
+        EndpointPort {
+            name: Some("".into()),
+            ..Default::default()
+        },
+        EndpointPort::default(),
+        EndpointPort {
+            name: Some("https".into()),
+            port: Some(443),
+            ..Default::default()
+        },
+        EndpointPort::default(),
+    ]);
+    es.endpoints = Some(vec![
+        Endpoint::default(),
+        Endpoint {
+            addresses: Some(vec!["a".into(), "b".into()]),
+            ..Default::default()
+        },
+        Endpoint {
+            addresses: Some(vec!["c".into(), "d".into(), "e".into()]),
+            ..Default::default()
+        },
+    ]);
+    assert_eq!(
+        cells(&es),
+        r#""","",",*,443 + 1 more...","a,b,c + 2 more...","<unknown>""#
+    );
+}
+
+#[test]
+fn service_table_uses_cluster_ips_and_orders_only_ingress_addresses() {
+    use rk_api_core::LoadBalancerIngress;
+    let mut svc = Service::default();
+    svc.metadata.name = "web".into();
+    svc.spec.type_ = "LoadBalancer".into();
+    svc.spec.cluster_ip = "10.0.0.1".into();
+    let cells = |svc: &Service| {
+        cells_json(
+            &rk_wire::table_for_object(svc, &TableOptions::at(NOW)).unwrap(),
+            0,
+        )
+    };
+    // The printer reads only clusterIPs. Normalization of legacy input is
+    // the responsibility of the Service API strategy.
+    assert_eq!(
+        cells(&svc),
+        r#""web","LoadBalancer","<none>","<pending>","<none>","<unknown>","<none>""#
+    );
+    svc.spec.cluster_ips = vec!["10.0.0.2".into(), "2001:db8::1".into()];
+    svc.spec.external_ips = vec!["192.0.2.9".into(), "192.0.2.1".into()];
+    svc.status.load_balancer.ingress = [
+        ("", "lb.example.com"),
+        ("192.0.2.1", "ignored.example.com"),
+        ("", ""),
+        ("", "lb.example.com"),
+    ]
+    .into_iter()
+    .map(|(ip, host)| LoadBalancerIngress {
+        ip: ip.into(),
+        hostname: host.into(),
+        ..Default::default()
+    })
+    .collect();
+    assert_eq!(
+        cells(&svc),
+        r#""web","LoadBalancer","10.0.0.2","192.0.2.1,lb.example.com,192.0.2.9,192.0.2.1","<none>","<unknown>","<none>""#
+    );
+    svc.spec.external_ips.clear();
+    svc.status.load_balancer.ingress.truncate(1);
+    assert_eq!(
+        cells(&svc),
+        r#""web","LoadBalancer","10.0.0.2","lb.example.com","<none>","<unknown>","<none>""#
+    );
+}
+
+#[test]
 fn other_printers_match_kubectl() {
     let meta = |name: &str| ObjectMeta {
         name: name.into(),
@@ -1729,6 +1815,24 @@ fn include_object_rows_carry_type_meta() {
     let t = rk_wire::table_for_object(&d, &opts).unwrap();
     let raw = t.rows.as_ref().unwrap()[0].object.raw().unwrap().to_vec();
     assert!(raw.starts_with(br#"{"kind":"Deployment","apiVersion":"apps/v1","metadata":{"#));
+    // Partial and nonstandard explicit values survive verbatim, including
+    // JSON escaping. Compare every byte against a fully stamped object.
+    for (kind, version) in [("", "example.io/v2"), ("A<&", ""), ("A\"", "g/v2")] {
+        let mut pod = running_pod();
+        pod.type_meta = TypeMeta::new(version, kind);
+        let t = rk_wire::table_for_object(&pod, &opts).unwrap();
+        let raw = t.rows.as_ref().unwrap()[0].object.raw().unwrap();
+        assert_eq!(pod.type_meta, TypeMeta::new(version, kind));
+        if kind.is_empty() {
+            "Pod".clone_into(&mut pod.type_meta.kind);
+        }
+        if version.is_empty() {
+            "v1".clone_into(&mut pod.type_meta.api_version);
+        }
+        let mut expected = Vec::new();
+        encode_json(&pod, &mut expected).unwrap();
+        assert_eq!(raw, expected);
+    }
     // A complete TypeMeta is left untouched.
     let t = rk_wire::table_for_object(&running_pod(), &opts).unwrap();
     let raw = t.rows.as_ref().unwrap()[0].object.raw().unwrap().to_vec();
@@ -7473,4 +7577,82 @@ fn protobuf_rv_splice_parity_and_rejections() {
     let trunc_raw = [0x0a, 0x05, 0x32, 0x00];
     assert!(locate_protobuf_rv(&wrap_raw(&trunc_raw, false), "v1", "ConfigMap").is_none());
     assert!(locate_protobuf_rv(&canonical[..10], "v1", "ConfigMap").is_none());
+}
+
+#[test]
+fn role_binding_table_does_not_truncate_a_long_or_multibyte_reference() {
+    let mut binding = rk_api_rbac::rbac_v1::RoleBinding::default();
+    binding.role_ref.kind = "ClusterRole".into();
+    for name in [
+        "x".repeat(52),
+        "y".repeat(53),
+        format!("{}é<&", "z".repeat(51)),
+    ] {
+        binding.role_ref.name.clone_from(&name);
+        let t = rk_wire::table_for_object(&binding, &TableOptions::at(NOW)).unwrap();
+        let raw = t.rows.as_ref().unwrap()[0].cells.as_ref().unwrap()[1].as_json();
+        let mut decoded = String::new();
+        rk_api_meta::decode_json_string(raw, 0, &mut decoded).unwrap();
+        assert_eq!(decoded, format!("ClusterRole/{name}"));
+    }
+}
+
+#[test]
+fn cluster_role_binding_table_keeps_order_and_separators_across_buffer_boundary() {
+    use rk_api_rbac::rbac_v1::{ClusterRoleBinding, Subject};
+    let mut binding = ClusterRoleBinding::default();
+    let names = [
+        String::new(),
+        "é".repeat(31),
+        "end".into(),
+        "long".repeat(80),
+    ];
+    binding.subjects = names
+        .iter()
+        .map(|name| Subject {
+            kind: "User".into(),
+            name: name.clone(),
+            ..Default::default()
+        })
+        .collect();
+    let t = rk_wire::table_for_object(&binding, &TableOptions::at(NOW)).unwrap();
+    let raw = t.rows.as_ref().unwrap()[0].cells.as_ref().unwrap()[3].as_json();
+    let mut users = String::new();
+    rk_api_meta::decode_json_string(raw, 0, &mut users).unwrap();
+    assert_eq!(users, names.join(", "));
+}
+
+#[test]
+fn service_table_preserves_selector_order_and_values_at_buffer_boundary() {
+    let mut svc = Service::default();
+    for len in [57, 58, 59, 63] {
+        let value = "x".repeat(len);
+        svc.spec.selector = Some([("z".into(), value.clone()), ("a".into(), "b".into())].into());
+        let t = rk_wire::table_for_object(&svc, &TableOptions::at(NOW)).unwrap();
+        let raw = t.rows.as_ref().unwrap()[0].cells.as_ref().unwrap()[6].as_json();
+        assert_eq!(raw, format!(r#""a=b,z={value}""#).as_bytes());
+    }
+}
+
+#[test]
+fn service_table_keeps_every_ingress_across_inline_boundary() {
+    use rk_api_core::LoadBalancerIngress;
+    let mut svc = Service::default();
+    svc.spec.type_ = "LoadBalancer".into();
+    for n in [8, 9, 20] {
+        let hosts = (0..n)
+            .map(|i| format!("lb{i:02}.example.com"))
+            .collect::<Vec<_>>();
+        svc.status.load_balancer.ingress = hosts
+            .iter()
+            .rev()
+            .map(|host| LoadBalancerIngress {
+                hostname: host.clone(),
+                ..Default::default()
+            })
+            .collect();
+        let t = rk_wire::table_for_object(&svc, &TableOptions::at(NOW)).unwrap();
+        let raw = t.rows.as_ref().unwrap()[0].cells.as_ref().unwrap()[3].as_json();
+        assert_eq!(raw, format!(r#""{}""#, hosts.join(",")).as_bytes());
+    }
 }

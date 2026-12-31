@@ -1175,6 +1175,9 @@ async fn pre_stop_three_budgets_keeps_hook_alive_through_stop_window_and_aborts_
     })
     .await;
 
+    // The kernel delivers TCP EOF on real time. Keep the paused clock
+    // from jumping to unrelated maintenance timers while it arrives.
+    crate::harness::wait_until_clock_held("preStop TCP EOF", || server.is_finished()).await;
     let (accepted_at, eof_at) = server.await.expect("server");
     let stop = h.ops_matching("stop app#0 grace=2s")[0].clone();
     let sigkill = h.ops_matching("sigkill ")[0].clone();

@@ -70,7 +70,33 @@ impl JsonPath {
         scratch: &mut QueryScratch,
         out: &mut ScratchBuf,
     ) -> Result<(), QueryError> {
-        execute_parts(&self.parts, doc, doc.root(), scratch, out, 0)
+        self.eval_with_missing_keys(doc, scratch, out, true)
+    }
+
+    /// Evaluates the compiled template against `doc`, controlling whether missing keys fail.
+    ///
+    /// When `allow_missing_keys` is `false`, any field lookup whose non-empty input yields
+    /// zero matches returns a [`crate::QueryErrorKind::MissingKey`] error matching upstream
+    /// Kubernetes `client-go/util/jsonpath`.
+    ///
+    /// # Errors
+    /// Returns a cold [`QueryError`] when evaluation fails or a required key is missing.
+    pub fn eval_with_missing_keys(
+        &self,
+        doc: &DynDoc,
+        scratch: &mut QueryScratch,
+        out: &mut ScratchBuf,
+        allow_missing_keys: bool,
+    ) -> Result<(), QueryError> {
+        execute_parts(
+            &self.parts,
+            doc,
+            doc.root(),
+            scratch,
+            out,
+            0,
+            allow_missing_keys,
+        )
     }
 
     /// Evaluates the compiled expression starting at `from`, replacing `out` with selected nodes.
@@ -83,11 +109,34 @@ impl JsonPath {
         from: NodeId,
         out: &mut Vec<NodeId>,
     ) -> Result<(), QueryError> {
-        out.clear();
-        let mut scratch = QueryScratch::new();
-        self.collect_nodes(&self.parts, doc, from, &mut scratch, out, 0)
+        self.eval_nodes_with_missing_keys(doc, from, out, true)
     }
 
+    /// Evaluates the compiled expression starting at `from`, controlling whether missing keys fail.
+    ///
+    /// # Errors
+    /// Returns a cold [`QueryError`] when evaluation fails or a required key is missing.
+    pub fn eval_nodes_with_missing_keys(
+        &self,
+        doc: &DynDoc,
+        from: NodeId,
+        out: &mut Vec<NodeId>,
+        allow_missing_keys: bool,
+    ) -> Result<(), QueryError> {
+        out.clear();
+        let mut scratch = QueryScratch::new();
+        self.collect_nodes(
+            &self.parts,
+            doc,
+            from,
+            &mut scratch,
+            out,
+            0,
+            allow_missing_keys,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn collect_nodes(
         &self,
         parts: &[Part],
@@ -96,23 +145,42 @@ impl JsonPath {
         scratch: &mut QueryScratch,
         out: &mut Vec<NodeId>,
         depth: usize,
+        allow_missing_keys: bool,
     ) -> Result<(), QueryError> {
         for part in parts {
             match part {
                 Part::Literal(_) => {}
                 Part::Expr(path) => {
-                    path.eval_from(doc, from, scratch, depth)?;
+                    path.eval_from_with_missing_keys(
+                        doc,
+                        from,
+                        scratch,
+                        depth,
+                        allow_missing_keys,
+                    )?;
                     let slot = scratch.slot_mut(depth)?;
                     out.extend_from_slice(&slot.current);
                 }
                 Part::Range { source, body } => {
-                    source.eval_from(doc, from, scratch, depth)?;
+                    source.eval_from_with_missing_keys(
+                        doc,
+                        from,
+                        scratch,
+                        depth,
+                        allow_missing_keys,
+                    )?;
                     let source_nodes = scratch.take_current(depth)?;
                     let mut outcome: Result<(), QueryError> = Ok(());
                     for &item in &source_nodes {
-                        if let Err(error) =
-                            self.collect_nodes(body, doc, item, scratch, out, depth + 1)
-                        {
+                        if let Err(error) = self.collect_nodes(
+                            body,
+                            doc,
+                            item,
+                            scratch,
+                            out,
+                            depth + 1,
+                            allow_missing_keys,
+                        ) {
                             outcome = Err(error);
                             break;
                         }

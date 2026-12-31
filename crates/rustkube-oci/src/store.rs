@@ -81,10 +81,17 @@ pub struct PulledImage {
 
 impl PulledImage {
     /// Returns unpacked layer directories in Linux `overlayfs` `lowerdir` order
-    /// (topmost layer first, base layer last).
+    /// (topmost first). Repeated content digests share a directory. OverlayFS
+    /// rejects a repeated lowerdir, and the topmost copy shadows all others.
     #[must_use]
     pub fn overlay_lower_dirs(&self) -> Vec<PathBuf> {
-        self.layer_dirs.iter().rev().cloned().collect()
+        let mut dirs = Vec::with_capacity(self.layer_dirs.len());
+        for path in self.layer_dirs.iter().rev() {
+            if !dirs.contains(path) {
+                dirs.push(path.clone());
+            }
+        }
+        dirs
     }
 }
 
@@ -1893,6 +1900,24 @@ fn make_tree_writable_best_effort(root: &Path) {
 #[cfg(test)]
 mod load_tests {
     use super::*;
+
+    #[test]
+    fn overlay_lower_dirs_preserve_topmost_repeated_layer() {
+        let image = PulledImage {
+            reference: ImageReference::parse("registry.local/app:1.0").unwrap(),
+            manifest_digest: Digest::sha256(b"manifest"),
+            config_digest: Digest::sha256(b"config"),
+            config: serde_json::from_str(r#"{"rootfs":{"type":"layers","diff_ids":[]}}"#).unwrap(),
+            layer_dirs: ["base", "repeat", "middle", "repeat", "top"]
+                .map(PathBuf::from)
+                .to_vec(),
+        };
+        assert_eq!(
+            image.overlay_lower_dirs(),
+            ["top", "repeat", "middle", "base"].map(PathBuf::from)
+        );
+        assert_eq!(image.layer_dirs.len(), 5);
+    }
 
     #[test]
     fn load_image_reads_persisted_record_and_fails_closed_on_missing_layers() {

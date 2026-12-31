@@ -600,7 +600,7 @@ pub fn validate_generic_object_meta_update(
         (&new.creation_timestamp, &old.creation_timestamp),
         path,
         "creationTimestamp",
-        || BadValue::GoSyntax(new.creation_timestamp.to_string()),
+        || BadValue::from(&new.creation_timestamp),
     );
     immutable_child(
         &mut errs,
@@ -610,7 +610,7 @@ pub fn validate_generic_object_meta_update(
         || {
             new.deletion_timestamp
                 .as_ref()
-                .map_or(BadValue::Null, |t| BadValue::GoSyntax(t.to_string()))
+                .map_or(BadValue::Null, BadValue::from)
         },
     );
     immutable_child(
@@ -843,6 +843,33 @@ mod tests {
         assert_eq!(
             e.iter().next().map(FieldError::body).as_deref(),
             Some(r#"Invalid value: "b": field is immutable"#)
+        );
+    }
+
+    #[test]
+    fn object_meta_update_renders_immutable_times_as_json() {
+        let path = FieldPath::new("metadata");
+        let mut old = meta("a", "default");
+        old.resource_version = "1".into();
+        let mut new = old.clone();
+        new.creation_timestamp = crate::Time::from_unix(1, 123_456_789);
+        new.deletion_timestamp = Some(crate::Time::from_unix(2, 0));
+        let bodies = |a: &ObjectMeta, b: &ObjectMeta| {
+            validate_object_meta_update(a, b, &path)
+                .iter()
+                .map(FieldError::body)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            bodies(&new, &old),
+            [
+                r#"Invalid value: "1970-01-01T00:00:01Z": field is immutable"#,
+                r#"Invalid value: "1970-01-01T00:00:02Z": field is immutable"#,
+            ]
+        );
+        assert_eq!(
+            bodies(&old, &new),
+            ["Invalid value: null: field is immutable"; 2]
         );
     }
 

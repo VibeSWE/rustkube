@@ -2148,7 +2148,7 @@ async fn report_unfiltered_pods<E: KubeletEnv>(sh: &Shared<E>, node_uid: &str) {
 }
 
 /// Watches this node's `v1/Node` (`fieldSelector=metadata.name=<node>`) so deletions
-/// or external extended-resource `capacity` updates wake `node_status_loop` immediately.
+/// or external changes to readiness or extended resources wake `node_status_loop`.
 async fn node_watch_loop<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
     initial_rv: String,
@@ -2194,7 +2194,14 @@ async fn node_watch_loop<E: KubeletEnv>(
                         let devs = lock(&device_resource_names);
                         crate::node::has_unsynced_extended_resources(&n.0.status, &devs)
                     };
-                    if needs_sync {
+                    // A renewed lease does not clear the controller's Unknown
+                    // condition. Recheck local health instead of waiting for
+                    // the periodic report when our cached inputs are unchanged.
+                    if needs_sync
+                        || n.0.status.conditions.iter().any(|condition| {
+                            condition.type_ == "Ready" && condition.status == "Unknown"
+                        })
+                    {
                         node_deleted.store(true, Ordering::Release);
                         node_deleted_notify.notify_one();
                     }

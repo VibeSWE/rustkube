@@ -47,11 +47,12 @@ pub fn is_known_system_priority_class(
     Ok(())
 }
 
-/// `ValidatePreemptionPolicy`.
+/// `ValidatePreemptionPolicy`: an empty policy is `Required`, an unknown one
+/// `NotSupported`.
 #[must_use]
 pub fn validate_preemption_policy(policy: Option<&str>, path: &FieldPath) -> ErrorList {
     match policy {
-        None => FieldError::required(path, "").into(),
+        None | Some("") => FieldError::required(path, "").into(),
         Some(PREEMPT_LOWER_PRIORITY | PREEMPT_NEVER) => ErrorList::new(),
         Some(p) => {
             FieldError::not_supported(path, p, &[PREEMPT_LOWER_PRIORITY, PREEMPT_NEVER]).into()
@@ -141,6 +142,33 @@ mod tests {
         let mut bad = pc("p", 1);
         bad.preemption_policy = Some("Sometimes".to_owned());
         assert_eq!(validate_priority_class(&bad).len(), 1);
+    }
+
+    /// Upstream tells an explicit `""` (`Required`) from an unknown policy
+    /// (`NotSupported`), and skips the check when the field is absent.
+    #[test]
+    fn preemption_policy_errors_match_upstream() {
+        let errors = |policy: Option<&str>| -> Vec<String> {
+            let mut p = pc("p", 1);
+            p.preemption_policy = policy.map(str::to_owned);
+            // Defaulting runs first and only fills an absent policy.
+            crate::defaults::apply_defaults_priority_class(&mut p);
+            validate_priority_class(&p)
+                .iter()
+                .map(|e| format!("{}: {}", e.field, e.body()))
+                .collect()
+        };
+        for valid in [None, Some(PREEMPT_LOWER_PRIORITY), Some(PREEMPT_NEVER)] {
+            assert!(errors(valid).is_empty(), "{valid:?}");
+        }
+        assert!(validate_priority_class(&pc("p", 1)).is_empty());
+        assert_eq!(errors(Some("")), ["preemptionPolicy: Required value"]);
+        assert_eq!(
+            errors(Some("Sometimes")),
+            [
+                "preemptionPolicy: Unsupported value: \"Sometimes\": supported values: \"PreemptLowerPriority\", \"Never\""
+            ]
+        );
     }
 
     #[test]

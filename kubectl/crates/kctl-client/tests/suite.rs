@@ -817,7 +817,7 @@ async fn protobuf_negotiation_chunked_envelope_and_crd_406_fallback() {
             }
             return MockResponse::json(
                 200,
-                "{\"apiVersion\":\"meta.k8s.io/v1\",\"kind\":\"Table\",\"metadata\":{\"resourceVersion\":\"7\"},\"columnDefinitions\":[{\"name\":\"Name\",\"type\":\"string\",\"format\":\"name\",\"description\":\"Name\",\"priority\":0}],\"rows\":[{\"cells\":[\"w1\"],\"object\":{\"apiVersion\":\"example.com/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"resourceVersion\":\"7\"}}}]}",
+                "{\"apiVersion\":\"meta.k8s.io/v1beta1\",\"kind\":\"Table\",\"metadata\":{\"resourceVersion\":\"7\"},\"columnDefinitions\":[{\"name\":\"Name\",\"type\":\"string\",\"format\":\"name\",\"description\":\"Name\",\"priority\":0}],\"rows\":[{\"cells\":[\"w1\"],\"object\":{\"apiVersion\":\"example.com/v1\",\"kind\":\"Widget\",\"metadata\":{\"name\":\"w1\",\"resourceVersion\":\"7\"}}}]}",
             );
         }
         MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
@@ -1754,6 +1754,179 @@ async fn list_include_object_emits_query_parameter() {
         list_request.uri,
         "/api/v1/namespaces/demo/pods?includeObject=Object"
     );
+}
+
+#[tokio::test]
+async fn list_zero_limit_omits_query_and_continue_clears_resource_version() {
+    let server = TestServer::start(|req| {
+        if req.method == Method::GET && req.uri.starts_with("/api/v1/namespaces/demo/pods") {
+            if req.uri.contains("continue=page2") {
+                return MockResponse::json(
+                    200,
+                    "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"11\"},\"items\":[{\"metadata\":{\"name\":\"p2\"}}]}",
+                );
+            }
+            if req.uri.contains("resourceVersion=10") {
+                return MockResponse::json(
+                    200,
+                    "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{\"resourceVersion\":\"10\",\"continue\":\"page2\"},\"items\":[{\"metadata\":{\"name\":\"p1\"}}]}",
+                );
+            }
+            return MockResponse::json(
+                200,
+                "{\"apiVersion\":\"v1\",\"kind\":\"PodList\",\"metadata\":{},\"items\":[]}",
+            );
+        }
+        MockResponse::json(404, status_body(404, "NotFound", "unmatched mock route"))
+    })
+    .await;
+    let client = test_client(&server.base_url);
+
+    client
+        .list(
+            &Gvr::core("pods"),
+            Some("demo"),
+            &ListOptions {
+                limit: Some(0),
+                chunk_size: Some(500),
+                ..ListOptions::default()
+            },
+        )
+        .await
+        .expect("list with limit=0");
+    client
+        .list(
+            &Gvr::core("pods"),
+            Some("demo"),
+            &ListOptions {
+                chunk_size: Some(0),
+                ..ListOptions::default()
+            },
+        )
+        .await
+        .expect("list with chunk_size=0");
+    client
+        .list(
+            &Gvr::core("pods"),
+            Some("demo"),
+            &ListOptions {
+                limit: Some(2),
+                continue_token: Some("stale".to_owned()),
+                watch: true,
+                ..ListOptions::default()
+            },
+        )
+        .await
+        .expect("watch list omits limit/continue");
+
+    let items = client
+        .list_all_pages(
+            &Gvr::core("pods"),
+            Some("demo"),
+            &ListOptions {
+                limit: Some(1),
+                resource_version: Some("10".to_owned()),
+                resource_version_match: Some("NotOlderThan".to_owned()),
+                ..ListOptions::default()
+            },
+        )
+        .await
+        .expect("paginated list clears resourceVersion on continue");
+    assert_eq!(items.len(), 2);
+
+    let uris: Vec<String> = server
+        .requests_matching("GET", "/api/v1/namespaces/demo/pods")
+        .into_iter()
+        .map(|req| req.uri)
+        .collect();
+    assert_eq!(
+        uris,
+        vec![
+            "/api/v1/namespaces/demo/pods",
+            "/api/v1/namespaces/demo/pods",
+            "/api/v1/namespaces/demo/pods?watch=true",
+            "/api/v1/namespaces/demo/pods?limit=1&resourceVersion=10&resourceVersionMatch=NotOlderThan",
+            "/api/v1/namespaces/demo/pods?continue=page2&limit=1",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn list_all_pages_with_meta_tracks_consistent_and_diverging_resource_versions() {
+    let server = TestServer::start(|req| {
+        if req.method != Method::GET {
+            return MockResponse::json(405, status_body(405, "MethodNotAllowed", "unexpected"));
+        }
+        match req.uri.as_str() {
+            "/api/v1/namespaces/single/pods" => MockResponse::json(
+                200,
+                r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"42"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-a"}}]}"#,
+            ),
+            "/api/v1/namespaces/same/pods?limit=1" | "/api/v1/namespaces/diff/pods?limit=1" => {
+                MockResponse::json(
+                    200,
+                    r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"42","continue":"tok1"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-a"}}]}"#,
+                )
+            }
+            "/api/v1/namespaces/same/pods?continue=tok1&limit=1" => MockResponse::json(
+                200,
+                r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"42"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-b"}}]}"#,
+            ),
+            "/api/v1/namespaces/diff/pods?continue=tok1&limit=1" => MockResponse::json(
+                200,
+                r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"43"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"pod-b"}}]}"#,
+            ),
+            "/api/v1/namespaces/empty/pods" => MockResponse::json(
+                200,
+                r#"{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":""},"items":[]}"#,
+            ),
+            _ => MockResponse::json(404, status_body(404, "NotFound", &req.uri)),
+        }
+    })
+    .await;
+    let client = test_client(&server.base_url);
+
+    let single = client
+        .list_all_pages_with_meta(&Gvr::core("pods"), Some("single"), &ListOptions::default())
+        .await
+        .expect("single-page list");
+    assert_eq!(single.items.len(), 1);
+    assert_eq!(single.resource_version.as_deref(), Some("42"));
+
+    let paged_same = client
+        .list_all_pages_with_meta(
+            &Gvr::core("pods"),
+            Some("same"),
+            &ListOptions {
+                limit: Some(1),
+                ..ListOptions::default()
+            },
+        )
+        .await
+        .expect("paginated list with consistent rv");
+    assert_eq!(paged_same.items.len(), 2);
+    assert_eq!(paged_same.resource_version.as_deref(), Some("42"));
+
+    let paged_diff = client
+        .list_all_pages_with_meta(
+            &Gvr::core("pods"),
+            Some("diff"),
+            &ListOptions {
+                limit: Some(1),
+                ..ListOptions::default()
+            },
+        )
+        .await
+        .expect("paginated list with diverging rv");
+    assert_eq!(paged_diff.items.len(), 2);
+    assert_eq!(paged_diff.resource_version, None);
+
+    let empty = client
+        .list_all_pages_with_meta(&Gvr::core("pods"), Some("empty"), &ListOptions::default())
+        .await
+        .expect("empty rv list");
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.resource_version, None);
 }
 
 #[tokio::test]

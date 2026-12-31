@@ -787,9 +787,24 @@ impl Rt {
             return true;
         };
         let outcome = exitinfo::query_exit(&l.pidfd);
-        let passed = since.elapsed() >= support.pending_deadline();
-        let (status, via) = match exitinfo::resolve_exit(support, outcome, l.anchor_status, passed)
-        {
+        let waited = since.elapsed();
+        let mut resolution = exitinfo::resolve_exit(support, outcome, l.anchor_status, waited);
+        if resolution == ExitResolution::Unknown {
+            // `waited` includes time this loop was stalled (a slow launch, blocked I/O):
+            // the `Reaped` note may be queued unread. A closed link settles nothing: the
+            // event loop exits on it and the anchor replays the status to the next rt.
+            if !self.anchor_ready() {
+                return false;
+            }
+            let Some(l) = self.slot_mut(i) else {
+                return true;
+            };
+            resolution = exitinfo::resolve_exit(support, outcome, l.anchor_status, waited);
+        }
+        let Some(l) = self.slot_mut(i) else {
+            return true;
+        };
+        let (status, via) = match resolution {
             ExitResolution::Retry => return false,
             ExitResolution::Resolved { status, source } => (status, pleg::via_of(source)),
             ExitResolution::Unknown => (
@@ -853,16 +868,17 @@ impl Rt {
         true
     }
 
-    /// Blocks (bounded: the pending deadline plus one anchor timeout) until slot `i`'s
+    /// Blocks (bounded: the `Reaped` deadline plus one anchor timeout) until slot `i`'s
     /// exit resolves, picking up `Reaped` notes from the anchor meanwhile. An exit that
-    /// still cannot be journaled stays `Pending` for the event loop to retry.
+    /// still cannot be journaled, or whose anchor link broke, stays `Pending` for the
+    /// event loop.
     pub(crate) fn resolve_blocking(&mut self, i: usize) {
-        let deadline = Instant::now() + self.support.pending_deadline() + rt::ANCHOR_TIMEOUT;
+        let deadline = Instant::now() + exitinfo::REAPED_NOTE_DEADLINE + rt::ANCHOR_TIMEOUT;
         while !self.try_resolve(i) && Instant::now() < deadline {
-            if let Ok((m, _)) = self.anchor_recv(rt::PENDING_TICK) {
-                if m.op == Op::Reaped {
-                    self.note_reaped(&m);
-                }
+            match self.anchor_recv(rt::PENDING_TICK) {
+                Ok((m, _)) if m.op == Op::Reaped => self.note_reaped(&m),
+                Err(e) if e.kind() != io::ErrorKind::TimedOut => return,
+                _ => {}
             }
         }
     }
@@ -2587,6 +2603,10 @@ fn reap_launcher(
     }
     child.wait().ok()
 }
+
+#[cfg(test)]
+#[path = "supervise_exit_tests.rs"]
+mod exit_tests;
 
 #[cfg(test)]
 mod tests {

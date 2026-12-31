@@ -586,10 +586,10 @@ pub(crate) fn write_key(out: &mut Vec<u8>, name: &str, first: &mut bool) {
     out.extend_from_slice(b"\":");
 }
 
-struct FieldWriter<'w, 'o> {
-    w: &'w mut JsonWriter<'o>,
-    schema: Schema,
-    first: &'w mut bool,
+pub(crate) struct FieldWriter<'w, 'o> {
+    pub(crate) w: &'w mut JsonWriter<'o>,
+    pub(crate) schema: Schema,
+    pub(crate) first: &'w mut bool,
 }
 
 impl FieldVisitor for FieldWriter<'_, '_> {

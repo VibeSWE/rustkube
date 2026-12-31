@@ -290,6 +290,7 @@ const DRIVERS: &str = "/apis/storage.k8s.io/v1/csidrivers";
 const CAPS: &str = "/apis/storage.k8s.io/v1/namespaces/default/csistoragecapacities";
 const VACS: &str = "/apis/storage.k8s.io/v1/volumeattributesclasses";
 const JOBS: &str = "/apis/batch/v1/namespaces/default/jobs";
+const CRONJOBS: &str = "/apis/batch/v1/namespaces/default/cronjobs";
 const PODS: &str = "/api/v1/namespaces/default/pods";
 const PVCS: &str = "/api/v1/namespaces/default/persistentvolumeclaims";
 const PVS: &str = "/api/v1/persistentvolumes";
@@ -1107,6 +1108,46 @@ fn f13_node_restriction_uses_stored_csi_driver_token_audiences() {
     }
 }
 
+/// A `ResourceQuota` whose request exceeds its limit warns on create (also as
+/// a dry run) but not on update or a `/status` update, as upstream does.
+#[test]
+fn resource_quota_request_over_limit_warns_only_on_create() {
+    const QUOTAS: &str = "/api/v1/namespaces/default/resourcequotas";
+    let a = api();
+    seed_default_ns(&a);
+    let quota = |name: &str, request: &str| {
+        json!({
+            "apiVersion": "v1",
+            "kind": "ResourceQuota",
+            "metadata": {"name": name},
+            "spec": {"hard": {"requests.cpu": request, "limits.cpu": "1"}},
+        })
+    };
+    let want = ["ResourceQuota requests.cpu (2) should be less than limits.cpu (1)"];
+
+    let dry_run = format!("{QUOTAS}?dryRun=All");
+    let (c, o, w) = req_w(&a, Method::Post, &dry_run, quota("over", "2"));
+    assert_eq!(c, 201, "{o}");
+    assert_eq!(w, want);
+
+    let (c, mut over, w) = req_w(&a, Method::Post, QUOTAS, quota("over", "2"));
+    assert_eq!(c, 201, "{over}");
+    assert_eq!(w, want);
+
+    let (c, o, w) = req_w(&a, Method::Post, QUOTAS, quota("within", "1"));
+    assert_eq!(c, 201, "{o}");
+    assert!(w.is_empty(), "{w:?}");
+
+    over["spec"]["hard"]["requests.cpu"] = json!("3");
+    let (c, over, w) = req_w(&a, Method::Put, &format!("{QUOTAS}/over"), over);
+    assert_eq!(c, 200, "{over}");
+    assert!(w.is_empty(), "{w:?}");
+
+    let (c, o, w) = req_w(&a, Method::Put, &format!("{QUOTAS}/over/status"), over);
+    assert_eq!(c, 200, "{o}");
+    assert!(w.is_empty(), "{w:?}");
+}
+
 // ---------------------------------------------------------------------------
 // Finding 14: Strategy warnings in write responses (create & update)
 // ---------------------------------------------------------------------------
@@ -1169,6 +1210,40 @@ fn f14_strategy_warnings_emitted_in_write_responses() {
             .any(|s| s.contains("metadata.name: this is used in Pod names and hostnames")),
         "{w:?}"
     );
+
+    // 2b. Dotted CronJob name warns on create; its job template warns on
+    // create and on a spec change, not on a metadata-only update.
+    let template_warning = "spec.jobTemplate.spec.template.spec.nodeSelector[beta.kubernetes.io/os]: deprecated since v1.14";
+    let mut job_spec = minimal_job("unused")["spec"].clone();
+    job_spec["template"]["spec"]["nodeSelector"] = json!({"beta.kubernetes.io/os": "linux"});
+    let (c, mut cj, w) = req_w(
+        &a,
+        Method::Post,
+        CRONJOBS,
+        json!({
+            "apiVersion": "batch/v1",
+            "kind": "CronJob",
+            "metadata": {"name": "my.dotted.cron"},
+            "spec": {"schedule": "0 * * * *", "jobTemplate": {"spec": job_spec}},
+        }),
+    );
+    assert_eq!(c, 201, "{cj}");
+    assert!(
+        w.iter()
+            .any(|s| s.contains("metadata.name: this is used in Pod names and hostnames")),
+        "{w:?}"
+    );
+    assert!(w.iter().any(|s| s.contains(template_warning)), "{w:?}");
+    cj["metadata"]["labels"] = json!({"x": "y"});
+    let cj_path = format!("{CRONJOBS}/my.dotted.cron");
+    let (c, mut cj, w) = req_w(&a, Method::Put, &cj_path, cj);
+    assert_eq!(c, 200, "{cj}");
+    assert!(w.is_empty(), "unchanged spec must not warn: {w:?}");
+    cj["spec"]["schedule"] = json!("5 * * * *");
+    let (c, cj, w) = req_w(&a, Method::Put, &cj_path, cj);
+    assert_eq!(c, 200, "{cj}");
+    assert_eq!(cj["metadata"]["generation"], 2);
+    assert!(w.iter().any(|s| s.contains(template_warning)), "{w:?}");
 
     // 3. StorageClass deprecated topology label warns on create and update.
     let (c, mut sc, w) = req_w(

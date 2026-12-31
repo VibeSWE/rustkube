@@ -16,6 +16,8 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 import compare  # noqa: E402
+import focused  # noqa: E402
+import local_ssd  # noqa: E402
 import plan  # noqa: E402
 
 LIST = os.path.join(REPO, "tools", "e2e-disruptive", "upstream-e2e-v1.38.0-list-tests.txt")
@@ -25,6 +27,46 @@ WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-extended.yml")
 def matches(rx, name, description="Kubernetes e2e suite"):
     """Ginkgo matches --focus against '<suite description> <spec text>'."""
     return re.search(rx, f"{description} {name}") is not None
+
+
+class ConntrackGuestTest(unittest.TestCase):
+    def test_existing_images_and_symlinks_are_never_overwritten(self):
+        import subprocess
+        script = os.path.join(HERE, "conntrack-guest.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "base")
+            with open(source, "wb") as f:
+                f.write(b"unchanged")
+            for name in ("disk.qcow2", "kernel", "ramfs"):
+                path = os.path.join(tmp, name)
+                for target in (source, source + ".missing"):
+                    os.symlink(target, path)
+                    result = subprocess.run(["bash", script, source], cwd=tmp)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(os.readlink(path), target)
+                    os.unlink(path)
+            with open(source, "rb") as f:
+                self.assertEqual(f.read(), b"unchanged")
+            self.assertEqual(os.listdir(tmp), ["base"])
+
+
+class LocalSsdTest(unittest.TestCase):
+    def test_binds_only_unique_mounted_filesystems(self):
+        def disk(i, node):
+            fs = f"12345678-1234-1234-1234-{i:012d}"
+            return dict(uuid=fs, type="disk", serial=f"rk-local-{i}", rota=False,
+                        fstype="ext4", mountpoints=[f"/mnt/rk-local/{node}/{fs}"])
+        a, b = disk(1, "rkA"), disk(2, "rkB")
+        result = local_ssd.bindings(["rkB", "rkA"], [a, b])
+        self.assertEqual(result["rkA"], "Bind=" + a["mountpoints"][0] +
+                         ":/mnt/disks/by-uuid/google-local-ssds-scsi-fs/" + a["uuid"])
+        for changes in (dict(rota=True), dict(mountpoints=["/"]), dict(uuid=""),
+                        dict(serial="rk-local-1"), dict(type="part"), dict(fstype="swap"),
+                        dict(uuid=a["uuid"], mountpoints=["/mnt/rk-local/rkB/" + a["uuid"]])):
+            with self.assertRaises(ValueError):
+                local_ssd.bindings(["rkA", "rkB"], [a, {**b, **changes}])
+        with self.assertRaises(ValueError):
+            local_ssd.bindings(["rkA", "rkA"], [a])
 
 
 class ClassifyTest(unittest.TestCase):
@@ -250,6 +292,22 @@ def junit(path, cases):
 
 
 class CompareTest(unittest.TestCase):
+    def test_skip_parity_requires_evidence_and_never_counts_a_pass(self):
+        name = "[sig-network] example"
+        cases = [(name, "skip")]
+        for up, expected in [(cases, 0), ([], 1), ([(name, "pass")], 1)]:
+            rc, counts, _ = self.run_one([name], cases, up, "--fail-on-unmatched-skip")
+            self.assertEqual((rc, counts["unmatched_skips"]), (expected, expected))
+            self.assertNotIn("both-pass", counts["buckets"])
+        self.assertFalse(compare.shared_skip(name, "", ""))
+        self.assertFalse(compare.shared_skip(name, "unspecified", "unspecified"))
+        self.assertFalse(compare.shared_skip(name, "requires zones", "requires CSI"))
+        prefix = "expected SelfSubjectReview API group/version, got []v1.APIGroup{"
+        auth = "[sig-auth] SelfSubjectReview testing SSR in different API groups authentication/v1beta1"
+        self.assertTrue(compare.shared_skip(auth, prefix + "a}", prefix + "b}"))
+        self.assertFalse(compare.shared_skip(name, prefix + "a}", prefix + "b}"))
+        self.assertEqual(self.run_one([name], cases, cases, "--fail-on-incomplete")[0], 1)
+
     def test_buckets(self):
         b = compare.bucket
         self.assertEqual(b("fail", "pass"), "gap")
@@ -322,6 +380,17 @@ class CompareTest(unittest.TestCase):
         n, ran = "[sig-node] [DRA] x [KubeletMinVersion:1.34]", "[sig-node] [DRA] x [KubeletMinVersion:1.34] [kubelet: [>=1.34]]"
         rc, c, _ = self.run_one([n], [(ran.replace(">", "&gt;"), "fail")], [(ran.replace(">", "&gt;"), "pass")])
         self.assertEqual((rc, c["buckets"], c["unmatched"]), (0, {"gap": 1}, 0))
+
+    def test_retry_cannot_erase_a_failure(self):
+        n = "[sig-node] transient"
+        with tempfile.TemporaryDirectory() as retry:
+            junit(os.path.join(retry, "junit_01.xml"), [(n, "pass")])
+            for status in ("skip", "fail", "pass", "missing"):
+                cases = [] if status == "missing" else [(n, status)]
+                rc, counts, _ = self.run_one([n], cases, [(n, "pass")],
+                                              "--retry", retry, "--fail-on-incomplete")
+                self.assertEqual(rc, int(status != "pass"))
+                self.assertEqual(counts["buckets"].get("both-pass", 0), int(status == "pass"))
 
     def test_fail_on_gap(self):
         x, y = "[sig-a] x", "[sig-a] y"
@@ -573,12 +642,38 @@ class PinsTest(unittest.TestCase):
     def test_workflow_wires_the_tools(self):
         with open(WORKFLOW) as f:
             wf = f.read()
+        self.assertIn('extra+=(--fail-on-incomplete --fail-on-regression)', wf)
+        self.assertIn('if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap)', wf)
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
                        "tools/e2e-extended/run-upstream-kind.sh", "tools/e2e-extended/run-upstream-host.sh",
                        "tools/e2e-extended/run-rustkube-host.sh", "tools/e2e-extended/iscsi-two-nodes.sh", "--verify-e2e", "nightly-2n.sh",
                        "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29",
                        "empty focus", 'RK_2N_LOCAL_CSI: "1"', 'RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"'):
             self.assertIn(needle, wf)
+
+
+class ExtendedFocusTest(unittest.TestCase):
+    def test_only_exact_success_counts(self):
+        name = "[sig-network] literal (a+b) [Privileged]"
+        passed = f'<testcase name="[It] {name}" status="passed"/>'
+        other = '<testcase name="[It] other" status="skipped"><skipped/></testcase>'
+
+        def verify(cases, exit_code=0, succeeded="true", reason=""):
+            report = ET.fromstring(
+                f'<testsuite><properties><property name="SuiteSucceeded" value="{succeeded}"/>'
+                f'<property name="SpecialSuiteFailureReason" value="{reason}"/></properties>'
+                f'{cases}</testsuite>')
+            focused.verify(name, report, f"EXIT={exit_code}\n")
+
+        verify(passed + other)
+        for cases in ["", other, passed * 2, passed.replace("passed", "skipped"),
+                      passed.replace("/>", "><skipped/></testcase>"),
+                      passed + passed.replace(name, "other"), passed + "<failure/>"]:
+            with self.subTest(cases=cases), self.assertRaises(ValueError):
+                verify(cases)
+        for kwargs in [dict(exit_code=1), dict(succeeded="false"), dict(reason="interrupted")]:
+            with self.assertRaises(ValueError):
+                verify(passed, **kwargs)
 
 
 if __name__ == "__main__":

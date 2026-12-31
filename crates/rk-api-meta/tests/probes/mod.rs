@@ -399,3 +399,15 @@ fn object_meta_validation_golden() {
         "object_meta_validation_golden digest = {h:#018x}"
     );
 }
+
+/// Identical large values must not build arbitrary-precision temporaries.
+#[test]
+fn quantity_equal_text_avoids_numeric_fallback_allocations() {
+    for input in ["100m", "256Mi", "1e40", "-1e40"] {
+        let request = rk_api_meta::Quantity::parse(input).unwrap();
+        let limit = request.clone();
+        let (count, order) = allocs_of(|| request.cmp(&limit));
+        assert_eq!(order, std::cmp::Ordering::Equal);
+        assert_eq!(count, 0, "{input}");
+    }
+}

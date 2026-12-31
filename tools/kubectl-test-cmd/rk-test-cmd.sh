@@ -38,8 +38,22 @@ chmod 0755 "$OUT/stub/make"
 SCRATCH=$(mktemp -d "${RUNNER_TEMP:-/tmp}/rk-test-cmd.XXXXXX")
 rc=0
 (
+  # Keep the previous shard's namespace and the user's context out of
+  # this cluster. The config directory must not contain the cert directory
+  # or kubectl will make certificate paths relative in config view.
+  client_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/kubectl-config.XXXXXX")
+  trap 'rm -rf -- "$client_dir"' EXIT
+  export KUBECONFIG="$client_dir/config"
+  # run_kubectl_help_tests changes LANG for each translation. Inherited
+  # locale overrides mask it, and logging.sh uses V in arithmetic.
+  unset LC_ALL LC_MESSAGES LANGUAGE
+  export LANG=C.UTF-8
+  [[ ${V:-0} =~ ^[0-9]+$ ]] || unset V
   cd "$W/k8s"
   export PATH="$OUT/stub:$PATH"
+  # D-CERTDIR copies only apiserver.crt. Keep it with this shard so a later
+  # upstream apiserver never sees a certificate without a matching key.
+  export TMPDIR="$SCRATCH"
   # hack/lib/test.sh runs `tput setaf` when sourced (under errexit): it fails without a terminal
   # type that has colours (CI has none, or "dumb").
   tput setaf 0 >/dev/null 2>&1 || export TERM=xterm
@@ -54,7 +68,7 @@ rc=0
   # D-SKEW: upstream runTests adds --match-server-version unless ALLOW_SKEW is set (both sides).
   export ALLOW_SKEW=true
   export RK_BIN="$BIN" RK_DATA="$SCRATCH/data" RK_HERE="$HERE"
-  exec bash "$HERE/rk-driver.sh"
+  bash "$HERE/rk-driver.sh"
 ) > "$OUT/test-cmd.log" 2>&1 || rc=$?
 echo "$rc" > "$OUT/exit"
 # The driver's EXIT trap kill -9s the server; make sure nothing outlives the shard.

@@ -194,6 +194,21 @@ def compare(planned, rk, up, baseline=None, deliberate=None):
     return rows, counts, regressions
 
 
+def skip_reason_key(name, reason):
+    """Ignore only the variable discovery dump following the SSR skip message."""
+    prefix = "expected SelfSubjectReview API group/version, got "
+    if (name.startswith("[sig-auth] SelfSubjectReview testing SSR in different API groups authentication/")
+            and reason.startswith(prefix + "[]v1.APIGroup{")):
+        return prefix.removesuffix(", got ")
+    return reason
+
+
+def shared_skip(name, rk_reason, up_reason):
+    if any(r in ("", "skipped", "unspecified") for r in (rk_reason, up_reason)):
+        return False
+    return skip_reason_key(name, rk_reason) == skip_reason_key(name, up_reason)
+
+
 def sig_of(name):
     m = _SIG.match(name)
     return m.group(1) if m else "other"
@@ -210,6 +225,8 @@ def render(rows, counts, regressions, meta, have_up, baseline_given, stray=(), d
     L.append("- RustKube: " + ", ".join(f"{k} {rk_c.get(k, 0)}" for k in STATES))
     if have_up:
         L.append(f"- {meta.get('up_label') or DEFAULT_UP_LABEL}: " + ", ".join(f"{k} {up_c.get(k, 0)}" for k in STATES))
+        if "matched_skips" in meta:
+            L.append(f"- RustKube skips with a matching upstream reason: {meta['matched_skips']} of {rk_c['skip']}")
     else:
         L.append("- Upstream baseline: not run (gaps below are RustKube failures without a diff)")
     if baseline_given:
@@ -258,6 +275,11 @@ def main(argv=None):
     ap.add_argument("--baseline", help="spec names RustKube passed before (one per line, # comments)")
     ap.add_argument("--fail-on-regression", action="store_true")
     ap.add_argument("--fail-on-gap", action="store_true")
+    ap.add_argument("--fail-on-unmatched-skip", action="store_true",
+                    help="require an explicit matching upstream reason for every RustKube skip")
+    ap.add_argument("--retry", help="separate targeted JUnit results, for diagnosis only")
+    ap.add_argument("--fail-on-incomplete", action="store_true",
+                    help="reject missing, skipped or failed RustKube specs, even without an upstream pass")
     ap.add_argument("--note", default="", help="one line placed under the heading (ref, sha, runner)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--title", default=DEFAULT_TITLE, help="summary heading (other suites reuse this diff)")
@@ -278,6 +300,22 @@ def main(argv=None):
     deliberate = by_design(a.rk, owners)
     rows, counts, regressions = compare(planned, rk, up, baseline, deliberate)
     os.makedirs(a.out, exist_ok=True)
+    incomplete = sorted(n for n in planned if rk.get(n) != "pass")
+    skipped = {n for n in planned if rk.get(n) == "skip"}
+    matched = {n for n in skipped if up.get(n) == "skip" and
+               shared_skip(n, rk_skips.get(n, ""), up_skips.get(n, ""))}
+    with open(os.path.join(a.out, "unmatched-skips.txt"), "w", encoding="utf-8") as f:
+        for name in sorted(skipped - matched):
+            print(name, file=f)
+    if a.retry:
+        if not junit_files(a.retry):
+            ap.error("--retry needs at least one junit_01.xml")
+        retry, _ = load_side(a.retry, owners)
+        # Keep the primary result and regression ratchet independent of retries.
+        with open(os.path.join(a.out, "retry.tsv"), "w", encoding="utf-8") as f:
+            f.write("primary\tretry\tspec\n")
+            for n in incomplete:
+                f.write(f"{rk.get(n, 'missing')}\t{retry.get(n, 'missing')}\t{n}\n")
     with open(os.path.join(a.out, "skip-reasons.tsv"), "w", encoding="utf-8") as f:
         f.write("bucket\tside\treason\tspec\n")
         for n, u, r, b in sorted(rows):
@@ -285,7 +323,7 @@ def main(argv=None):
                 if state == "skip":
                     f.write(f"{b}\t{side}\t{reasons.get(n, 'unspecified')}\t{n}\n")
     meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note,
-            "title": a.title, "up_label": a.up_label}
+            "title": a.title, "up_label": a.up_label, "matched_skips": len(matched)}
     with open(os.path.join(a.out, "summary.txt"), "w", encoding="utf-8") as f:
         f.write(render(rows, counts, regressions, meta, have_up, baseline is not None, stray, deliberate))
     with open(os.path.join(a.out, "results.tsv"), "w", encoding="utf-8") as f:
@@ -298,12 +336,16 @@ def main(argv=None):
         f.write("".join(n + "\n" for n in planned if rk.get(n) == "pass"))
     with open(os.path.join(a.out, "counts.json"), "w", encoding="utf-8") as f:
         json.dump({"buckets": dict(counts), "regressions": len(regressions), "planned": len(planned),
-                   "unmatched": len(stray), "upstream_run": have_up}, f, indent=1)
+                   "unmatched": len(stray), "upstream_run": have_up,
+                   "unmatched_skips": len(skipped - matched)}, f, indent=1)
         f.write("\n")
     print(f"planned={len(planned)} " + " ".join(f"{k}={v}" for k, v in sorted(counts.items()))
           + f" regressions={len(regressions)} unmatched={len(stray)}")
     if stray:
         print(f"::error::{len(stray)} specs ran under a name the plan lacks, first: {stray[0]}")
+        return 1
+    if a.fail_on_unmatched_skip and skipped - matched:
+        print(f"::error::{len(skipped - matched)} RustKube skips without a matching upstream reason")
         return 1
     if a.fail_on_gap:
         gaps = sum(counts.get(b, 0) for b in GAP_BUCKETS)
@@ -311,6 +353,9 @@ def main(argv=None):
         if gaps or no_upstream:
             print(f"::error::{gaps} gaps vs upstream, {no_upstream} specs without an upstream result")
             return 1
+    if a.fail_on_incomplete and (not planned or incomplete):
+        print(f"::error::{len(incomplete)} incomplete RustKube specs out of {len(planned)}")
+        return 1
     return 1 if (a.fail_on_regression and regressions) else 0
 
 

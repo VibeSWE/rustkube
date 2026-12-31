@@ -902,7 +902,6 @@ fn definition_renames_within(
     max_work: Option<usize>,
 ) -> (BTreeMap<String, String>, RenameWork) {
     let defs: Vec<(&str, &Value)> = src.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let referrers = reverse_refs(&defs);
     let sizes: Vec<usize> = defs.iter().map(|(_, v)| node_count(v)).collect();
     let total_nodes = sizes.iter().fold(0_usize, |t, &s| t.saturating_add(s));
     let mut work = RenameWork::new(max_work.unwrap_or_else(|| rename_work_budget(total_nodes)));
@@ -916,12 +915,17 @@ fn definition_renames_within(
                 .is_some_and(|e| json_eq_budgeted(e, v, &mut work) != Some(true))
         })
         .collect();
+    // Without a seed collision no reference can change. Skip building
+    // the reverse graph and allocating a worklist for compatible schemas.
+    if !collides.iter().any(|&collision| collision) {
+        return (BTreeMap::new(), work);
+    }
     let cx = RenameCtx {
         index,
         dst,
         src,
+        referrers: reverse_refs(&defs),
         defs,
-        referrers,
         sizes,
     };
     let renames = match settle_renames(&cx, &collides, &mut work) {
@@ -1016,6 +1020,11 @@ fn shared_name(
 ) -> Option<Option<String>> {
     if !work.charge(size) {
         return None;
+    }
+    // Keep the same work charge even when the index can rule out sharing
+    // without hashing the rewritten schema.
+    if cx.index.variants.is_empty() {
+        return Some(None);
     }
     let Some(cand) = cx.index.variant(split_suffix(k).0, fingerprint(v)) else {
         return Some(None);
@@ -1160,21 +1169,16 @@ impl Worklist {
 fn reverse_refs(defs: &[(&str, &Value)]) -> Vec<Vec<usize>> {
     let index: HashMap<&str, usize> = defs.iter().enumerate().map(|(i, (k, _))| (*k, i)).collect();
     let mut referrers: Vec<Vec<usize>> = vec![Vec::new(); defs.len()];
-    let mut targets: Vec<usize> = Vec::new();
     for (i, (_, v)) in defs.iter().enumerate() {
-        targets.clear();
         for_each_ref(v, &mut |name| {
-            if let Some(&t) = index.get(name) {
-                targets.push(t);
+            if let Some(r) = index.get(name).and_then(|&t| referrers.get_mut(t)) {
+                // Sources arrive in order. Even interleaved references to
+                // the same target only need to compare against its last edge.
+                if r.last() != Some(&i) {
+                    r.push(i);
+                }
             }
         });
-        targets.sort_unstable();
-        targets.dedup();
-        for &t in &targets {
-            if let Some(r) = referrers.get_mut(t) {
-                r.push(i);
-            }
-        }
     }
     referrers
 }
@@ -1690,6 +1694,15 @@ mod tests {
         let r = renames(&dst, &src);
         assert_eq!(r.get("Node").map(String::as_str), Some("Node_v2"));
         assert_eq!(r.get("Edge").map(String::as_str), Some("Edge_v2"));
+    }
+
+    #[test]
+    fn reverse_refs_deduplicate_interleaved_targets_per_source() {
+        let a = json!({"$ref": "#/definitions/A"});
+        let b = json!({"$ref": "#/definitions/B"});
+        let mixed = json!([a, b, a, {"$ref": "#/definitions/Other"}, b]);
+        let defs = [("A", &mixed), ("B", &a), ("C", &mixed)];
+        assert_eq!(reverse_refs(&defs), vec![vec![0, 1, 2], vec![0, 2], vec![]]);
     }
 
     /// Definitions `com.example.W000` (a leaf with property `leaf`) …

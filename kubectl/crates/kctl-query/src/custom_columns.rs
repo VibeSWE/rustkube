@@ -29,13 +29,27 @@ impl CustomColumns {
         Self::build(&segments)
     }
 
-    /// Compiles a custom-columns template file, ignoring `#` comments and blank lines.
+    /// Compiles a two-line kubectl template or a list of `HEADER:path` entries.
+    /// The latter also permits comments and blank lines.
     ///
     /// # Errors
     /// Returns a cold [`QueryError`] when a column is malformed or its path cannot compile.
     pub fn parse_file(content: &str) -> Result<Self, QueryError> {
-        let segments = split_segments(content, true);
+        let template = file_template(content)?;
+        let segments = split_segments(&template, true);
         Self::build(&segments)
+    }
+
+    /// Validates a custom-columns template file and normalizes it into an equivalent inline
+    /// comma-separated `HEADER:JSONPATH` specification suitable for [`Self::parse`].
+    ///
+    /// # Errors
+    /// Returns a cold [`QueryError`] when a column is malformed or its path cannot compile.
+    pub fn parse_file_to_spec(content: &str) -> Result<String, QueryError> {
+        let template = file_template(content)?;
+        let segments = split_segments(&template, true);
+        let _ = Self::build(&segments)?;
+        Ok(segments.join(","))
     }
 
     fn build(segments: &[&str]) -> Result<Self, QueryError> {
@@ -269,6 +283,58 @@ fn push_segment<'a>(segments: &mut Vec<&'a str>, segment: &'a str) {
     if !trimmed.is_empty() {
         segments.push(trimmed);
     }
+}
+
+/// `NewCustomColumnsPrinterFromTemplate` uses two whitespace-separated
+/// rows. Keep support for the original inline format in template files.
+fn file_template(content: &str) -> Result<std::borrow::Cow<'_, str>, QueryError> {
+    let mut lines = content.lines();
+    let headers = lines.next().unwrap_or_default().trim();
+    if headers.is_empty() || headers.starts_with('#') || headers.contains(':') {
+        return Ok(std::borrow::Cow::Borrowed(content));
+    }
+    let fields = lines.next().ok_or_else(|| err_cold(
+        QueryErrorKind::InvalidColumns, 0, "invalid template, missing spec line. Expected format is one line of space separated headers, one line of space separated column specs."
+    ))?;
+    let header_count = headers.split_whitespace().count();
+    let field_count = fields.split_whitespace().count();
+    if header_count != field_count {
+        return Err(err_cold(
+            QueryErrorKind::InvalidColumns,
+            0,
+            format!(
+                "number of headers ({header_count}) and field specifications ({field_count}) don't match"
+            ),
+        ));
+    }
+    let mut inline = String::with_capacity(headers.len() + fields.len() + 1);
+    for (index, (header, field)) in headers
+        .split_whitespace()
+        .zip(fields.split_whitespace())
+        .enumerate()
+    {
+        if !inline.is_empty() {
+            inline.push(',');
+        }
+        inline.push_str(header);
+        inline.push(':');
+        let expr = field
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(field);
+        if expr.is_empty() || expr.contains(['{', '}']) {
+            return Err(err_cold(
+                QueryErrorKind::InvalidColumns,
+                index,
+                "unexpected path string, expected a 'name1.name2' or '.name1.name2' or '{name1.name2}' or '{.name1.name2}'",
+            ));
+        }
+        if !expr.starts_with('.') {
+            inline.push('.');
+        }
+        inline.push_str(expr);
+    }
+    Ok(std::borrow::Cow::Owned(inline))
 }
 
 fn split_segments(spec: &str, file_mode: bool) -> Vec<&str> {

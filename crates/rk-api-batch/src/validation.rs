@@ -9,8 +9,8 @@
 //! are fixed at their v1.38 defaults: `JobManagedBy` (GA),
 //! `MutablePodResourcesForSuspendedJobs` and
 //! `MutableSchedulingDirectivesForSuspendedJobs` (beta, on) and
-//! `WorkloadWithJob` (alpha, off: `spec.scheduling` is dropped by
-//! [`drop_disabled_fields`], so its validation is not reachable).
+//! `WorkloadWithJob` (alpha, off: [`drop_disabled_fields`] keeps
+//! `spec.scheduling` only on update of an object that already has it).
 //!
 //! Complex immutable values (`spec.template`, `spec.podFailurePolicy`) are
 //! reported without the `json.Marshal`ed bad value upstream prints.
@@ -45,6 +45,11 @@ use crate::defaults::{
 use crate::tz::Location;
 
 pub use rk_api_meta::validation::*;
+
+mod scheduling;
+use scheduling::{
+    validate_scheduling_and_delegation_annotations, validate_scheduling_and_scheduling_group,
+};
 
 /// `batch.LegacyControllerUidLabel`.
 pub const LEGACY_CONTROLLER_UID_LABEL: &str = "controller-uid";
@@ -410,7 +415,17 @@ pub fn validate_job(job: &Job) -> ErrorList {
         job,
         opts.require_prefixed_labels,
     ));
-    errs.append(validate_job_spec(&job.spec, &FieldPath::new("spec"), opts));
+    errs.append(validate_job_spec(
+        &job.spec,
+        None,
+        &FieldPath::new("spec"),
+        opts,
+    ));
+    errs.append(validate_scheduling_and_delegation_annotations(
+        (&job.metadata, &job.spec),
+        None,
+        &FieldPath::new("spec").child("scheduling"),
+    ));
     if !opts.workload_with_job && job.spec.scheduling.is_some() {
         errs.push(FieldError::forbidden(
             &FieldPath::new("spec").child("scheduling"),
@@ -447,6 +462,11 @@ pub fn validate_job_update(new: &Job, old: &Job) -> ErrorList {
         &FieldPath::new("spec"),
         opts,
     ));
+    errs.append(validate_scheduling_and_delegation_annotations(
+        (&new.metadata, &new.spec),
+        Some((&old.metadata, &old.spec)),
+        &FieldPath::new("spec").child("scheduling"),
+    ));
     errs.append(delegation_immutable(&new.metadata, &old.metadata));
     errs.append(validate_name_allows_completions(new));
     errs
@@ -462,9 +482,14 @@ fn selector_mismatch(sel: Option<&LabelSelector>, labels: &BTreeMap<String, Stri
     }
 }
 
-/// `ValidateJobSpec`.
-fn validate_job_spec(spec: &JobSpec, path: &FieldPath, opts: JobValidationOptions) -> ErrorList {
-    let mut errs = validate_job_spec_inner(spec, path, opts.pod);
+/// `ValidateJobSpec` (`old` is `None` on create).
+fn validate_job_spec(
+    spec: &JobSpec,
+    old: Option<&JobSpec>,
+    path: &FieldPath,
+    opts: JobValidationOptions,
+) -> ErrorList {
+    let mut errs = validate_job_spec_inner(spec, old, path, opts.pod);
     let sel = spec.selector.as_deref();
     if sel.is_none() {
         errs.push(FieldError::required(&path.child("selector"), ""));
@@ -494,6 +519,7 @@ fn validate_job_spec(spec: &JobSpec, path: &FieldPath, opts: JobValidationOption
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn validate_job_spec_inner(
     spec: &JobSpec,
+    old: Option<&JobSpec>,
     path: &FieldPath,
     opts: PodValidationOptions,
 ) -> ErrorList {
@@ -656,8 +682,10 @@ fn validate_job_spec_inner(
         spec,
         &path.child("podReplacementPolicy"),
     ));
-    errs.append(validate_gang_min_count(spec, &path.child("scheduling")));
-    errs.append(validate_job_scheduling(spec, &path.child("scheduling")));
+    let sp = path.child("scheduling");
+    errs.append(validate_gang_min_count(spec, &sp));
+    errs.append(validate_scheduling_and_scheduling_group(spec, old, &sp));
+    errs.append(validate_job_scheduling(spec, old, &sp));
     let tp = path.child("template");
     errs.append(validate_pod_template_spec_with_options(
         &spec.template,
@@ -1051,20 +1079,22 @@ fn validate_gang_min_count(spec: &JobSpec, path: &FieldPath) -> ErrorList {
 }
 
 /// `validateJobScheduling` (workloadbuilder cross-field check): a `Basic`
-/// scheduling policy cannot be combined with `All` disruption mode.
-fn validate_job_scheduling(spec: &JobSpec, path: &FieldPath) -> ErrorList {
+/// scheduling policy cannot be combined with `All` disruption mode. An unset
+/// or empty policy resolves to `Basic`; an unchanged spec is not rechecked.
+fn validate_job_scheduling(spec: &JobSpec, old: Option<&JobSpec>, path: &FieldPath) -> ErrorList {
     let Some(sched) = spec.scheduling.as_deref() else {
         return ErrorList::new();
     };
     let is_basic = sched
         .scheduling_policy
         .as_deref()
-        .is_some_and(|p| p.basic.is_some());
+        .is_none_or(|p| p.basic.is_some() || p.gang.is_none());
     let is_all = sched
         .disruption_mode
         .as_deref()
         .is_some_and(|d| d.all.is_some());
-    if is_basic && is_all {
+    // Only compare the entire spec when a stored violation may be grandfathered.
+    if is_basic && is_all && !old.is_some_and(|o| semantic_eq(spec, o)) {
         FieldError::invalid(
             &path.child("disruptionMode"),
             "",
@@ -1146,7 +1176,7 @@ fn validate_job_spec_update(
     path: &FieldPath,
     opts: JobValidationOptions,
 ) -> ErrorList {
-    let mut errs = validate_job_spec(spec, path, opts);
+    let mut errs = validate_job_spec(spec, Some(old), path, opts);
     errs.append(validate_completions(spec, old, &path.child("completions")));
     errs.append(validate_immutable_field_semantic(
         &spec.selector,
@@ -1968,7 +1998,12 @@ fn validate_job_template_spec(
     opts: PodValidationOptions,
 ) -> ErrorList {
     let sp = path.child("spec");
-    let mut errs = validate_job_spec_inner(&template.spec, &sp, opts);
+    let mut errs = validate_job_spec_inner(&template.spec, old.map(|o| &o.spec), &sp, opts);
+    errs.append(validate_scheduling_and_delegation_annotations(
+        (&template.metadata, &template.spec),
+        old.map(|o| (&o.metadata, &o.spec)),
+        &sp.child("scheduling"),
+    ));
     errs.append(validate_delegation_annotations(
         &template.metadata,
         old.map(|o| &o.metadata),

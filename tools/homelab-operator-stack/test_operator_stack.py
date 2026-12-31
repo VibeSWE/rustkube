@@ -3636,7 +3636,15 @@ class OperatorStackRun:
                 out[a] = s
             return out
 
-        apis = self._wait(lambda: (lambda s: s if all((v.get("conditions") or {}).get("Available") == "True" and v.get("discovery_ok") for v in s.values()) else None)(apis_state()), 300) or apis_state()
+        def ready_apis() -> dict[str, Any] | None:
+            state = apis_state()
+            if all((v.get("conditions") or {}).get("Available") == "True"
+                   and v.get("discovery_ok") for v in state.values()):
+                return state
+            return None
+
+        # An empty mapping can never satisfy the truthiness-based wait.
+        apis = (self._wait(ready_apis, 300) or apis_state()) if spec["apiservices"] else {}
         ev["apiservices"] = apis
 
         services = {w["service"] for c in cfgs.values() for w in c.get("webhooks") or [] if w.get("service")}

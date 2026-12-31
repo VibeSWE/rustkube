@@ -6,6 +6,7 @@
 # Usage:
 #   nightly-2n.sh --server-node <ssh-host> --agent-node <ssh-host> --bin-dir <dir> [--bin-dir <dir>...]
 #                 [--sha <rev>] [--branch <name>] [--procs N] [--bin-wait-min M] [--no-rerun]
+#                 [--extended-spec <exact-name>] (one non-conformance test, no ratchet or RC record)
 #                 [--focus <ginkgo-regex>]   (rehearsal: MODE=partial, never updates the ledger or gates)
 #                 [--on-trip-cmd <local shell command>]   (run once when the pre-emptive guard trips)
 #                 [--cap-cmd <cmd>] [--uncap-cmd <cmd>] [--node-start-cmd <cmd>]
@@ -127,6 +128,7 @@ LB_POOL=${RK_2N_LB_POOL:-}
 [ -z "$LB_POOL" ] || [[ "$LB_POOL" =~ ^[0-9a-zA-Z.:,/=-]+$ ]] || { echo "bad RK_2N_LB_POOL '$LB_POOL'"; exit 2; }
 MSS=${RK_2N_MVCC_STATS_SECS:-}
 [ -z "$MSS" ] || { [[ "$MSS" =~ ^[0-9]{1,4}$ ]] && [ "$MSS" -le 3600 ]; } || { echo "bad RK_2N_MVCC_STATS_SECS '$MSS' (0..3600)"; exit 2; }
+EXTENDED_SPEC=""; HAS_FOCUS=0
 SN=""; AN=""; XN=(); REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
 show_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ "$2" -ge 2 ] || { echo "$1 needs a value"; exit 2; }; }
@@ -141,7 +143,8 @@ while [ $# -gt 0 ]; do
     --procs) need "$1" $#; PROCS=$2; shift 2 ;;
     --bin-wait-min) need "$1" $#; WAIT_MIN=$2; shift 2 ;;
     --no-rerun) RERUN=0; shift ;;
-    --focus) need "$1" $#; FOCUS=$2; shift 2 ;;
+    --focus) need "$1" $#; HAS_FOCUS=1; FOCUS=$2; shift 2 ;;
+    --extended-spec) need "$1" $#; [ -n "$2" ] && [ -z "$EXTENDED_SPEC" ] || exit 2; EXTENDED_SPEC=$2; shift 2 ;;
     --on-trip-cmd) need "$1" $#; ON_TRIP=$2; shift 2 ;;
     --cap-cmd) need "$1" $#; CAP_CMD=$2; shift 2 ;;
     --uncap-cmd) need "$1" $#; UNCAP_CMD=$2; shift 2 ;;
@@ -180,6 +183,13 @@ fi
 [ -z "$UNCAP_CMD" ] || [ -n "$CAP_CMD" ] || { echo "--uncap-cmd needs --cap-cmd"; exit 2; }
 [ -n "$H" ] && [ -x "$H/run.sh" ] || { echo "tools/two-node-cluster not found next to $T"; exit 2; }
 [ -n "$REPO" ] && [ -d "$REPO" ] || { echo "no RustKube checkout: set RK_REPO"; exit 2; }
+if [ -n "$EXTENDED_SPEC" ]; then
+  if [ "$HAS_FOCUS" = 1 ] || [ -n "$CLEANUP_RID" ] || [ -n "${RK_RC_MANIFEST:-}" ]; then
+    echo "--extended-spec cannot be combined with --focus, cleanup or RC recording"; exit 2
+  fi
+  FOCUS=$(python3 -I "$T/../e2e-extended/focused.py" "$EXTENDED_SPEC") || exit 2
+  RERUN=0
+fi
 [ "$FOCUS" = "$FULL_FOCUS" ] && MODE=full || MODE=partial
 [ ${#XN[@]} = 0 ] || [ "$MODE" = partial ] || [ -n "$CLEANUP_RID" ] || { echo "--extra-agent needs --focus"; exit 2; }
 XARGS=(); for n in ${XN[@]+"${XN[@]}"}; do XARGS+=(--extra-agent-host "$n"); done
@@ -322,6 +332,17 @@ finish() { # status exit-code
     [ "$MAIN_DONE" = 1 ] || { st=stopped; rc=20; }
   fi
   meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
+  if [ -n "$EXTENDED_SPEC" ]; then
+    meta EXTENDED_SPEC "$EXTENDED_SPEC"
+    if [ "$st" = complete ]; then
+      if [ "$TD_RC" != 0 ] || [ -s "$OUT/PENDING_CLEANUP" ] || ! python3 -I "$T/../e2e-extended/focused.py" "$EXTENDED_SPEC" "$OUT/full" > "$OUT/extended.txt" 2>&1; then
+        st=incomplete; rc=6
+      fi
+    fi
+    meta STATUS "$st"
+    say "DONE extended status=$st teardown_rc=$TD_RC -> $OUT"
+    exit "$rc"
+  fi
   if [ -s "$OUT/full/junit_01.xml" ]; then
     # nightly-analyze.py reads slices/sNN/junit_01.xml and keeps only each slice's own specs, so the
     # one full-run JUnit is linked once per slice: every spec is counted exactly once.
@@ -515,7 +536,9 @@ TB=$OUT/.rkbin-$S8.tar.xz
 (cd "$BIN" && ionice -c3 tar -cJf "$TB" $BINS SHA256SUMS)
 P=/opt/rk-2n-$S8/bin
 for n in "${NODES[@]}"; do
-  if ! ssh "${SSHO[@]}" "$n" "cd $P 2>/dev/null && sha256sum -c --quiet SHA256SUMS" >/dev/null 2>&1; then
+  # Iteration builds can share a commit. Check the requested manifest, since
+  # an older staged binary still passes its own checksum.
+  if ! ssh "${SSHO[@]}" "$n" "cd $P 2>/dev/null && cmp -s - SHA256SUMS && sha256sum -c --quiet SHA256SUMS" < "$BIN/SHA256SUMS" >/dev/null 2>&1; then
     ionice -c3 scp -q -l 20000 "${SSHO[@]}" -o ServerAliveCountMax=6 "$TB" "$n:/var/tmp/rkbin-2n-$S8.tar.xz" || finish stage-failed 4
     ssh "${SSHO[@]}" "$n" "set -e; sudo -n rm -rf $P; sudo -n mkdir -p $P; sudo -n tar -xJf /var/tmp/rkbin-2n-$S8.tar.xz -C $P; sudo -n chown -R root:root /opt/rk-2n-$S8; cd $P; sha256sum -c --quiet SHA256SUMS; rm -f /var/tmp/rkbin-2n-$S8.tar.xz; if [ -e /sys/fs/selinux/enforce ]; then sudo -n chcon -R -t bin_t $P; fi" \
       || { say "binary stage/verify failed on $n"; finish stage-failed 4; }

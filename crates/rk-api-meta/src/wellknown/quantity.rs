@@ -1164,7 +1164,9 @@ impl Quantity {
     /// `Quantity.IsZero()`.
     #[must_use]
     pub fn is_zero(&self) -> bool {
-        self.as_nanos_i128() == Some(0)
+        // Parsing and arithmetic canonicalize every zero to "0". as_str()
+        // also maps the empty representation of the default value to "0".
+        self.as_str() == "0"
     }
 
     /// Whether the value is a whole number, at any magnitude (the second
@@ -1278,6 +1280,12 @@ impl PartialOrd for Quantity {
 impl Ord for Quantity {
     /// `Quantity.Cmp`: numeric order.
     fn cmp(&self, other: &Self) -> Ordering {
+        // Defaulted requests often copy their limits. Identical text always
+        // represents the same quantity, even beyond the i128 nano-unit range.
+        // Different spellings (e.g. 1Gi and 1073741824) still need numeric order.
+        if self.as_str() == other.as_str() {
+            return Ordering::Equal;
+        }
         match (self.as_nanos_i128(), other.as_nanos_i128()) {
             (Some(a), Some(b)) => a.cmp(&b),
             _ => self.num().cmp_value(&other.num()),

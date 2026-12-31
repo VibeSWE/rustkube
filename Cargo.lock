@@ -1896,6 +1896,7 @@ dependencies = [
 name = "rk-apiserver-presentation"
 version = "0.0.1"
 dependencies = [
+ "rk-api-admissionregistration",
  "rk-api-apiregistration",
  "rk-api-autoscaling",
  "rk-api-batch",
@@ -1909,6 +1910,7 @@ dependencies = [
  "rk-api-resource",
  "rk-api-scheduling",
  "rk-api-storage",
+ "rk-api-storagemigration",
  "rk-wire",
  "serde_json",
 ]

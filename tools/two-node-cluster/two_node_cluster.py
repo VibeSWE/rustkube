@@ -1652,6 +1652,12 @@ def node_up_agent(plan: Plan, role: str, token: str, ca_pem: bytes) -> dict:
     write_private(paths["ca"], ca_pem, 0o644)
     write_private(paths["bootstrap_kubeconfig"], bootstrap_kubeconfig(plan.server_url(), ca_pem, token, plan.node_name(role)))
     _mkdirs(paths["data"], paths["kubelet_root"], paths["volume_root"], paths["log_root"], paths["rt_dir"])
+    return start_agent_units(plan, role)
+
+
+def start_agent_units(plan: Plan, role: str) -> dict:
+    """Start the runtime and kubelet after initial setup or a lab guest reboot."""
+    paths = plan.paths(role)
     _start_unit(plan.unit(role, "rt"), rt_argv(plan, role), paths["rt_log"], paths["workdir"], f"rk two-node {plan.run_id} runtime")
     deadline = time.monotonic() + 60
     while not _rt_socket_ready(paths["rt_socket"]):

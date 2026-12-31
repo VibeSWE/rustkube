@@ -51,7 +51,7 @@ annotate        Update the annotations on a resource\n  \
 config          "
 );
 
-/// What `kubectl get --help` prints in upstream v1.37.3.
+/// What `kubectl get --help` prints in upstream v1.38.0.
 const HELP_GET: &str = include_str!("help/get.txt");
 
 const HELP_TAIL: &str = "\n  \
@@ -575,11 +575,7 @@ fn execute_io_inner<W: Write, E: Write>(
     match cmd {
         Command::Help => write_root_help(out, current_locale()),
         Command::HelpFor(topic) => write_topic_help(out, topic, current_locale()),
-        Command::VersionClient => writeln!(
-            out,
-            "Client Version: v{CLIENT_VERSION}\nKustomize Version: v5.8.1"
-        )
-        .map_err(|e| err_cold(1, format!("write failed: {e}"))),
+        Command::VersionClient => dispatch::write_client_version_text(out),
         Command::Kustomize {
             dir,
             load_restrictions,

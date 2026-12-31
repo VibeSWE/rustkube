@@ -45,63 +45,54 @@ pub mod v2 {
         }
     }
 
+    /// Fill only absent fields. An explicit empty policy list must reach
+    /// validation unchanged, and a second defaulting pass needs no copies.
+    fn fill_rules(rules: &mut HPAScalingRules, policies: fn() -> Vec<HPAScalingPolicy>) {
+        rules
+            .select_policy
+            .get_or_insert_with(|| SELECT_POLICY_MAX.to_owned());
+        rules.policies.get_or_insert_with(policies);
+    }
+
+    fn fill_scale_up(rules: &mut HPAScalingRules) {
+        rules.stabilization_window_seconds.get_or_insert(0);
+        fill_rules(rules, || {
+            vec![policy(POLICY_PODS, 4, 15), policy(POLICY_PERCENT, 100, 15)]
+        });
+    }
+
+    fn fill_scale_down(rules: &mut HPAScalingRules) {
+        fill_rules(rules, || vec![policy(POLICY_PERCENT, 100, 15)]);
+    }
+
     /// `defaultHPAScaleUpRules`: no stabilization, the larger of 4 pods or
     /// 100% per 15 seconds.
     #[must_use]
     pub fn default_scale_up_rules() -> HPAScalingRules {
-        HPAScalingRules {
-            stabilization_window_seconds: Some(0),
-            select_policy: Some(SELECT_POLICY_MAX.to_owned()),
-            policies: vec![policy(POLICY_PODS, 4, 15), policy(POLICY_PERCENT, 100, 15)],
-            tolerance: None,
-        }
+        generate_scale_up_rules(None)
     }
 
     /// `defaultHPAScaleDownRules`: the controller-wide stabilization window
     /// (`stabilizationWindowSeconds: nil`), 100% per 15 seconds.
     #[must_use]
     pub fn default_scale_down_rules() -> HPAScalingRules {
-        HPAScalingRules {
-            stabilization_window_seconds: None,
-            select_policy: Some(SELECT_POLICY_MAX.to_owned()),
-            policies: vec![policy(POLICY_PERCENT, 100, 15)],
-            tolerance: None,
-        }
-    }
-
-    /// `copyHPAScalingRules(from, to)`. An explicitly empty `policies` list
-    /// is indistinguishable from an absent one in the generated type and is
-    /// treated as absent (upstream keeps a non-nil empty list, which then
-    /// fails validation with "must specify at least one Policy").
-    fn merge(from: Option<&HPAScalingRules>, mut to: HPAScalingRules) -> HPAScalingRules {
-        let Some(from) = from else {
-            return to;
-        };
-        if from.select_policy.is_some() {
-            to.select_policy.clone_from(&from.select_policy);
-        }
-        if from.stabilization_window_seconds.is_some() {
-            to.stabilization_window_seconds = from.stabilization_window_seconds;
-        }
-        if !from.policies.is_empty() {
-            to.policies.clone_from(&from.policies);
-        }
-        if from.tolerance.is_some() {
-            to.tolerance.clone_from(&from.tolerance);
-        }
-        to
+        generate_scale_down_rules(None)
     }
 
     /// `GenerateHPAScaleUpRules`.
     #[must_use]
     pub fn generate_scale_up_rules(rules: Option<&HPAScalingRules>) -> HPAScalingRules {
-        merge(rules, default_scale_up_rules())
+        let mut rules = rules.cloned().unwrap_or_default();
+        fill_scale_up(&mut rules);
+        rules
     }
 
     /// `GenerateHPAScaleDownRules`.
     #[must_use]
     pub fn generate_scale_down_rules(rules: Option<&HPAScalingRules>) -> HPAScalingRules {
-        merge(rules, default_scale_down_rules())
+        let mut rules = rules.cloned().unwrap_or_default();
+        fill_scale_down(&mut rules);
+        rules
     }
 
     /// `SetDefaults_HorizontalPodAutoscaler`: `minReplicas: 1`, an 80% CPU
@@ -125,12 +116,8 @@ pub mod v2 {
             }];
         }
         if let Some(behavior) = spec.behavior.as_deref_mut() {
-            behavior.scale_up = Some(Box::new(generate_scale_up_rules(
-                behavior.scale_up.as_deref(),
-            )));
-            behavior.scale_down = Some(Box::new(generate_scale_down_rules(
-                behavior.scale_down.as_deref(),
-            )));
+            fill_scale_up(behavior.scale_up.get_or_insert_default());
+            fill_scale_down(behavior.scale_down.get_or_insert_default());
         }
     }
 
@@ -161,7 +148,7 @@ pub mod v2 {
                 scale_down: Some(Box::new(HPAScalingRules {
                     stabilization_window_seconds: Some(25),
                     select_policy: Some("Min".to_owned()),
-                    policies: vec![policy(POLICY_PODS, 2, 10)],
+                    policies: Some(vec![policy(POLICY_PODS, 2, 10)]),
                     tolerance: None,
                 })),
             }));
@@ -171,7 +158,7 @@ pub mod v2 {
             let down = b.scale_down.as_deref().unwrap();
             assert_eq!(down.stabilization_window_seconds, Some(25));
             assert_eq!(down.select_policy.as_deref(), Some("Min"));
-            assert_eq!(down.policies, vec![policy(POLICY_PODS, 2, 10)]);
+            assert_eq!(down.policies, Some(vec![policy(POLICY_PODS, 2, 10)]));
             // Partial rules keep the default policies.
             let up = generate_scale_up_rules(Some(&HPAScalingRules {
                 stabilization_window_seconds: Some(120),

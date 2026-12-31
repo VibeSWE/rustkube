@@ -543,6 +543,23 @@ pub(crate) fn write_str(s: &str, out: &mut Vec<u8>) {
     out.push(b'"');
 }
 
+/// Encode a standalone string cell with one exact-sized allocation.
+/// Only the suffix starting at the first potential escape needs sizing.
+/// `next_run_end` stops at ASCII or a UTF-8 lead byte, never a continuation.
+pub(super) fn string_cell(s: &str) -> Vec<u8> {
+    let (plain, tail) = s.split_at(next_run_end(s.as_bytes(), 0));
+    let len = plain.len() + tail.chars().map(canonical_char_len).sum::<usize>() + 2;
+    let mut out = Vec::with_capacity(len);
+    out.push(b'"');
+    out.extend_from_slice(plain.as_bytes());
+    if !tail.is_empty() {
+        escape_utf8_body(tail.as_bytes(), &mut out);
+    }
+    out.push(b'"');
+    debug_assert_eq!(out.len(), len);
+    out
+}
+
 /// Appends the Go `string` holding raw bytes `b` as a JSON string, exactly like
 /// Go's HTML-safe `encoding/json` (`encodeState.string`): every byte of an
 /// invalid UTF-8 sequence becomes U+FFFD (written raw since Go 1.27, which

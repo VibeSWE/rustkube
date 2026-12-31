@@ -1,0 +1,155 @@
+{
+  "alertmanager": {
+    "sha256": "155592293fb7b4ccb62aed32ab93874ee0d2700b3a1698eef3335de6c0780ccc",
+    "url": "https://github.com/prometheus-community/helm-charts/releases/download/alertmanager-2.6.1/alertmanager-2.6.1.tgz",
+    "version": "2.6.1"
+  },
+  "alloy": {
+    "sha256": "e2af4b49a3daac2ef6710c3ee77ea05bee785aa994964b808648a16a90c0147b",
+    "url": "https://github.com/grafana/helm-charts/releases/download/alloy-1.17.0/alloy-1.17.0.tgz",
+    "version": "1.17.0"
+  },
+  "argo-cd": {
+    "sha256": "7968492da54e6185dfcdb87d51b15cea29b8a07025e263111d20bc77a2e5fb43",
+    "url": "https://github.com/argoproj/argo-helm/releases/download/argo-cd-10.20.14/argo-cd-10.20.14.tgz",
+    "version": "10.20.14"
+  },
+  "argo-events": {
+    "sha256": "6a45fe8eabc6cb673ccd75ec09af54d0d9d88c5b9ec6924fdba09dd54fcbcde6",
+    "url": "https://github.com/argoproj/argo-helm/releases/download/argo-events-2.5.1/argo-events-2.5.1.tgz",
+    "version": "2.5.1"
+  },
+  "argo-rollouts": {
+    "sha256": "b18653d5b25ae50e46cf856570d2794a35f81e8affbb843590fd496abf6aff13",
+    "url": "https://github.com/argoproj/argo-helm/releases/download/argo-rollouts-2.44.2/argo-rollouts-2.44.2.tgz",
+    "version": "2.44.2"
+  },
+  "argo-workflows": {
+    "sha256": "1298c830d7dcaddbbb0637c8206a92eff7d0378700e09914872f012ef59cb64a",
+    "url": "https://github.com/argoproj/argo-helm/releases/download/argo-workflows-2.0.23/argo-workflows-2.0.23.tgz",
+    "version": "2.0.23"
+  },
+  "argocd-image-updater": {
+    "sha256": "9bfbe0975975798ee9e78ceb19c9e8f0682acf2c5c69b7e7e4eca1d53cd40fe0",
+    "url": "https://github.com/argoproj/argo-helm/releases/download/argocd-image-updater-1.5.4/argocd-image-updater-1.5.4.tgz",
+    "version": "1.5.4"
+  },
+  "beyla": {
+    "sha256": "bcf4ce94509b9e20c02f600dcbbc7b29e622ef7c6b9ef3f779b9e61ff05c699e",
+    "url": "https://github.com/grafana/helm-charts/releases/download/beyla-1.16.22/beyla-1.16.22.tgz",
+    "version": "1.16.22"
+  },
+  "cert-manager": {
+    "sha256": "32282a777ad6a5719960dc9792877520bfa209dd5344e27f642860f28bd19301",
+    "url": "https://charts.jetstack.io/charts/cert-manager-v1.22.0.tgz",
+    "version": "v1.22.0"
+  },
+  "external-dns": {
+    "sha256": "ebd3e13e32fca4aabf9d07090cca8c4bf4f73bcc89e5254e5650388bdac2e34a",
+    "url": "https://github.com/kubernetes-sigs/external-dns/releases/download/external-dns-helm-chart-1.24.0/external-dns-1.24.0.tgz",
+    "values": {
+      "dryRun": true,
+      "policy": "upsert-only"
+    },
+    "version": "1.24.0"
+  },
+  "external-secrets": {
+    "sha256": "94fd12937d82a2c26b809b1bf4b1d1425f89ee10d9e9ff420d45891f3cbed56a",
+    "url": "https://github.com/external-secrets/external-secrets/releases/download/helm-chart-3.0.0/external-secrets-3.0.0.tgz",
+    "version": "3.0.0"
+  },
+  "grafana": {
+    "sha256": "0f8b67ae0bc8341e7f2f6dc5d0fcd2e84126f81dbb7e031918f8d1417615ea18",
+    "url": "https://github.com/grafana/helm-charts/releases/download/grafana-10.5.14/grafana-10.5.14.tgz",
+    "version": "10.5.14"
+  },
+  "grafana-operator": {
+    "sha256": "c329d659cabea2fb7ce8e05aeebf85f1c6d00cc53633e2a880666305b5fc4e8a",
+    "url": "https://github.com/grafana/helm-charts/releases/download/grafana-operator-5.26.0/grafana-operator-5.26.0.tgz",
+    "version": "5.26.0"
+  },
+  "ingress-nginx": {
+    "sha256": "3eff0bd18151d6e6b1c441463410571443dda1ac78292cb189346628de784f0c",
+    "url": "https://github.com/kubernetes/ingress-nginx/releases/download/helm-chart-4.15.1/ingress-nginx-4.15.1.tgz",
+    "version": "4.15.1"
+  },
+  "k6-operator": {
+    "sha256": "408dab18ac5f21c120227a5b58bb65485dd5c6f5c0468b9f95e6b37eeeaa1a0a",
+    "url": "https://github.com/grafana/helm-charts/releases/download/helm-k6-operator-4.8.0/k6-operator-4.8.0.tgz",
+    "version": "4.8.0"
+  },
+  "keda": {
+    "sha256": "29e054e2e65804f60c2dc988c0f0f3963217f36785051d558ef7933b806cb622",
+    "url": "https://kedacore.github.io/charts/keda-2.21.2.tgz",
+    "version": "2.21.2"
+  },
+  "kube-state-metrics": {
+    "sha256": "d20822510b6199301adee2687163e22e7e81f68b845289ccb11f66a296e43a78",
+    "url": "https://github.com/prometheus-community/helm-charts/releases/download/kube-state-metrics-9.2.0/kube-state-metrics-9.2.0.tgz",
+    "version": "9.2.0"
+  },
+  "loki": {
+    "sha256": "0bab0107864bf03dd4718674cf3bfb2de5875027e39427c249599e8c75a5f4c3",
+    "url": "https://github.com/grafana/helm-charts/releases/download/helm-loki-7.8.0/loki-7.8.0.tgz",
+    "values": {
+      "backend": {
+        "replicas": 0
+      },
+      "deploymentMode": "SingleBinary",
+      "loki": {
+        "commonConfig": {
+          "replication_factor": 1
+        },
+        "storage": {
+          "type": "filesystem"
+        },
+        "useTestSchema": true
+      },
+      "read": {
+        "replicas": 0
+      },
+      "singleBinary": {
+        "replicas": 1
+      },
+      "write": {
+        "replicas": 0
+      }
+    },
+    "version": "7.8.0"
+  },
+  "metrics-server": {
+    "sha256": "c2ca1185c01e6e7f53dd1b7d131f0c9b3fa50e003ed068b784563a1b5a3422a1",
+    "url": "https://github.com/kubernetes-sigs/metrics-server/releases/download/metrics-server-helm-chart-3.14.0/metrics-server-3.14.0.tgz",
+    "version": "3.14.0"
+  },
+  "prometheus": {
+    "sha256": "7e6824d970dab6cc75bf1896e9d938174843a759809d9918a47f6ef58cf8c97a",
+    "url": "https://github.com/prometheus-community/helm-charts/releases/download/prometheus-31.3.4/prometheus-31.3.4.tgz",
+    "version": "31.3.4"
+  },
+  "prometheus-adapter": {
+    "sha256": "1d65b2023ca9569329b59042082792cf5d0a0c305d52fbec7a7a017c0f4847df",
+    "url": "https://github.com/prometheus-community/helm-charts/releases/download/prometheus-adapter-5.5.0/prometheus-adapter-5.5.0.tgz",
+    "version": "5.5.0"
+  },
+  "prometheus-blackbox-exporter": {
+    "sha256": "31e06ecd47d69135ade6e462594f2781eaf6e33ad1954d137dce76437f6191e4",
+    "url": "https://github.com/prometheus-community/helm-charts/releases/download/prometheus-blackbox-exporter-13.0.1/prometheus-blackbox-exporter-13.0.1.tgz",
+    "version": "13.0.1"
+  },
+  "prometheus-node-exporter": {
+    "sha256": "f38ac407defe345a25cb3174af17673c09e0f00a52d2bdf4394b4483d0645662",
+    "url": "https://github.com/prometheus-community/helm-charts/releases/download/prometheus-node-exporter-6.0.1/prometheus-node-exporter-6.0.1.tgz",
+    "version": "6.0.1"
+  },
+  "prometheus-pushgateway": {
+    "sha256": "91d48ea7d7c372e3ccea5b1ddca13327e60c8ecb4c613c1c4f7dab273d630c8f",
+    "url": "https://github.com/prometheus-community/helm-charts/releases/download/prometheus-pushgateway-3.11.2/prometheus-pushgateway-3.11.2.tgz",
+    "version": "3.11.2"
+  },
+  "tempo": {
+    "sha256": "1edfeabf7c6bedf483b4df82d7c30f2cd456ff87f0beea837f491d2c766449db",
+    "url": "https://github.com/grafana/helm-charts/releases/download/tempo-1.24.3/tempo-1.24.3.tgz",
+    "version": "1.24.3"
+  }
+}

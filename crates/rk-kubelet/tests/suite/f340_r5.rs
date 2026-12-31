@@ -27,6 +27,12 @@ fn open(dir: &Path) -> CheckpointDir {
     CheckpointDir::open(dir).expect("checkpoint dir")
 }
 
+// The scratch directory may itself be on tmpfs. Model an ext4 reboot
+// explicitly for fresh inventory tests, leaving the tmpfs probe intact.
+fn open_persistent(dir: &Path) -> CheckpointDir {
+    CheckpointDir::open_with_statfs(dir, &|_| Ok(0xef53)).expect("persistent checkpoint dir")
+}
+
 /// A kubelet over the real checkpoint directory `dir`.
 async fn on_dir(dir: &Path) -> Harness {
     let mut cfg = config();
@@ -112,7 +118,7 @@ async fn f340_r4_1_an_absent_directory_reruns() {
     let tmp = tempfile::tempdir().unwrap();
     let mut h = on_dir(&tmp.path().join("a")).await;
     partly_done_never_pod(&h).await;
-    reboot(&mut h, Some(open(&tmp.path().join("b")))).await;
+    reboot(&mut h, Some(open_persistent(&tmp.path().join("b")))).await;
     assert_reran(&h, "absent directory: done ran again").await;
     h.kubelet.shutdown().await;
 }
@@ -126,9 +132,9 @@ async fn f340_r4_1_a_crash_before_the_seed_stays_fresh() {
     let mut h = on_dir(&tmp.path().join("a")).await;
     partly_done_never_pod(&h).await;
     let fresh = tmp.path().join("b");
-    drop(open(&fresh));
-    drop(open(&fresh));
-    reboot(&mut h, Some(open(&fresh))).await;
+    drop(open_persistent(&fresh));
+    drop(open_persistent(&fresh));
+    reboot(&mut h, Some(open_persistent(&fresh))).await;
     assert_reran(&h, "crash before the seed: done ran again").await;
     h.kubelet.shutdown().await;
 }

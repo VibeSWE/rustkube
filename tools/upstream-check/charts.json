@@ -1,0 +1,77 @@
+{
+  "argo-cd": {
+    "url": "https://github.com/argoproj/argo-helm/releases/download/argo-cd-10.20.14/argo-cd-10.20.14.tgz",
+    "sha256": "7968492da54e6185dfcdb87d51b15cea29b8a07025e263111d20bc77a2e5fb43",
+    "version": "10.20.14"
+  },
+  "flux2": {
+    "url": "https://github.com/fluxcd-community/helm-charts/releases/download/flux2-2.20.0/flux2-2.20.0.tgz",
+    "sha256": "61965e50b3fb5b95d6a040dca7ea8833769ce8a0d218a9aed87c432fc76d14bc",
+    "version": "2.20.0"
+  },
+  "cilium": {
+    "url": "https://helm.cilium.io/cilium-1.20.6.tgz",
+    "sha256": "f7039072dc5b78e038aa6327deb37f6e74f9a0a659b9a2113e9616aab750d46a",
+    "version": "1.20.6"
+  },
+  "tigera-operator": {
+    "url": "https://github.com/projectcalico/calico/releases/download/v3.33.1/tigera-operator-v3.33.1.tgz",
+    "sha256": "cf1f816efc484fbe0a21a54718e92f0375dd8593ae97567a51730ac759f90828",
+    "version": "v3.33.1"
+  },
+  "metallb": {
+    "url": "https://github.com/metallb/metallb/releases/download/metallb-chart-0.16.2/metallb-0.16.2.tgz",
+    "sha256": "96667a810bdf9b9d1e6d320af16a4e66c63ba56301bc21005e645cd7a1c298a4",
+    "version": "0.16.2"
+  },
+  "longhorn": {
+    "url": "https://github.com/longhorn/charts/releases/download/longhorn-1.13.1/longhorn-1.13.1.tgz",
+    "sha256": "8f1fce6959cb6fd900213d56a2b9ae39764302bfc26f08df6e81d12c7f834f4d",
+    "version": "1.13.1"
+  },
+  "rook-ceph": {
+    "url": "https://charts.rook.io/release/rook-ceph-1.21.5.tgz",
+    "sha256": "f87f46e08c3846b840b78a27478dd280e8ccdadc0806433f6a3fffe7ed2bb939",
+    "version": "1.21.5"
+  },
+  "prometheus": {
+    "url": "https://github.com/prometheus-community/helm-charts/releases/download/prometheus-31.3.3/prometheus-31.3.3.tgz",
+    "sha256": "39e33ba9bf6f244700fdaff3afe1e1488f625d98f018139268b9962c453fd4d1",
+    "version": "31.3.3"
+  },
+  "grafana": {
+    "url": "https://github.com/grafana/helm-charts/releases/download/grafana-10.5.14/grafana-10.5.14.tgz",
+    "sha256": "0f8b67ae0bc8341e7f2f6dc5d0fcd2e84126f81dbb7e031918f8d1417615ea18",
+    "version": "10.5.14"
+  },
+  "loki": {
+    "url": "https://github.com/grafana/helm-charts/releases/download/helm-loki-7.8.0/loki-7.8.0.tgz",
+    "sha256": "0bab0107864bf03dd4718674cf3bfb2de5875027e39427c249599e8c75a5f4c3",
+    "version": "7.8.0"
+  },
+  "cloudnative-pg": {
+    "url": "https://github.com/cloudnative-pg/charts/releases/download/cloudnative-pg-v0.30.0/cloudnative-pg-0.30.0.tgz",
+    "sha256": "993da831f6ef8dd38b8d22da88a4c21fc4d5a520c02a1ceee4cde4f593e77c3c",
+    "version": "0.30.0"
+  },
+  "velero": {
+    "url": "https://github.com/vmware-tanzu/helm-charts/releases/download/velero-12.2.6/velero-12.2.6.tgz",
+    "sha256": "c76ed250a97f50df5ea6247d75e46f3da8c1de5c5b6897b6c4a478ab13462e1b",
+    "version": "12.2.6"
+  },
+  "kyverno": {
+    "url": "https://kyverno.github.io/kyverno/kyverno-3.10.0.tgz",
+    "sha256": "55961392dc0821eb367323f0e9585c061dd4407ef7ada921bd56ea1642c2a301",
+    "version": "3.10.0"
+  },
+  "gatekeeper": {
+    "url": "https://open-policy-agent.github.io/gatekeeper/charts/gatekeeper-3.24.0.tgz",
+    "sha256": "f27fd9b217c8f6743418acbd9f6d5e9940c8f4d56791370b627e7cc71966c28b",
+    "version": "3.24.0"
+  },
+  "redis-operator": {
+    "version": "0.28.1",
+    "sha256": "d8cd27a70af17d7f383c9b226aa310d88fb664cbf4f374b4f92735499ea56258",
+    "url": "https://github.com/OT-CONTAINER-KIT/helm-charts/releases/download/redis-operator-0.28.1/redis-operator-0.28.1.tgz"
+  }
+}

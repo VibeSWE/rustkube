@@ -282,30 +282,13 @@ fn run_api_versions<W: Write>(flags: &GlobalFlags, out: &mut W) -> Result<(), Kc
     })
 }
 
-fn write_client_version_text<W: Write>(output: Option<&str>, out: &mut W) -> Result<(), KctlError> {
-    match output.map(str::trim) {
-        None | Some("") => writeln!(
-            out,
-            "Client Version: v{CLIENT_VERSION}\nKustomize Version: v5.8.1"
-        )
-        .map_err(|error| err_cold(1, format!("write failed: {error}"))),
-        Some("json") => writeln!(
-            out,
-            "{{\"clientVersion\":{{\"gitVersion\":\"v{CLIENT_VERSION}\",\"compiler\":\"kctl\"}}}}"
-        )
-        .map_err(|error| err_cold(1, format!("write failed: {error}"))),
-        Some("yaml") => writeln!(
-            out,
-            "clientVersion:\n  gitVersion: v{CLIENT_VERSION}\n  compiler: kctl"
-        )
-        .map_err(|error| err_cold(1, format!("write failed: {error}"))),
-        Some("name") => writeln!(out, "kctl/v{CLIENT_VERSION}")
-            .map_err(|error| err_cold(1, format!("write failed: {error}"))),
-        Some(other) => Err(err_cold(
-            2,
-            format!("unsupported version output format `{other}`"),
-        )),
-    }
+pub(crate) fn write_client_version_text<W: Write>(out: &mut W) -> Result<(), KctlError> {
+    writeln!(
+        out,
+        "Client Version: v{CLIENT_VERSION}\nKustomize Version: {}",
+        kctl_cmd_core::info::KUSTOMIZE_VERSION
+    )
+    .map_err(|error| err_cold(1, format!("write failed: {error}")))
 }
 
 fn run_version_command<W: Write>(
@@ -314,8 +297,8 @@ fn run_version_command<W: Write>(
     output: Option<&str>,
     out: &mut W,
 ) -> Result<(), KctlError> {
-    if args.client_only && output.is_none() {
-        return write_client_version_text(None, out);
+    if args.client_only && args.output.is_none() && output.is_none() {
+        return write_client_version_text(out);
     }
     let mut effective = args.clone();
     if effective.output.is_none() {

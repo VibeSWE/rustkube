@@ -1924,7 +1924,9 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
         .applier
         .expect("R3 P1-6: failed final flush must still return the applier");
     assert!(applier.owns_programmed_table());
-    let own = rk_proxy_nft::TableOwnership::acquire(applier.table_name()).expect("ownership");
+    let own = backend
+        .acquire_table_ownership(applier.table_name())
+        .expect("ownership");
     applier
         .teardown_owned(&own)
         .expect("teardown")

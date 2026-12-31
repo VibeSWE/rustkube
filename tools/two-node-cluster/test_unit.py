@@ -35,6 +35,7 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
 import two_node_cluster as t  # noqa: E402
+import sctp_probe  # noqa: E402
 
 A, B = "node-a.test", "node-b.test"
 BASE_ARGS = [
@@ -1706,6 +1707,27 @@ class DriverEndToEnd(unittest.TestCase):
             rc = t.main(args("run", "--api-port", "6443"), runner=fr)
         self.assertEqual(rc, 2)
         self.assertEqual(fr.calls, [])
+
+
+class NodeSctp(unittest.TestCase):
+    def test_distinct_service_and_target_ports(self):
+        pod, svc = sctp_probe.resources("echo", "worker", "nonce")
+        self.assertEqual(pod["metadata"]["labels"], svc["spec"]["selector"])
+        self.assertEqual(pod["spec"]["nodeName"], "worker")
+        self.assertFalse(pod["spec"].get("hostNetwork"))
+        port = svc["spec"]["ports"][0]
+        self.assertEqual(port, {"protocol": "SCTP", "port": 8080, "targetPort": 9090})
+        self.assertEqual(pod["spec"]["containers"][0]["ports"],
+                         [{"protocol": "SCTP", "containerPort": port["targetPort"]}])
+
+    def test_wrong_endpoint_and_missing_reply_fail(self):
+        with mock.patch.object(sctp_probe.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "other")
+            with self.assertRaises(ValueError):
+                sctp_probe.probe("192.0.2.1", 8080, "nonce")
+            run.return_value = subprocess.CompletedProcess([], 1, "", "timeout")
+            with self.assertRaisesRegex(RuntimeError, "timeout"):
+                sctp_probe.probe("192.0.2.1", 9090, "nonce")
 
 
 class RepoHygiene(unittest.TestCase):

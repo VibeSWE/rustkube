@@ -123,6 +123,12 @@ def check_suite(xml: bytes, log: str, ids: set[str], report: dict) -> tuple[str,
     """Ginkgo reports thousands of unrelated skips. Only ledger IDs must all pass."""
     junit = sq.parse_junit(xml, "junit_01.xml")
     summary = sq.summarize_junit([junit])
+    # A failed test also sets SuiteSucceeded=false. Report its identity before
+    # the generic suite marker, without dumping potentially private log text.
+    if summary["failed"]:
+        names = [case["name"] for case in summary["failed_tests"][:8]]
+        raise c.CertifyError(f"{summary['failed']} failed test(s), first names: {names}")
+    require(not summary["suite_failures"], "Ginkgo suite reported failures")
     require(not summary["suite_markers"], f"invalid Ginkgo suite: {summary['suite_markers']}")
     require(len(junit["suites"]) == 1, "expected exactly one Ginkgo suite")
     suite = next(ET.fromstring(xml).iter("testsuite"))
@@ -130,7 +136,6 @@ def check_suite(xml: bytes, log: str, ids: set[str], report: dict) -> tuple[str,
     for name, expected in SUITE.items():
         values = [v for k, v in props if k == name]
         require(values == [expected], f"expected {name}={expected!r}, got {values!r}")
-    require(not summary["suite_failures"] and not summary["failed"], f"failed: {summary['failed_tests'][:8]}")
     require(suite.get("name") == "Kubernetes e2e suite"
             and int(suite.attrib["tests"]) == summary["total"] and int(suite.attrib["skipped"]) == summary["skipped"],
             "inconsistent Ginkgo suite counts")

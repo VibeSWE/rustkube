@@ -96,7 +96,26 @@ UP=(--server-host "$SN" --agent-host "$AN" --server-bin-dir "$P" --agent-bin-dir
     --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} --iface "$IFACE")
 say "cluster up (run $RID)"
 "$H/run.sh" up "${UP[@]}" --report "$W/cluster-up.json" > "$W/cluster-up.log" 2>&1 \
-  || { tail -20 "$W/cluster-up.log"; say "cluster up failed"; exit 4; }
+  || {
+    # The final log lines normally describe teardown. Preserve the failed
+    # step and elapsed time without publishing command output or credentials.
+    if [[ -s "$W/cluster-up.json" ]]; then
+      python3 -IB - "$W/cluster-up.json" "$OUT/startup-failure.json" <<'PYFAIL'
+import json, sys
+with open(sys.argv[1]) as stream:
+    checks = json.load(stream)["checks"]
+summary = [{key: step[key] for key in ("name", "status", "secs")} for step in checks]
+with open(sys.argv[2], "x") as stream:
+    json.dump(summary, stream, indent=2)
+for step in summary:
+    if step["status"] == "fail":
+        print("Failed cluster check {name} after {secs}s".format(**step))
+PYFAIL
+    fi
+    tail -20 "$W/cluster-up.log"
+    say "cluster up failed"
+    exit 4
+  }
 # The plan is recomputed with the node IPs the cluster actually used, for README.md.
 SIP=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plan"].get("server_ip") or "")' "$W/cluster-up.json")
 AIP=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["plan"].get("agent_ip") or "")' "$W/cluster-up.json")

@@ -153,3 +153,81 @@ fn certificate_kinds_track_generation() {
             .contains(&"spec.signerName: Invalid value: null: field is immutable".to_owned())
     );
 }
+
+/// `resourcequotaStrategy.WarningsOnCreate`.
+#[test]
+fn resource_quota_warns_when_a_request_exceeds_its_limit() {
+    type Hard<'a> = &'a [(&'a str, &'a str)];
+    let quota = |hard: Hard<'_>| ResourceQuota {
+        spec: rk_api_core::ResourceQuotaSpec {
+            hard: Some(
+                hard.iter()
+                    .map(|(k, v)| ((*k).to_owned(), Quantity::parse(v).unwrap()))
+                    .collect(),
+            ),
+            ..Default::default()
+        },
+        ..ResourceQuota::default()
+    };
+    let cases: [(Hard<'_>, &[&str]); 8] = [
+        // Every checked resource, in upstream order.
+        (
+            &[
+                ("limits.cpu", "1"),
+                ("limits.ephemeral-storage", "1Gi"),
+                ("limits.memory", "1Gi"),
+                ("limits.storage", "1Gi"),
+                ("requests.cpu", "2"),
+                ("requests.ephemeral-storage", "2Gi"),
+                ("requests.memory", "2Gi"),
+                ("requests.storage", "2Gi"),
+            ],
+            &[
+                "ResourceQuota requests.cpu (2) should be less than limits.cpu (1)",
+                "ResourceQuota requests.memory (2Gi) should be less than limits.memory (1Gi)",
+                "ResourceQuota requests.storage (2Gi) should be less than limits.storage (1Gi)",
+                "ResourceQuota requests.ephemeral-storage (2Gi) should be less than limits.ephemeral-storage (1Gi)",
+            ],
+        ),
+        // The bare names stand in for cpu and memory, printed canonically.
+        (
+            &[
+                ("cpu", "1500m"),
+                ("limits.cpu", "1000m"),
+                ("limits.memory", "1024Mi"),
+                ("memory", "2048Mi"),
+            ],
+            &[
+                "ResourceQuota cpu (1500m) should be less than limits.cpu (1)",
+                "ResourceQuota memory (2Gi) should be less than limits.memory (1Gi)",
+            ],
+        ),
+        // A `requests.` name hides the bare one.
+        (
+            &[("cpu", "9"), ("limits.cpu", "2"), ("requests.cpu", "1")],
+            &[],
+        ),
+        // Storage has no bare name.
+        (
+            &[
+                ("ephemeral-storage", "2Gi"),
+                ("limits.ephemeral-storage", "1Gi"),
+                ("limits.storage", "1Gi"),
+                ("storage", "2Gi"),
+            ],
+            &[],
+        ),
+        // Equal values, also across notations.
+        (&[("limits.cpu", "1"), ("requests.cpu", "1000m")], &[]),
+        // One side only, and resources that are not checked.
+        (&[("requests.cpu", "2")], &[]),
+        (&[("limits.cpu", "2")], &[]),
+        (&[("limits.pods", "1"), ("requests.pods", "2")], &[]),
+    ];
+    for (hard, want) in cases {
+        let new = quota(hard);
+        assert_eq!(new.warnings_on_create(), want, "{hard:?}");
+        assert!(new.warnings_on_update(&quota(&[])).is_empty(), "{hard:?}");
+    }
+    assert!(ResourceQuota::default().warnings_on_create().is_empty());
+}

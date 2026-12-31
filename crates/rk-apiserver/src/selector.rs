@@ -2,6 +2,7 @@
 
 use rk_cel::ShardSelector;
 use rk_meta_soa::LabelSelector;
+use rk_wire::url::{field_selector_terms, split_field_term};
 
 use crate::erased::{KindOps, kind_ops_of};
 use crate::error::{ApiError, ApiResult};
@@ -47,14 +48,18 @@ impl FieldSelector {
         if raw.is_empty() {
             return Ok(Self { terms: Vec::new() });
         }
-        let mut parts = split_terms(raw);
-        parts.sort_unstable();
+        // A single term needs no scratch vector for sorting.
+        let mut sorted;
+        let parts = if raw.contains(',') {
+            sorted = field_selector_terms(raw).collect::<Vec<_>>();
+            sorted.sort_unstable();
+            sorted.as_slice()
+        } else {
+            std::slice::from_ref(&raw)
+        };
         let mut terms = Vec::with_capacity(parts.len());
-        for part in parts {
-            if part.is_empty() {
-                continue;
-            }
-            let Some((field, negate, rhs)) = split_term(part) else {
+        for &part in parts {
+            let Some((field, negate, rhs)) = split_field_term(part) else {
                 return Err(ApiError::bad_request(format!(
                     "invalid selector: '{raw}'; can't understand '{part}'"
                 )));
@@ -216,42 +221,6 @@ fn unknown_field_selector_def(def: &ResourceDef, field: &str) -> ApiError {
             rk_authz_eval::rule::go_quote(field)
         ),
     })
-}
-
-/// `fields.splitTerms`: splits on `,` not preceded by an unescaped `\`,
-/// keeping escapes in the terms (`""` has no terms).
-fn split_terms(raw: &str) -> Vec<&str> {
-    if raw.is_empty() {
-        return Vec::new();
-    }
-    let mut terms = Vec::new();
-    let (mut start, mut in_slash) = (0, false);
-    for (i, c) in raw.char_indices() {
-        if in_slash {
-            in_slash = false;
-        } else if c == '\\' {
-            in_slash = true;
-        } else if c == ',' {
-            terms.push(raw.get(start..i).unwrap_or_default());
-            start = i + 1;
-        }
-    }
-    terms.push(raw.get(start..).unwrap_or_default());
-    terms
-}
-
-/// `fields.splitTerm`: `(field, negate, raw value)` split at the first
-/// `!=` / `==` / `=` (checked in that order at each position).
-fn split_term(term: &str) -> Option<(&str, bool, &str)> {
-    for (i, _) in term.char_indices() {
-        let (lhs, rest) = term.split_at(i);
-        for (op, negate) in [("!=", true), ("==", false), ("=", false)] {
-            if let Some(rhs) = rest.strip_prefix(op) {
-                return Some((lhs, negate, rhs));
-            }
-        }
-    }
-    None
 }
 
 /// `fields.UnescapeValue`: `\\`, `\,` and `\=` are the only escapes, and
@@ -525,6 +494,10 @@ mod tests {
             err(r"a=b\"),
             r"invalid field selector: invalid escape sequence: \"
         );
+        let mixed = FieldSelector::parse(r"z=b\\\,c,,y=a\\,x=one\,two,").unwrap();
+        assert_eq!(mixed.terms[0].value, "one,two");
+        assert_eq!(mixed.terms[1].value, "a\\");
+        assert_eq!(mixed.terms[2].value, "b\\,c");
         let ok = FieldSelector::parse("a=b!c").unwrap();
         assert_eq!(
             (ok.terms[0].field.as_str(), ok.terms[0].value.as_str()),

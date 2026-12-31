@@ -229,6 +229,29 @@ fn templates_support_literals_escapes_root_and_relative_context() {
 }
 
 #[test]
+fn filters_distinguish_presence_from_value_and_respect_missing_keys() {
+    let doc = parse_json(
+        br#"{"items":[{"v":false,"name":"a"},{"v":null,"name":"b"},{"v":0,"name":"c"},{"v":"","name":"d"},{"name":"e"}]}"#,
+        ParseLimits::default(),
+    ).unwrap();
+    let exists = "{.items[?(@.v)].name}";
+    assert_eq!(eval(&doc, exists), "a b c d");
+    assert_eq!(eval(&doc, "{.items[?(@.absent!=1)].name}"), "");
+    let mut scratch = QueryScratch::new();
+    let mut out = ScratchBuf::new();
+    JsonPath::compile(exists)
+        .unwrap()
+        .eval_with_missing_keys(&doc, &mut scratch, &mut out, false)
+        .unwrap();
+    let err = JsonPath::compile("{.items[?(@.missing==1)].name}")
+        .unwrap()
+        .eval_with_missing_keys(&doc, &mut scratch, &mut out, false)
+        .unwrap_err();
+    assert_eq!(err.kind(), QueryErrorKind::MissingKey);
+    assert_eq!(err.detail(), "missing is not found");
+}
+
+#[test]
 fn filters_support_operators_existence_and_grouping() {
     let pods = pods();
     assert_eq!(
@@ -300,7 +323,8 @@ fn filters_support_operators_existence_and_grouping() {
     assert_eq!(eval(&numbers, "{.items[?(@.n>=2 && @.n<4)].name}"), "b c");
     assert_eq!(eval(&numbers, "{.items[?(@.n<2 || @.n>3)].name}"), "a d");
     assert_eq!(eval(&numbers, "{.items[?(!@.flag)].name}"), "b d");
-    assert_eq!(eval(&numbers, "{.items[?(@.flag)].name}"), "a c");
+    assert_eq!(eval(&numbers, "{.items[?(@.flag)].name}"), "a b c d");
+    assert_eq!(eval(&numbers, "{.items[?(@.flag==true)].name}"), "a c");
     assert_eq!(eval(&numbers, "{.items[?(@.n!=2 && @.n<=3)].name}"), "a c");
     assert_eq!(
         eval(&numbers, r#"{.items[?(@.tag>="y" && @.tag<="z")].name}"#),
@@ -314,7 +338,7 @@ fn filters_support_operators_existence_and_grouping() {
 #[test]
 fn renders_scalar_values_and_missing_fields() {
     let doc = parse_json(
-        br#"{"a":1,"b":-2,"c":1.5,"d":true,"e":false,"f":null,"g":"hi"}"#,
+        br#"{"a":1,"b":-2,"c":1.5,"d":true,"e":false,"f":null,"g":"hi","empty":"","obj":{"b":2,"a":1},"arr":[1,2]}"#,
         ParseLimits::default(),
     )
     .expect("parse scalar doc");
@@ -325,9 +349,51 @@ fn renders_scalar_values_and_missing_fields() {
     assert_eq!(eval(&doc, "{.f}"), "");
     assert_eq!(eval(&doc, "{.g}"), "hi");
     assert_eq!(eval(&doc, "{.missing}"), "");
+    assert_eq!(eval(&doc, "{.obj}"), r#"{"a":1,"b":2}"#);
+    assert_eq!(eval(&doc, "{.arr}"), "[1,2]");
     let pod = pod();
     assert_eq!(eval(&pod, "{.metadata.name}{\" \"}{.kind}"), "pod-a Pod");
     assert_eq!(eval(&pod, "{.metadata.name}"), "pod-a");
+
+    // Strict missing-key mode matches client-go/util/jsonpath semantics.
+    let mut scratch = QueryScratch::new();
+    let mut out = ScratchBuf::new();
+    let literal_missing = JsonPath::compile("name={.missing}").expect("compile literal+missing");
+    let err = literal_missing
+        .eval_with_missing_keys(&doc, &mut scratch, &mut out, false)
+        .expect_err("literal+missing must error when missing keys disallowed");
+    assert_eq!(err.kind(), QueryErrorKind::MissingKey);
+    assert_eq!(err.detail(), "missing is not found");
+
+    out.reset();
+    let nested_missing = JsonPath::compile("{.nope.bar}").expect("compile nested missing");
+    let err = nested_missing
+        .eval_with_missing_keys(&doc, &mut scratch, &mut out, false)
+        .expect_err("nested missing must report first missing key");
+    assert_eq!(err.kind(), QueryErrorKind::MissingKey);
+    assert_eq!(err.detail(), "nope is not found");
+
+    out.reset();
+    let empty_val = JsonPath::compile("{.empty}").expect("compile empty scalar");
+    empty_val
+        .eval_with_missing_keys(&doc, &mut scratch, &mut out, false)
+        .expect("present empty string must not error");
+    assert_eq!(out.as_str(), "");
+
+    let empty_list = parse_json(br#"{"items":[]}"#, ParseLimits::default()).expect("empty list");
+    out.reset();
+    let wildcard_empty = JsonPath::compile("{.items[*].metadata.name}").expect("compile wildcard");
+    wildcard_empty
+        .eval_with_missing_keys(&empty_list, &mut scratch, &mut out, false)
+        .expect("empty list wildcard must not error");
+    assert_eq!(out.as_str(), "");
+
+    let mut nodes = Vec::new();
+    let err = nested_missing
+        .eval_nodes_with_missing_keys(&doc, doc.root(), &mut nodes, false)
+        .expect_err("eval_nodes strict missing key must error");
+    assert_eq!(err.kind(), QueryErrorKind::MissingKey);
+    assert_eq!(err.detail(), "nope is not found");
 }
 
 #[test]
@@ -402,6 +468,9 @@ fn custom_columns_handle_missing_values_single_objects_and_files() {
     let file_spec =
         "# columns for pods\nNAME:.metadata.name, NODE:.spec.nodeName # node\n# trailing\n";
     let printer = CustomColumns::parse_file(file_spec).expect("parse columns file");
+    let normalized = CustomColumns::parse_file_to_spec(file_spec).expect("normalize columns file");
+    assert_eq!(normalized, "NAME:.metadata.name,NODE:.spec.nodeName");
+    let roundtrip = CustomColumns::parse(&normalized).expect("parse normalized spec");
     out.reset();
     printer
         .format(&pods, &mut scratch, &mut out, true)
@@ -410,6 +479,21 @@ fn custom_columns_handle_missing_values_single_objects_and_files() {
         out.as_str(),
         "pod-b   node-b\npod-c   node-a\npod-a   node-a\n"
     );
+    let mut roundtrip_out = ScratchBuf::new();
+    roundtrip
+        .format(&pods, &mut scratch, &mut roundtrip_out, true)
+        .expect("format normalized roundtrip");
+    assert_eq!(roundtrip_out.as_str(), out.as_str());
+
+    let multiline_file =
+        "# header\r\nNAME:.metadata.name\r\nLABEL:.metadata.labels['a,b#c'] # inline\r\n";
+    let multiline_norm =
+        CustomColumns::parse_file_to_spec(multiline_file).expect("normalize multiline file");
+    assert_eq!(
+        multiline_norm,
+        "NAME:.metadata.name,LABEL:.metadata.labels['a,b#c']"
+    );
+    CustomColumns::parse(&multiline_norm).expect("parse normalized multiline spec");
 
     let pod = pod();
     let printer = CustomColumns::parse("NAME:.metadata.name,CONTAINERS:.spec.containers[*].name")
@@ -674,6 +758,25 @@ fn sort_list_indices_is_strict_total_order_for_mixed_strings_and_large_ints() {
         vec![5, 2, 4, 1, 0, 3]
     );
 
+    // Empty string sorts before quantities (including negative/zero) and after absent/null.
+    let empty_vs_qty = parse_json(
+        br#"{"items":[
+            {"k":"10"},
+            {"k":""},
+            {"k":"2"},
+            {},
+            {"k":"-1"},
+            {"k":"abc"}
+        ]}"#,
+        ParseLimits::default(),
+    )
+    .expect("parse empty vs quantity doc");
+    assert_eq!(
+        sort_list_indices(&empty_vs_qty, empty_vs_qty.root(), ".k")
+            .expect("sort empty vs quantities"),
+        vec![3, 1, 4, 2, 0, 5]
+    );
+
     // Exact i64 vs f64 comparison avoids 2^53 rounding ties.
     let num_doc = parse_json(
         br#"{"items":[
@@ -700,4 +803,35 @@ fn sort_list_indices_handles_empty_lists_and_non_lists() {
     let err = sort_list_indices(&not_list, not_list.root(), ".metadata.name")
         .expect_err("non-list should fail");
     assert_eq!(err.kind(), QueryErrorKind::InvalidNode);
+}
+
+#[test]
+fn custom_columns_file_accepts_kubectl_header_and_field_rows() {
+    let file = "NAME\t  NODE\r\nmetadata.name    {.spec.nodeName}\r\n";
+    let normalized = CustomColumns::parse_file_to_spec(file).unwrap();
+    assert_eq!(normalized, "NAME:.metadata.name,NODE:.spec.nodeName");
+    for printer in [
+        CustomColumns::parse_file(file).unwrap(),
+        CustomColumns::parse(&normalized).unwrap(),
+    ] {
+        let mut out = ScratchBuf::new();
+        printer
+            .format(&pods(), &mut QueryScratch::new(), &mut out, false)
+            .unwrap();
+        assert_eq!(
+            out.as_str(),
+            "NAME    NODE\npod-b   node-b\npod-c   node-a\npod-a   node-a\n"
+        );
+    }
+    for invalid in [
+        "NAME\n",
+        "NAME\n{}\n",
+        "NAME\n{.metadata.name\n",
+        "NAME\n.metadata.name}\n",
+        "NAME NODE\n.metadata.name\n",
+        "NAME\n.metadata.name .metadata.uid\n",
+    ] {
+        assert!(CustomColumns::parse_file(invalid).is_err());
+        assert!(CustomColumns::parse_file_to_spec(invalid).is_err());
+    }
 }

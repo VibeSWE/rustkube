@@ -146,16 +146,36 @@ fn is_integer_resource_value(q: &Quantity) -> bool {
 /// that are counted in units.
 #[must_use]
 pub fn validate_resource_quantity_value(name: &str, q: &Quantity, path: &FieldPath) -> ErrorList {
+    validate_quantity_at(name, q, || path)
+}
+
+/// Defer building a per-resource path until a quantity actually fails.
+/// A node heartbeat commonly carries both capacity and allocatable maps.
+pub(super) fn validate_quantity_at<P: std::borrow::Borrow<FieldPath>>(
+    name: &str,
+    q: &Quantity,
+    path: impl FnOnce() -> P,
+) -> ErrorList {
     let mut errs = ErrorList::new();
-    if *q < Quantity::default() {
+    let negative = *q < Quantity::default();
+    let fractional = is_integer_resource_name(name) && !is_integer_resource_value(q);
+    if !negative && !fractional {
+        return errs;
+    }
+    let path = path();
+    if negative {
         errs.push(FieldError::invalid(
-            path,
+            path.borrow(),
             q.as_str(),
             "must be greater than or equal to 0",
         ));
     }
-    if is_integer_resource_name(name) && !is_integer_resource_value(q) {
-        errs.push(FieldError::invalid(path, q.as_str(), "must be an integer"));
+    if fractional {
+        errs.push(FieldError::invalid(
+            path.borrow(),
+            q.as_str(),
+            "must be an integer",
+        ));
     }
     errs
 }

@@ -1657,7 +1657,7 @@ impl Rt {
     }
 
     /// Returns `false` when the anchor connection is gone.
-    fn anchor_ready(&mut self) -> bool {
+    pub(crate) fn anchor_ready(&mut self) -> bool {
         loop {
             match wire::recv(&self.anchor) {
                 Ok(Some((m, _))) => {

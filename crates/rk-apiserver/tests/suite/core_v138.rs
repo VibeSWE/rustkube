@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use rk_admission::{AdmissionChain, AdmissionConfig, BuiltinPlugin};
 use rk_api_core::{
     Container, ExtraNodeAllocatableResource, Node, Pod, ResourceQuota, ResourceRequirements,
+    ScopeSelector, ScopedResourceSelectorRequirement,
 };
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::ErrorList;
@@ -195,6 +196,131 @@ fn quota_status_update_keeps_stored_quantities() {
         let errs = quota_validation::validate_status_update(&new, &old);
         let want: Vec<&str> = want.into_iter().collect();
         assert_eq!(fields(&errs), want, "{case}");
+    }
+}
+
+/// `field.Error.ErrorBody`: a value that is not a plain `string` is printed
+/// as `json.Marshal` renders it. The internal quota types have no JSON tags,
+/// so a selector keeps its Go field names, and a nil slice is `null`.
+#[test]
+fn quota_errors_print_bad_values_as_json() {
+    fn requirement(
+        scope: &str,
+        operator: &str,
+        values: &[&str],
+    ) -> ScopedResourceSelectorRequirement {
+        ScopedResourceSelectorRequirement {
+            scope_name: scope.to_owned(),
+            operator: operator.to_owned(),
+            values: values.iter().map(|v| (*v).to_owned()).collect(),
+        }
+    }
+    let with = |hard: List<'_>, scopes: &[&str], exprs: Vec<ScopedResourceSelectorRequirement>| {
+        let mut q = quota(hard, "x");
+        q.spec.scopes = scopes.iter().map(|s| (*s).to_owned()).collect();
+        q.spec.scope_selector = (!exprs.is_empty()).then(|| {
+            Box::new(ScopeSelector {
+                match_expressions: exprs,
+            })
+        });
+        q
+    };
+    let msgs = |errs: &ErrorList| -> Vec<String> {
+        errs.iter()
+            .map(|e| format!("{}: {}", e.field, e.body()))
+            .collect()
+    };
+    let pods: List<'_> = &[("pods", "1")];
+    let cpu: List<'_> = &[("requests.cpu", "1")];
+    let cases: Vec<(&str, ResourceQuota, &[&str])> = vec![
+        (
+            "unsupported scope",
+            with(pods, &["Terminating", "a<b"], vec![]),
+            &[r#"spec.scopes: Invalid value: ["Terminating","a\u003cb"]: unsupported scope"#],
+        ),
+        (
+            "scope that does not apply to a resource",
+            with(cpu, &["BestEffort"], vec![]),
+            &[
+                r#"spec.scopes: Invalid value: ["BestEffort"]: unsupported scope applied to resource"#,
+            ],
+        ),
+        (
+            "conflicting scopes",
+            with(pods, &["BestEffort", "NotBestEffort"], vec![]),
+            &[r#"spec.scopes: Invalid value: ["BestEffort","NotBestEffort"]: conflicting scopes"#],
+        ),
+        (
+            "selector that does not apply to a resource",
+            with(
+                cpu,
+                &[],
+                vec![
+                    requirement("BestEffort", "Exists", &[]),
+                    requirement("PriorityClass", "In", &["high", "low"]),
+                ],
+            ),
+            &[
+                r#"spec.scopeSelector.matchExpressions: Invalid value: {"MatchExpressions":[{"ScopeName":"BestEffort","Operator":"Exists","Values":null},{"ScopeName":"PriorityClass","Operator":"In","Values":["high","low"]}]}: unsupported scope applied to resource"#,
+            ],
+        ),
+        (
+            "conflicting selector scopes print spec.scopes",
+            with(
+                pods,
+                &[],
+                vec![
+                    requirement("Terminating", "Exists", &[]),
+                    requirement("NotTerminating", "Exists", &[]),
+                ],
+            ),
+            &["spec.scopeSelector.matchExpressions: Invalid value: null: conflicting scopes"],
+        ),
+        (
+            "values with an operator that takes none",
+            with(
+                pods,
+                &[],
+                vec![requirement("PriorityClass", "Exists", &["a", "b"])],
+            ),
+            &[
+                r#"spec.scopeSelector.matchExpressions.values: Invalid value: ["a","b"]: must be no value when `operator` is 'Exist' or 'DoesNotExist' for scope selector"#,
+            ],
+        ),
+        (
+            "named strings are JSON too",
+            with(pods, &[], vec![requirement("a&b", ">", &[])]),
+            &[
+                r#"spec.scopeSelector.matchExpressions.scopeName: Invalid value: "a\u0026b": unsupported scope"#,
+                r#"spec.scopeSelector.matchExpressions.operator: Invalid value: "\u003e": not a valid selector operator"#,
+            ],
+        ),
+        (
+            "unknown resource",
+            with(&[("widgets", "1")], &[], vec![]),
+            &[
+                r#"spec.hard[widgets]: Invalid value: "widgets": must be a standard resource type or fully qualified"#,
+                r#"spec.hard[widgets]: Invalid value: "widgets": must be a standard resource for quota"#,
+            ],
+        ),
+    ];
+    for (case, q, want) in cases {
+        assert_eq!(msgs(&quota_validation::validate(&q)), want, "{case}");
+    }
+    let old = with(pods, &["Terminating"], vec![]);
+    for (scopes, printed) in [
+        (&["NotTerminating"][..], r#"["NotTerminating"]"#),
+        (&[], "null"),
+    ] {
+        assert_eq!(
+            msgs(&quota_validation::validate_update(
+                &with(pods, scopes, vec![]),
+                &old
+            )),
+            [format!(
+                "spec.scopes: Invalid value: {printed}: field is immutable"
+            )],
+        );
     }
 }
 
@@ -581,4 +707,445 @@ fn pods_dynamic_is_not_served() {
     let names = || served.iter().map(|r| r["name"].as_str().unwrap());
     assert!(names().any(|n| n == "pods/resize"));
     assert!(!names().any(|n| n == "pods/dynamic"));
+}
+
+#[test]
+fn node_status_validates_resources_features_and_duplicate_addresses() {
+    let a = api();
+    let path = "/api/v1/nodes";
+    let status_path = "/api/v1/nodes/worker/status";
+    let mut node = json!({"apiVersion":"v1","kind":"Node","metadata":{"name":"worker"}});
+    for (status, field) in [
+        (json!({"capacity":{"cpu":"-1"}}), "status.capacity.cpu"),
+        (
+            json!({"allocatable":{"pods":"1500m"}}),
+            "status.allocatable.pods",
+        ),
+        (
+            json!({"nodeInfo":{"swap":{"capacity":0}}}),
+            "metadata.nodeSwapStatus.capacity",
+        ),
+        (
+            json!({"declaredFeatures":["notCamel"]}),
+            "status.declaredFeatures[0]",
+        ),
+    ] {
+        node["status"] = status;
+        let (code, body) = req(&a, Method::Post, path, &node);
+        assert_eq!(code, 422, "{body}");
+        assert_eq!(body["details"]["causes"][0]["field"], field, "{body}");
+    }
+    node["status"] = json!({"capacity":{"cpu":"500m","pods":"10"},
+        "declaredFeatures":["FeatureA","FeatureB/sub2"]});
+    let (code, mut node) = req(&a, Method::Post, path, &node);
+    assert_eq!(code, 201, "{node}");
+    let original = node.clone();
+    let addr = json!({"type":"InternalIP","address":"192.0.2.10"});
+    for (status, field) in [
+        (
+            json!({"capacity":{"example.org/gpu":"500m"}}),
+            "status.capacity.example.org/gpu",
+        ),
+        (
+            json!({"allocatable":{"memory":"-1Gi"}}),
+            "status.allocatable.memory",
+        ),
+        (json!({"addresses":[addr,addr]}), "status.addresses[1]"),
+        (
+            json!({"declaredFeatures":["FeatureB","FeatureA"]}),
+            "status.declaredFeatures[1]",
+        ),
+        (
+            json!({"declaredFeatures":["FeatureA","FeatureA"]}),
+            "status.declaredFeatures[1]",
+        ),
+    ] {
+        node["status"] = status;
+        let (code, body) = req(&a, Method::Put, status_path, &node);
+        assert_eq!(code, 422, "{body}");
+        assert_eq!(body["details"]["causes"][0]["field"], field, "{body}");
+    }
+    // A rejected write must not advance the stored resourceVersion.
+    node["status"] = json!({"allocatable":{"cpu":"250m","pods":"5"}});
+    let (code, saved) = req(&a, Method::Put, status_path, &node);
+    assert_eq!(code, 200, "{saved}");
+    assert_eq!(saved["status"]["allocatable"]["cpu"], "250m");
+    assert_ne!(
+        saved["metadata"]["resourceVersion"],
+        original["metadata"]["resourceVersion"]
+    );
+}
+
+/// API portion of v1.38's Linux "Pod Level Resources Spec and QoS" case.
+/// Use the conformance transport for both the create and the persisted read.
+#[test]
+fn pod_level_resources_spec_and_qos_over_protobuf() {
+    use crate::common::call_raw;
+    use rk_apiserver::rest::RestReply;
+    const PB: &str = "application/vnd.kubernetes.protobuf";
+    let a = api();
+    let mut pod = Pod {
+        type_meta: Pod::type_meta(),
+        ..Default::default()
+    };
+    pod.metadata.name = "testpod".into();
+    pod.metadata.namespace = "default".into();
+    let resources = list(&[("cpu", "100m"), ("memory", "100Mi")]);
+    pod.spec.resources = Some(Box::new(ResourceRequirements {
+        requests: resources.clone(),
+        limits: resources,
+        ..Default::default()
+    }));
+    pod.spec.containers = Some(
+        ["c1", "c2"]
+            .into_iter()
+            .map(|name| Container {
+                name: name.into(),
+                image: "registry.k8s.io/pause:3.10".into(),
+                ..Default::default()
+            })
+            .collect(),
+    );
+    let mut bytes = Vec::new();
+    rk_wire::encode_protobuf(&pod, &mut bytes).unwrap();
+    let get_path = format!("{PODS}/testpod");
+    for (method, path, body, code) in [
+        (Method::Post, PODS, bytes.as_slice(), 201),
+        (Method::Get, get_path.as_str(), &[][..], 200),
+    ] {
+        let RestReply::Response(response) = call_raw(&a, method, path, body, PB, PB) else {
+            panic!("expected Pod response");
+        };
+        assert_eq!(response.code, code, "{response:?}");
+        assert!(response.content_type.starts_with(PB));
+        let saved: Pod = rk_wire::decode_protobuf(&response.body, &Default::default()).unwrap();
+        assert_eq!(saved.spec.resources, pod.spec.resources);
+        assert_eq!(saved.status.qos_class, "Guaranteed");
+        assert_eq!(saved.spec.containers.as_deref().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn pod_status_rejects_invalid_conditions_qos_changes_and_bound_nominations() {
+    let a = api();
+    for (name, node) in [("free", ""), ("bound", "worker")] {
+        let pod = json!({"metadata":{"name":name},"spec":{
+            "nodeName":node,"containers":[{"name":"c","image":"example.com/test:v1"}]
+        }});
+        let (code, saved) = req(&a, Method::Post, PODS, &pod);
+        assert_eq!(code, 201, "{saved}");
+        let path = format!("{PODS}/{name}/status");
+        let update = |status: Value| {
+            let mut body = saved.clone();
+            body["status"] = status;
+            req(&a, Method::Put, &path, &body)
+        };
+        for (status, field) in [
+            (
+                json!({"conditions":[{"type":"bad type","status":"True"}]}),
+                "status.conditions[0].Type",
+            ),
+            (json!({"qosClass":"Guaranteed"}), "status.qosClass"),
+            (json!({"podIP":"10.01.0.1"}), "status.podIPs[0]"),
+            (
+                json!({"podIPs":[{"ip":"10.0.0.1"},{"ip":"10.0.0.2"}]}),
+                "status.podIPs",
+            ),
+            (
+                json!({"hostIP":"10.0.0.1","hostIPs":[{"ip":"10.0.0.2"}]}),
+                "status.hostIPs[0].ip",
+            ),
+            (
+                json!({"hostIP":"::1","hostIPs":[{"ip":"::1"},{"ip":"::2"}]}),
+                "status.hostIPs",
+            ),
+            (
+                json!({"nominatedNodeName":"Bad_Name"}),
+                "status.nominatedNodeName",
+            ),
+        ] {
+            let (code, body) = update(status);
+            assert_eq!(code, 422, "{body}");
+            assert_eq!(body["details"]["causes"][0]["field"], field, "{body}");
+        }
+        let (code, result) = update(json!({
+            "nominatedNodeName":"candidate.example.org",
+            "podIPs":[{"ip":"10.0.0.1"},{"ip":"2001:db8::1"}],
+            "hostIP":"2001:db8::2","hostIPs":[{"ip":"2001:db8::2"},{"ip":"10.0.0.2"}],
+            "conditions":[{"type":"example.org/Ready","status":"True"}]
+        }));
+        if node.is_empty() {
+            assert_eq!(code, 200, "{result}");
+            assert_eq!(result["status"]["qosClass"], "BestEffort");
+            assert_eq!(
+                result["status"]["nominatedNodeName"],
+                "candidate.example.org"
+            );
+        } else {
+            assert_eq!(code, 422, "{result}");
+            assert_eq!(
+                result["details"]["causes"][0]["reason"],
+                "FieldValueForbidden"
+            );
+        }
+    }
+}
+
+#[test]
+fn pod_status_runtime_user_id_and_group_id_ranges() {
+    let a = api();
+    for (name, os) in [
+        ("implicit", Value::Null),
+        ("linux", json!({"name":"linux"})),
+        ("windows", json!({"name":"windows"})),
+    ] {
+        let pod = json!({"metadata":{"name":name},"spec":{"os":os,
+            "containers":[{"name":"c","image":"example.com/test:v1"}]
+        }});
+        let (code, mut saved) = req(&a, Method::Post, PODS, &pod);
+        assert_eq!(code, 201, "{saved}");
+        let path = format!("{PODS}/{name}/status");
+        for field in [
+            "containerStatuses",
+            "initContainerStatuses",
+            "ephemeralContainerStatuses",
+        ] {
+            saved["status"] = json!({(field):[{"name":"c","user":{"linux":{
+                "uid":4294967296_i64, "gid":2147483648_i64,"supplementalGroups":[0,-1]
+            }}}]});
+            let (code, result) = req(&a, Method::Put, &path, &saved);
+            assert_eq!(code, 422, "{result}");
+            let causes = result["details"]["causes"].as_array().unwrap();
+            let base = format!("{field}[0].user.linux");
+            if name == "windows" {
+                assert_eq!(causes.len(), 1);
+                assert_eq!(causes[0]["reason"], "FieldValueForbidden");
+                assert_eq!(causes[0]["field"], format!("status.{base}"));
+            } else {
+                assert_eq!(causes.len(), 3, "{result}");
+                for (cause, suffix) in causes.iter().zip(["uid", "gid", "supplementalGroups[1]"]) {
+                    assert_eq!(cause["field"], format!("status.{base}.{suffix}"));
+                }
+            }
+        }
+        if name != "windows" {
+            saved["status"] = json!({"containerStatuses":[{"name":"c","user":{"linux":{
+                "uid":4294967295_i64,"gid":2147483647,"supplementalGroups":[0,2147483647]
+            }}}]});
+            let (code, result) = req(&a, Method::Put, &path, &saved);
+            assert_eq!(code, 200, "{result}");
+            assert_eq!(
+                result["status"]["containerStatuses"][0]["user"]["linux"]["uid"],
+                4294967295_i64
+            );
+        }
+    }
+}
+
+#[test]
+fn pod_status_resource_health_validates_device_ids_messages_and_ephemeral_containers() {
+    let a = api();
+    let pod = json!({"metadata":{"name":"health"},"spec":{
+        "containers":[{"name":"c","image":"example.com/test:v1","resources":{"requests":{"cpu":"1"}}}]
+    }});
+    let (code, mut saved) = req(&a, Method::Post, PODS, &pod);
+    assert_eq!(code, 201, "{saved}");
+    let path = format!("{PODS}/health/status");
+    let allocation = json!({"name":"cpu","resources":[
+        {"resourceID":"a","health":"Unknown","message":""},
+        {"resourceID":"a","health":"Fail","message":"é".repeat(513)}
+    ]});
+    for field in [
+        "containerStatuses",
+        "initContainerStatuses",
+        "ephemeralContainerStatuses",
+    ] {
+        saved["status"] = json!({(field):[{"name":"c","allocatedResourcesStatus":[allocation]}]});
+        let (code, result) = req(&a, Method::Put, &path, &saved);
+        assert_eq!(code, 422, "{result}");
+        let causes = result["details"]["causes"].as_array().unwrap();
+        let base = format!("status.{field}[0].allocatedResourcesStatus");
+        if field == "ephemeralContainerStatuses" {
+            assert_eq!(causes.len(), 1);
+            assert_eq!(causes[0]["field"], base);
+            assert_eq!(causes[0]["reason"], "FieldValueForbidden");
+        } else {
+            assert_eq!(causes.len(), 4, "{result}");
+            for (cause, suffix) in
+                causes
+                    .iter()
+                    .zip(["[0].message", "[1].health", "[1].message", "[1].resourceID"])
+            {
+                assert_eq!(cause["field"], format!("{base}[0].resources{suffix}"));
+            }
+        }
+    }
+    saved["status"] = json!({"containerStatuses":[{"name":"c","allocatedResourcesStatus":[{"name":"cpu","resources":[
+        {"resourceID":"a","health":"Unhealthy","message":"é".repeat(512)},
+        {"resourceID":"b","health":"Healthy"}
+    ]}]}]});
+    let (code, result) = req(&a, Method::Put, &path, &saved);
+    assert_eq!(code, 200, "{result}");
+}
+
+#[test]
+fn pod_status_extended_resource_claim_mapping_errors_follow_upstream_paths() {
+    let a = api();
+    let pod = json!({"metadata":{"name":"mapping"},"spec":{
+        "containers":[{"name":"c","image":"example.com/test:v1","resources":{"limits":{"example.com/gpu":"1"}}}]
+    }});
+    let (code, saved) = req(&a, Method::Post, PODS, &pod);
+    assert_eq!(code, 201, "{saved}");
+    let path = format!("{PODS}/mapping/status");
+    let update = |claim: Value| {
+        let mut body = saved.clone();
+        body["status"] = json!({"extendedResourceClaimStatus":claim});
+        req(&a, Method::Put, &path, &body)
+    };
+    let mapping = json!({"containerName":"c","resourceName":"example.com/gpu","requestName":"gpu"});
+    for (claim, fields) in [
+        (json!({}), vec!["requestMappings", "resourceClaimName"]),
+        (
+            json!({"resourceClaimName":"Bad_Name","requestMappings":[
+                {"containerName":"unknown","resourceName":"example.com/gpu","requestName":"Bad_Name"},
+                {"containerName":"c","resourceName":"example.com/other","requestName":"other"}
+            ]}),
+            vec![
+                "requestMappings[0].containerName",
+                "requestName",
+                "requestMappings[1].resourceName",
+                "resourceClaimName",
+            ],
+        ),
+        (
+            json!({"resourceClaimName":"generated","requestMappings":[mapping,mapping]}),
+            vec![
+                "requestMappings[1].containerName",
+                "requestMappings[1].resourceName",
+                "requestMappings[1].requestName",
+            ],
+        ),
+    ] {
+        let (code, result) = update(claim);
+        assert_eq!(code, 422, "{result}");
+        let causes = result["details"]["causes"].as_array().unwrap();
+        assert_eq!(causes.len(), fields.len(), "{result}");
+        for (cause, field) in causes.iter().zip(fields) {
+            assert_eq!(
+                cause["field"],
+                format!("status.extendedResourceClaimStatus.{field}")
+            );
+        }
+    }
+    let (code, result) =
+        update(json!({"resourceClaimName":"generated","requestMappings":[mapping]}));
+    assert_eq!(code, 200, "{result}");
+}
+
+#[test]
+fn pod_status_image_volume_digest_is_dropped_unless_already_in_use() {
+    let a = api();
+    let pod = json!({"metadata":{"name":"digest"},"spec":{
+        "containers":[{"name":"c","image":"example.com/test:v1"}]
+    }});
+    let (code, mut body) = req(&a, Method::Post, PODS, &pod);
+    assert_eq!(code, 201, "{body}");
+    let path = format!("{PODS}/digest");
+    let target = format!("{path}/status");
+    let fields = [
+        "containerStatuses",
+        "initContainerStatuses",
+        "ephemeralContainerStatuses",
+    ];
+    let volume = json!({"image":{"imageRef":"example.com/image@sha256:abcd"}});
+    let report = |pod: &mut Value| {
+        for field in fields {
+            pod["status"][field] = json!([{"name":"c","volumeMounts":[{
+                "name":"image","mountPath":"/image","readOnly":true,"volumeStatus":volume
+            }]}]);
+        }
+        req(&a, Method::Put, &target, pod)
+    };
+    let (code, saved) = report(&mut body);
+    assert_eq!(code, 200, "{saved}");
+    for field in fields {
+        let mount = &saved["status"][field][0]["volumeMounts"][0];
+        assert_eq!(mount["mountPath"], "/image");
+        assert_eq!(mount["readOnly"], true);
+        assert!(mount.get("volumeStatus").is_none(), "{saved}");
+    }
+    edit_stored(&a, PODS_KIND.key("default", "digest"), |pod: &mut Pod| {
+        pod.status.ephemeral_container_statuses[0].volume_mounts[0].volume_status =
+            Some(Box::new(rk_api_core::VolumeStatus {
+                image: Some(Box::new(rk_api_core::ImageVolumeStatus {
+                    image_ref: "prior".into(),
+                })),
+            }));
+    });
+    let (code, mut current) = req(&a, Method::Get, &path, &Value::Null);
+    assert_eq!(code, 200, "{current}");
+    let (code, saved) = report(&mut current);
+    assert_eq!(code, 200, "{saved}");
+    for field in fields {
+        assert_eq!(
+            saved["status"][field][0]["volumeMounts"][0]["volumeStatus"],
+            volume
+        );
+    }
+}
+
+#[test]
+fn endpoints_warn_on_user_managed_ready_and_not_ready_addresses() {
+    use rk_api_core::{EndpointAddress, EndpointSubset, Endpoints};
+    use rk_apiserver::ApiKind;
+    let address = |ip: &str| EndpointAddress {
+        ip: ip.into(),
+        ..Default::default()
+    };
+    let mut ep = Endpoints {
+        subsets: vec![EndpointSubset {
+            addresses: vec![address("10.0.0.1"), address("2001:DB8::2")],
+            not_ready_addresses: vec![address("010.0.0.3")],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let expected = [
+        r#"subsets[0].addresses[1].ip: IPv6 address "2001:DB8::2" should be in RFC 5952 canonical format ("2001:db8::2")"#,
+        r#"subsets[0].notReadyAddresses[0].ip: non-standard IP address "010.0.0.3" is invalid: use "10.0.0.3""#,
+    ];
+    assert_eq!(ep.warnings_on_create(), expected);
+    assert_eq!(ep.warnings_on_update(&ep), expected);
+    ep.metadata.labels = Some(
+        [(
+            "endpoints.kubernetes.io/managed-by".into(),
+            "endpoint-controller".into(),
+        )]
+        .into(),
+    );
+    assert!(ep.warnings_on_create().is_empty());
+    assert!(ep.warnings_on_update(&ep).is_empty());
+}
+
+#[test]
+fn namespace_generated_name_is_labeled_and_client_status_is_discarded() {
+    let a = api();
+    let path = "/api/v1/namespaces";
+    let key = "kubernetes.io/metadata.name";
+    let request = json!({
+        "metadata":{"generateName":"space-","labels":{(key):"spoofed","owner":"test"}},
+        "status":{"phase":"Terminating","conditions":[{"type":"NamespaceContentRemaining","status":"True"}]}
+    });
+    let (code, saved) = req(&a, Method::Post, path, &request);
+    assert_eq!(code, 201, "{saved}");
+    let name = saved["metadata"]["name"].as_str().unwrap();
+    assert!(name.starts_with("space-"));
+    let (code, stored) = req(&a, Method::Get, &format!("{path}/{name}"), &Value::Null);
+    assert_eq!(code, 200, "{stored}");
+    for ns in [&saved, &stored] {
+        assert_eq!(ns["metadata"]["labels"][key], name, "{ns}");
+        assert_eq!(ns["metadata"]["labels"]["owner"], "test");
+        assert_eq!(ns["status"], json!({"phase":"Active"}));
+        assert_eq!(ns["spec"]["finalizers"], json!(["kubernetes"]));
+    }
 }

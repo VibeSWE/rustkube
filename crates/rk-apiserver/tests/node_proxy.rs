@@ -4344,6 +4344,12 @@ async fn spdy_port_forward_session(
     };
     let resp = rig.send(Some("streamer"), method, path, headers, b"").await;
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS, "{path}");
+    if websocket {
+        assert_eq!(
+            resp.headers()["sec-websocket-protocol"],
+            "SPDY/3.1+portforward.k8s.io"
+        );
+    }
     let io = TokioIo::new(hyper::upgrade::on(resp).await.unwrap());
     if websocket {
         let tunnel = WsTunnel::new(io, Role::Client, 1 << 20);
@@ -6699,4 +6705,88 @@ async fn connect_admission_decodes_colon_escaped_proxy_path_like_go_url_path() {
             "validate-path:denysummary-pod:/reports/v1:summary".to_owned(),
         ]
     );
+}
+
+/// Kubernetes 1.38 test/e2e/apimachinery/websocket_streaming.go offers
+/// only v5. The pipe backend cannot produce output until it sees stdin EOF.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_v5_only_exec_and_attach_deliver_stdin_eof() {
+    let rig = Rig::start().await;
+    for (route, expected, status) in [
+        (
+            "exec?command=upper&command=3&container=app",
+            "OUT:ABCD1234",
+            status::Outcome::ExitCode(3),
+        ),
+        (
+            "attach?container=app",
+            "ATTACH:ABCD1234",
+            status::Outcome::Success,
+        ),
+    ] {
+        let path = format!(
+            "/api/v1/namespaces/default/pods/web/{route}&stdin=true&stdout=true&stderr=true"
+        );
+        let response = ws_exec_as(
+            &rig,
+            "streamer",
+            &path,
+            "v5.channel.k8s.io",
+            StreamProtocol::V5,
+            &stdin_then_close(b"abcd1234"),
+        )
+        .await;
+        assert_eq!(response.stdout, expected.as_bytes());
+        assert_eq!(response.status, status);
+    }
+    rig.wait_tunnels_closed().await;
+}
+
+/// The v1.38 client does not send a data-stream FIN after writing its
+/// request. Backend EOF must terminate both streams, with no error payload.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_port_forward_backend_eof_without_client_fin() {
+    let rig = Rig::start().await;
+    let path = "/api/v1/namespaces/default/pods/web/portforward";
+    for bind in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+        let listener = TcpListener::bind((bind, 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let backend = async move {
+            let (mut socket, peer) = listener.accept().await.unwrap();
+            assert!(peer.ip().is_loopback());
+            let mut request = [0; 3];
+            socket.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request, b"def");
+            for _ in 0..10 {
+                socket.write_all(&[b'x'; 10]).await.unwrap();
+            }
+            socket.shutdown().await.unwrap();
+        };
+        let (session, conn) = spdy_port_forward_session(&rig, path, true).await;
+        let client = async {
+            let mut streams = spdy_pf::open(&session, port, "0").await.unwrap();
+            streams.data.send(b"def").await.unwrap();
+            let data = async {
+                let mut reply = Vec::new();
+                while let Some(bytes) = streams.data.recv().await.unwrap() {
+                    reply.extend_from_slice(&bytes);
+                }
+                assert_eq!(reply, [b'x'; 100]);
+            };
+            let errors = async {
+                while let Some(bytes) = streams.error.recv().await.unwrap() {
+                    assert!(bytes.is_empty(), "{bytes:?}");
+                }
+            };
+            tokio::join!(data, errors);
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(backend, client);
+        })
+        .await
+        .expect("tunnel waited for client FIN");
+        session.close();
+        let _closed = conn.await;
+    }
+    rig.wait_tunnels_closed().await;
 }
