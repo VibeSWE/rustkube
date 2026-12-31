@@ -2083,6 +2083,27 @@ class Cluster:
                 raise HarnessError(f"timed out waiting for {desc} ({timeout:.0f}s){': ' + last if last else ''}")
             time.sleep(interval)
 
+    def wait_for_startup_pods(self, desc: str, fn) -> str:
+        try:
+            return self.wait(desc, fn, timeout=300, interval=3)
+        except HarnessError as failure:
+            # A Ready node may start evicting pods after the initial node check.
+            # Sample only on failure, without exposing messages or taint values.
+            try:
+                result = self.kubectl("get", "nodes", "-o", "json", timeout=5)
+                nodes = {n["metadata"]["name"]: n for n in json.loads(result["stdout"])["items"]}
+                pressure = []
+                for role in self.plan.roles():
+                    node = nodes.get(self.plan.node_name(role), {})
+                    for condition in ("DiskPressure", "MemoryPressure", "PIDPressure", "NetworkUnavailable"):
+                        if _cond(node, condition) == "True":
+                            pressure.append(f"{role}={condition}")
+            except (HarnessError, OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
+                pressure = []
+            if pressure:
+                raise HarnessError(f"{failure} (node conditions: {', '.join(pressure)})") from failure
+            raise
+
     def run_checks(self) -> None:
         p = self.plan
         names = {r: p.node_name(r) for r in ROLES}
@@ -2133,8 +2154,8 @@ class Cluster:
 
             return fn
 
-        self.check("schedule-nodeselector", lambda: self.wait("sleepers Running", running({"sleep-a": names["server"], "sleep-b": names["agent"]}), timeout=300, interval=3))
-        self.check("schedule-nodename", lambda: self.wait("web pods Running", running({"web-a": names["server"], "web-b": names["agent"]}), timeout=300, interval=3))
+        self.check("schedule-nodeselector", lambda: self.wait_for_startup_pods("sleepers Running", running({"sleep-a": names["server"], "sleep-b": names["agent"]})))
+        self.check("schedule-nodename", lambda: self.wait_for_startup_pods("web pods Running", running({"web-a": names["server"], "web-b": names["agent"]})))
 
         def succeeded(name: str, node: str):
             return lambda: self.wait(f"{name} Succeeded", lambda: check_pod_succeeded(pods().get(name), name, node), timeout=240, interval=3)
