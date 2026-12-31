@@ -171,6 +171,20 @@ class PlanTest(unittest.TestCase):
         for feat in plan.FEATURE_PROBES:
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in f), f"missing probe Feature:{feat}")
 
+    def test_linux_node_log_queries_include_ssh_probes(self):
+        probes = [n for n in self.names if "[Feature:NodeLogQuery]" in n]
+        selected = [n for n in probes if plan.in_features_tier(n)]
+        self.assertEqual(len(selected), 6)
+        self.assertFalse(any("Microsoft-Windows" in n for n in selected))
+        ssh = [n for n in selected if "[Provider:" in n]
+        self.assertEqual(len(ssh), 2)
+        self.assertTrue(any("last three lines" in n for n in ssh))
+        self.assertTrue(any("pattern container" in n for n in ssh))
+        for n in ssh:
+            self.assertFalse(plan.in_features_tier(n.replace("gce,aws,local,azure", "gce")))
+            self.assertFalse(plan.in_features_tier(n + " [Alpha]"))
+            self.assertFalse(plan.in_disruptive_tier(n))
+
     def test_zones_tier(self):
         z = {n for n in self.names if plan.in_tier(n, "zones")}
         self.assertLess(z, {n for n in self.names if plan.in_tier(n, "all")})
@@ -247,6 +261,24 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(rows[0][3], "by-design" if want else "gap")
                 text = compare.render(rows, counts, [], {}, True, False, (), why)
                 self.assertEqual("### Deliberate differences (1;" in text, want)
+
+    def test_known_storage_failure_cannot_mask_another_failure(self):
+        name = next(n for n in self.names if "subPath should remount stale subpath bind mount" in n)
+        owners = {name: "s00"}
+        known = ("failure", "subPath bind-mount target must exist")
+        for other in [("failure", "mount timed out"), ("error", "interrupted")]:
+            for attempts in [(known, other), (other, known)]:
+                with tempfile.TemporaryDirectory() as d:
+                    for i, (kind, message) in enumerate(attempts):
+                        directory = os.path.join(d, "s00", str(i))
+                        os.makedirs(directory)
+                        case = ET.Element("testcase", name="[It] " + name, status="failed")
+                        ET.SubElement(case, kind, message=message)
+                        ET.ElementTree(case).write(os.path.join(directory, "junit_01.xml"))
+                    states, _ = compare.load_side(d, owners)
+                    _, counts, _ = compare.compare([name], states, {name: "pass"},
+                                                   deliberate=compare.by_design(d, owners))
+                    self.assertEqual(counts, {"gap": 1})
 
     def test_only_picks_matching_specs_of_the_tier(self):
         p = plan.build_plan(self.names, "default", 1, only=r"AppArmor load")

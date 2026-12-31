@@ -734,6 +734,31 @@ class Rendering(unittest.TestCase):
             finally:
                 t.sh, t.UNIT_FILE_DIR = orig
 
+    def test_worker_journals_its_own_agent_log_under_kubelet(self):
+        p = plan(cni_profile="conformance", kubelet_service=True, node_log_query=True)
+        paths = p.paths("agent")
+        unit = p.unit("agent", "agent")
+        with (tempfile.TemporaryDirectory() as d,
+              mock.patch.object(t, "UNIT_FILE_DIR", d),
+              mock.patch.object(t, "sh", return_value=(0, "", "")) as sh,
+              mock.patch.object(t.Plan, "paths", return_value=dict(paths, workdir=d)),
+              mock.patch.object(t, "_rt_socket_ready", return_value=True),
+              mock.patch.object(t, "unit_state", return_value=("loaded", "active")),
+              mock.patch.object(t.time, "sleep")):
+            t.start_agent_units(p, "agent")
+            worker = Path(d, unit).read_text()
+            self.assertIn("PartOf=kubelet.service\n", worker)
+            self.assertIn("Restart=always\n", worker)
+            journal = Path(d, "kubelet.service")
+            self.assertFalse(journal.is_symlink())
+            text = journal.read_text()
+            self.assertIn(f"Wants={unit}\n", text)
+            self.assertIn("StandardOutput=journal\n", text)
+            self.assertIn(f"ExecStart=/usr/bin/tail -n +1 -F {paths['log']}\n", text)
+            sh.assert_any_call(["systemctl", "start", "kubelet.service"], timeout=60)
+            self.assertTrue(t._stop_kubelet_journal(p.run_id))
+            self.assertFalse(journal.exists())
+
     def test_kubelet_journal_command_copies_the_node_agent_lines(self):
         with tempfile.TemporaryDirectory() as d:
             log = os.path.join(d, "server.log")

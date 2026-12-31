@@ -11,8 +11,8 @@ Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list
   default   untagged specs, [Serial] (non-disruptive) specs, default-on [FeatureGate:*] / [Beta]
             specs, plus the production-relevant [Feature:*] allowlist (FEATURE_ALLOW)
   slow      the [Slow] specs that otherwise pass the default filters
-  features  opt-in production [Feature:*] probe tier (FEATURE_PROBES: DRA, InPlacePodVerticalScaling,
-            LoadBalancer, VolumeAttributesClass, UserNamespacesSupport)
+  features  opt-in production [Feature:*] probe tier (FEATURE_PROBES), including NodeLogQuery
+            checks that read the Linux journal over SSH with --provider=local
   ipv6-egress  experimental Internet connectivity on hosts with a public IPv6 route
   dualstack Linux IPv6DualStack specs on isolated IPv4-primary dual-stack nodes
   zones     the default/slow specs that say more on a larger cluster (six nodes, two in each of three
@@ -125,6 +125,12 @@ def exclusion_reason(name):
 def in_features_tier(name):
     """True when a spec belongs to the opt-in FEATURE_PROBES tier (disjoint from default/slow)."""
     tg = tags(name)
+    if "Feature:NodeLogQuery" in tg:
+        # Both feature runners provide SSH. v1.38 tags the Windows event log
+        # probes as sig-node too, with no Windows tag.
+        if "Microsoft-Windows-Security-SPP" in name:
+            return False
+        tg = [t for t in tg if t != _SSH_TAG]
     if _base_exclusion(tg) is not None or _ISCSI in tg:
         return False
     feats = [t[len("Feature:"):] for t in tg if t.startswith("Feature:")]

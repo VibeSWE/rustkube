@@ -133,7 +133,7 @@ def load_side(root, owners):
 
 def by_design(root, owners):
     """{spec: why} for the planned specs whose failure is exactly a BY_DESIGN check."""
-    out = {}
+    out, unexpected = {}, set()
     for path in junit_files(root) if root and os.path.isdir(root) else []:
         try:
             tree = ET.parse(path)
@@ -141,14 +141,22 @@ def by_design(root, owners):
             continue  # load_side warned
         for tc in tree.getroot().iter("testcase"):
             n = spec_name(tc.get("name") or "")
-            f = tc.find("failure")
-            if n not in owners or f is None:
+            if n not in owners or tc_state(tc) != "fail":
                 continue
+            # Every failing attempt must match one known check. An error,
+            # additional failure or unexplained retry keeps the gap visible.
+            failures = tc.findall("failure")
+            if len(failures) != 1 or tc.find("error") is not None:
+                unexpected.add(n)
+                continue
+            f = failures[0]
             msg = " ".join(((f.get("message") or "") + " " + (f.text or "")).split()) + " "
             why = next((w for nr, mr, w in BY_DESIGN if nr.search(n) and mr.search(msg)), None)
             if why:
                 out[n] = why
-    return out
+            else:
+                unexpected.add(n)
+    return {n: why for n, why in out.items() if n not in unexpected}
 
 
 def unmatched(root, wanted, rename=lambda n: n):

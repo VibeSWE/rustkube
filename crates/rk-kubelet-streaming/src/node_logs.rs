@@ -18,9 +18,8 @@
 //!   [`MAX_OUTPUT_BYTES`] each. `journalctl` is killed at a bound, when the client goes
 //!   away and on server shutdown.
 //!
-//! Differences from upstream: directories are not listed, an invalid `pattern` is
-//! reported by `journalctl` in the body rather than as `406`, and an answer cut at a
-//! bound says so in its last line.
+//! Directories are not listed and truncated answers carry a notice. Pattern
+//! validation uses Rust regex syntax, which differs in some details from Go's.
 
 use std::fs::File;
 use std::io::{self, Read as _};
@@ -267,6 +266,13 @@ fn parse(path: &str, query: &Query) -> Result<Option<Wanted>, Refusal> {
             return Err(refused(format!(
                 "pattern: Invalid value: contains NUL or is longer than {MAX_PATTERN_LEN} bytes"
             )));
+        }
+        // Reject malformed patterns before committing a 200 and starting journalctl.
+        // Parse only; the journal performs the actual matching.
+        if regex_syntax::parse(p).is_err() {
+            return Err(refused(
+                "pattern: Invalid value: invalid regular expression",
+            ));
         }
     }
     match (files.as_slice(), services.is_empty()) {
@@ -681,6 +687,9 @@ mod tests {
             &long,
             &pattern,
             "query=a&pattern=%00",
+            "query=a&pattern=%5B",
+            "query=a&pattern=(unclosed",
+            "query=a&pattern=[z-a]",
             "query=a&query=b&query=c&query=d&query=e",
             "query=/a&query=/b",
             "query=/a&query=b",
