@@ -1575,6 +1575,80 @@ class DriverEndToEnd(unittest.TestCase):
         rep = json.loads(Path(self.report).read_text())
         return rc, rep, err.getvalue()
 
+    def test_cold_start_image_and_explicit_override_reach_every_probe(self):
+        for extra, expected in [((), t.DEFAULT_IMAGE), (("--image", "example.org/local/alpine:3.21"), "example.org/local/alpine:3.21")]:
+            fr = FakeNodes()
+            rc, rep, _ = self.go(fr, *extra)
+            self.assertEqual(rc, 0, rep)
+            images = {p["spec"]["containers"][0]["image"] for p in fr.applied.values() if p["kind"] == "Pod"}
+            self.assertEqual(images, {expected})
+        self.assertRegex(t.DEFAULT_IMAGE, r"^mirror\.gcr\.io/library/alpine:3\.21@sha256:[0-9a-f]{64}$")
+
+    def test_pending_after_binding_reports_both_nodes_before_teardown(self):
+        fr = FakeNodes()
+        original = fr.kubectl
+        now = 0
+
+        def pending(p, args, stdin):
+            nonlocal now
+            if args[:2] == ["get", "--raw"] and "/events?" in args[2]:
+                self.assertIn(f"/namespaces/{p.namespace()}/events?limit=100", args[2])
+                event = {"type": "Warning", "involvedObject": {"kind": "Pod", "name": "sleep-a"},
+                         "reason": "Failed", "message": "Failed to pull image: 502 https://auth.docker.io/?sensitive"}
+                return {"rc": 0, "stdout": json.dumps({"items": [event] * 100})}
+            response = original(p, args, stdin)
+            if args[2:4] == ["get", "pods"]:
+                items = json.loads(response["stdout"])["items"]
+                pod = next(i for i in items if i["metadata"]["name"] == "sleep-a")
+                pod["status"] = {"phase": "Pending", "podIP": "10.247.0.7", "conditions": [{"type": "Ready", "status": "False"}],
+                                 "containerStatuses": [{"name": "main", "state": {"waiting": {
+                                     "reason": "ImagePullBackOff", "message": "sensitive" * 5000}}}]}
+                response["stdout"] = json.dumps({"items": items})
+                now = 300
+            return response
+
+        fr.kubectl = pending
+        with mock.patch.object(t.time, "monotonic", side_effect=lambda: now), mock.patch.object(t.time, "sleep") as delay:
+            rc, rep, log = self.go(fr, cmd="up")
+        delay.assert_not_called()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rep["verdict"], "fail")
+        failure = rep["checks"][-1]
+        self.assertEqual(failure["name"], "schedule-nodeselector")
+        self.assertIn("sleepers Running (300s)", failure["detail"])
+        self.assertIn("sleep-a@rk2n-abcd1234-cp Pending Ready=False IP=10.247.0.7", failure["detail"])
+        self.assertIn("main waiting ImagePullBackOff", failure["detail"])
+        self.assertIn("sleep-b@rk2n-abcd1234-wk Running", failure["detail"])
+        self.assertEqual(failure["detail"].count("sleep-a: Failed (failed to pull image, auth.docker.io, 502)"), 1)
+        self.assertIn(failure["detail"], log)
+        self.assertNotIn("sensitive", log)
+        self.assertEqual(fr.calls[-2:], [("agent", "teardown"), ("server", "teardown")])
+
+    def test_warning_collection_is_bounded_and_best_effort(self):
+        cluster = t.Cluster(plan(), [])
+        for response in ({"rc": 1}, {"rc": 0, "stdout": "truncated"}, t.HarnessError("ssh timeout")):
+            with mock.patch.object(cluster, "node_call", side_effect=[response]) as call:
+                self.assertEqual(cluster.pod_warnings("ns", {}), "pod warnings unavailable")
+            call.assert_called_once()
+            self.assertEqual(call.call_args.kwargs["timeout"], 7)
+            self.assertEqual(call.call_args.args[2]["timeout"], 4)
+
+    def test_snapshot_distinguishes_unscheduled_from_failed_network_probe(self):
+        pods = {
+            "sleep-a": {"status": {"conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]}},
+            "net-a-to-b": {"spec": {"nodeName": "cp"}, "status": {"phase": "Failed", "podIP": "10.247.0.4",
+                            "containerStatuses": [{"name": "main", "state": {"terminated": {"reason": "Error", "exitCode": 1}}}]}},
+            "web-b": {"status": {"reason": "x" * 9999}},
+            "other": {"status": {"reason": "unrelated"}},
+        }
+        detail = t.pod_snapshot(pods)
+        self.assertIn("sleep-a@unbound", detail)
+        self.assertIn("PodScheduled=Unschedulable", detail)
+        self.assertIn("net-a-to-b@cp Failed", detail)
+        self.assertIn("IP=10.247.0.4 main terminated Error 1", detail)
+        self.assertNotIn("unrelated", detail)
+        self.assertLess(len(detail), 1000)
+
     def test_happy_path(self):
         fr = FakeNodes()
         rc, rep, _ = self.go(fr, "--run-cmd", "kubectl get nodes", "--conformance-focus", "multinode", "--e2e-test", "/opt/e2e.test")

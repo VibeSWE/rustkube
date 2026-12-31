@@ -112,7 +112,9 @@ AGENT_BINS = ("rustkube", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC = Path("/proc")
 DEFAULT_REMOTE_BASE = "/var/lib/rk-two-node"
-DEFAULT_IMAGE = "docker.io/library/alpine:3.21"
+# All bootstrap pods share this image. Pin the multi-platform Alpine 3.21
+# index on the public mirror so cold starts don't depend on Docker Hub auth.
+DEFAULT_IMAGE = "mirror.gcr.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
 
 DEFAULT_API_PORT = 16443
 DEFAULT_METRICS_PORT = 16260
@@ -2107,6 +2109,38 @@ class Cluster:
                 raise HarnessError(f"{failure} (node conditions: {', '.join(pressure)})") from failure
             raise
 
+    def pod_warnings(self, ns: str, pods: dict[str, dict]) -> str:
+        """One best-effort page. Never log raw events, URLs or command output."""
+        path = f"/api/v1/namespaces/{ns}/events?limit=100&fieldSelector=type%3DWarning"
+        try:
+            res = self.node_call("server", "kubectl", {"args": ["get", "--raw", path], "stdin": None, "timeout": 4}, timeout=7)
+            if res["rc"]:
+                return "pod warnings unavailable"
+            warnings = []
+            for event in json.loads(res["stdout"])["items"][:100]:
+                obj = event.get("involvedObject") or {}
+                name = obj.get("name")
+                if obj.get("kind") != "Pod" or name not in pods or event.get("type") != "Warning":
+                    continue
+                # Categorize common errors without echoing registry credentials
+                # or signed download URLs from a runtime error.
+                msg = event.get("message", "").lower()
+                hints = ("failed to pull image", "auth.docker.io", "mirror.gcr.io", "unauthorized",
+                         "rate limit", "timeout", "connection refused", "no such host", "certificate",
+                         "sandbox", "cni", "mount")
+                tags = [h for h in hints if h in msg]
+                status = re.search(r"\b(?:401|403|404|429|5[0-9]{2})\b", msg)
+                if status:
+                    tags.append(status.group())
+                reason = event.get("reason", "")
+                warning = f"{name}: {reason}" + (f" ({', '.join(tags)})" if tags else "")
+                warning = " ".join(warning.split())[:160]
+                if warning not in warnings:
+                    warnings.append(warning)
+            return "warnings: " + "; ".join(warnings[-8:]) if warnings else ""
+        except (HarnessError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return "pod warnings unavailable"
+
     def run_checks(self) -> None:
         p = self.plan
         names = {r: p.node_name(r) for r in ROLES}
@@ -2150,18 +2184,34 @@ class Cluster:
         def pods() -> dict[str, dict]:
             return {i["metadata"]["name"]: i for i in self.kjson("-n", ns, "get", "pods").get("items", [])}
 
+        def wait_pods(desc: str, predicate, *, startup: bool = False):
+            latest = {}
+
+            def poll():
+                nonlocal latest
+                latest = pods()
+                return predicate(latest)
+
+            try:
+                if startup:
+                    return self.wait_for_startup_pods(desc, poll)
+                return self.wait(desc, poll, timeout=240, interval=3)
+            except HarnessError as exc:
+                # Failed `up` deletes the namespace before the nightly driver
+                # can inspect it. Reuse the last poll and bound event collection
+                # separately, including the SSH transport.
+                detail = pod_snapshot(latest)
+                warnings = self.pod_warnings(ns, latest)
+                raise type(exc)(" | ".join(filter(None, (str(exc), detail, warnings)))) from exc
+
         def running(want: dict[str, str]):
-            def fn() -> str | None:
-                got = pods()
-                return "; ".join(check_pod_running(got.get(n), n, node) for n, node in want.items())
+            return lambda got: "; ".join(check_pod_running(got.get(n), n, node) for n, node in want.items())
 
-            return fn
-
-        self.check("schedule-nodeselector", lambda: self.wait_for_startup_pods("sleepers Running", running({"sleep-a": names["server"], "sleep-b": names["agent"]})))
-        self.check("schedule-nodename", lambda: self.wait_for_startup_pods("web pods Running", running({"web-a": names["server"], "web-b": names["agent"]})))
+        self.check("schedule-nodeselector", lambda: wait_pods("sleepers Running", running({"sleep-a": names["server"], "sleep-b": names["agent"]}), startup=True))
+        self.check("schedule-nodename", lambda: wait_pods("web pods Running", running({"web-a": names["server"], "web-b": names["agent"]}), startup=True))
 
         def succeeded(name: str, node: str):
-            return lambda: self.wait(f"{name} Succeeded", lambda: check_pod_succeeded(pods().get(name), name, node), timeout=240, interval=3)
+            return lambda: wait_pods(f"{name} Succeeded", lambda got: check_pod_succeeded(got.get(name), name, node))
 
         self.check("pod-to-api-direct-a", succeeded("api-direct-a", names["server"]))
         self.check("pod-to-api-direct-b", succeeded("api-direct-b", names["agent"]))
@@ -2605,6 +2655,33 @@ def pod_wait_detail(pod: dict) -> str:
     return " reasons=" + ",".join(list(codes)[:4]) if codes else ""
 
 
+def pod_snapshot(pods: dict[str, dict]) -> str:
+    """Bounded status-only view of the two nodes, including sibling probes."""
+    rows = []
+    for name in ("sleep-a", "sleep-b", "web-a", "web-b", "api-direct-a", "api-direct-b",
+                 "api-svc-a", "api-svc-b", "net-a-to-b", "net-b-to-a"):
+        if name not in pods:
+            continue
+        pod = pods[name]
+        st = pod.get("status") or {}
+        node = (pod.get("spec") or {}).get("nodeName") or "unbound"
+        parts = [f"{name}@{node} {st.get('phase')} Ready={_cond(pod, 'Ready')} IP={st.get('podIP') or '-'}"]
+        if st.get("reason"):
+            parts.append(str(st["reason"]))
+        for key in ("initContainerStatuses", "containerStatuses"):
+            for container in (st.get(key) or [])[:2]:
+                state = container.get("state") or {}
+                for kind in ("waiting", "terminated"):
+                    info = state.get(kind)
+                    if info is not None:
+                        parts.append(f"{container.get('name')} {kind} {info.get('reason', '')} {info.get('exitCode', '')}")
+        for c in (st.get("conditions") or [])[:8]:
+            if c.get("status") != "True" and c.get("reason"):
+                parts.append(f"{c.get('type')}={c['reason']}")
+        rows.append(" ".join(" ".join(parts).split())[:320])
+    return " | ".join(rows)
+
+
 def check_pod_running(pod: dict | None, name: str, node: str) -> str:
     expect(pod is not None, f"pod {name} missing")
     st = pod.get("status") or {}
@@ -2747,7 +2824,7 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help=f"both kubelets: --enable-system-log-query; node A: a {KUBELET_ALIAS} with the kubelet's log in the journal",
         )
-        sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
+        sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"Alpine-compatible image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
         sp.add_argument(
             "--cni-profile",
