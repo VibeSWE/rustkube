@@ -29,7 +29,7 @@ on:
         type: string
         default: ""
       tier:
-        description: "default (~436 specs), slow (~143 [Slow]), all, serial (9 pure [Serial]), or phase2 (systemd restart + podresources + read-only CRI socket, procs=1)"
+        description: "default, slow, all, serial (includes cgroup v2 NoSwap), or phase2 (systemd restart + podresources + read-only CRI socket, procs=1)"
         type: choice
         options: [default, slow, all, serial, phase2]
         default: default

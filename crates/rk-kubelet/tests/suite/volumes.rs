@@ -3161,8 +3161,7 @@ async fn image_volumes_are_pulled_per_policy_and_bound_read_only() {
 /// `ImagePullBackOff` as the waiting state of every container mounting it;
 /// the pull is retried after the back-off and the pod then starts.
 /// `pullPolicy: Never` with an absent image is `ErrImageNeverPull` (never
-/// pulled), and a propagating `mountPropagation` on an image volume is
-/// refused (read-only mounts never propagate).
+/// pulled). Image volumes are read-only and refuse `Bidirectional`.
 #[tokio::test(start_paused = true)]
 async fn image_volume_pull_failures_report_and_recover() {
     const FLAKY: &str = "registry.local/flaky-vol:1.0";

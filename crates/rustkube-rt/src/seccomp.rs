@@ -22,6 +22,7 @@ const BPF_MAXINSNS: usize = 4096;
 
 const BPF_LD_W_ABS: u16 = 0x20;
 const BPF_JMP_JEQ_K: u16 = 0x15;
+#[cfg(any(test, target_arch = "x86_64"))]
 const BPF_JMP_JGE_K: u16 = 0x35;
 const BPF_JMP_JSET_K: u16 = 0x45;
 const BPF_RET_K: u16 = 0x06;
@@ -1227,12 +1228,18 @@ mod tests {
             "defaultErrnoRet": 1,
             "syscalls": [
                 { "names": ["read", "write", "exit_group"], "action": "SCMP_ACT_ALLOW" },
-                { "names": ["mkdir"], "action": "SCMP_ACT_LOG" }
+                { "names": ["mkdirat"], "action": "SCMP_ACT_LOG" }
             ]
         }"#;
         let prog = compile_oci_profile(profile).unwrap();
         let read_nr = syscall_nr("read").unwrap();
         let mount_nr = syscall_nr("mount").unwrap();
+        // Both supported architectures have mkdirat. Only x86_64 has mkdir.
+        let mkdirat_nr = syscall_nr("mkdirat").unwrap();
+        assert_eq!(
+            crate::sys::eval_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, mkdirat_nr),
+            SECCOMP_RET_LOG
+        );
         assert_eq!(
             crate::sys::eval_seccomp_bpf(&prog, CURRENT_AUDIT_ARCH, read_nr),
             SECCOMP_RET_ALLOW

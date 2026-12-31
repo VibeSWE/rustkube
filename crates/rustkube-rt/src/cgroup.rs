@@ -475,7 +475,7 @@ pub struct LeafLimits {
 pub mod applied {
     /// Joined a cgroup leaf.
     pub const LEAF: u32 = 1 << 7;
-    /// `memory.max` written (+ `memory.oom.group = 1`, `memory.swap.max = 0`).
+    /// `memory.max` written (+ `memory.oom.group = 1`).
     pub const MEMORY_MAX: u32 = 1 << 8;
     /// `pids.max` written.
     pub const PIDS_MAX: u32 = 1 << 9;
@@ -689,7 +689,8 @@ fn weight_plan(dir: &std::fs::File, l: &LeafLimits, unset: UnsetShares) -> io::R
 ///
 /// `memory.oom.group = 1` makes an OOM kill take down the whole container (pid 1
 /// included), so the exit is `SIGKILL` + `oom_kill > 0` → `OOMKilled`, matching
-/// upstream kubelet semantics on cgroup v2. `memory.swap.max = 0` keeps the limit hard.
+/// upstream kubelet semantics on cgroup v2. The default NoSwap policy also
+/// applies to containers without a memory limit, including BestEffort pods.
 /// `cpu_shares == 0` gets the best-effort floor ([`UnsetShares::BestEffortFloor`]).
 ///
 /// Every CPU file (quota and weight) is probed **before** the first write, so
@@ -708,9 +709,15 @@ pub fn apply_limits_at(dir: &std::fs::File, l: &LeafLimits) -> io::Result<u32> {
     }
     let weight = weight_plan(dir, l, UnsetShares::BestEffortFloor)?;
     let mut f = 0;
+    // Kernels without swap accounting omit the knob. If it exists, a failed
+    // write must not silently launch the container with unlimited swap.
+    match write_at(dir, "memory.swap.max", "0") {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     if l.memory_max > 0 {
         write_at(dir, "memory.max", &l.memory_max.to_string())?;
-        drop(write_at(dir, "memory.swap.max", "0"));
         drop(write_at(dir, "memory.oom.group", "1"));
         f |= applied::MEMORY_MAX;
     }
@@ -1034,6 +1041,8 @@ pub fn self_cgroup() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    mod no_swap;
+
     use super::*;
     use proptest::prelude::*;
 

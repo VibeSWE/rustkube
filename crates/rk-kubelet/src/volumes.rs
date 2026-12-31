@@ -4533,21 +4533,13 @@ pub fn validate_sub_path(sub: &str) -> Result<()> {
 /// The kubelet never trusts the API server's admission alone
 /// (defense-in-depth, fail closed) and applies the one policy every layer
 /// shares ([`rk_mount::MountPropagation::authorize`]):
-/// * **any** propagating mode (`HostToContainer` or `Bidirectional`, across
-///   every volume type: `hostPath`, CSI publish, `emptyDir`, `local`, etc.)
-///   requires a `securityContext.privileged: true` container — deliberate
-///   security divergence from upstream Kubernetes
-///   (`pkg/kubelet/kubelet_pods.go:468`): Linux `MS_SLAVE` / `MS_SHARED`
-///   propagates late host submounts with raw host flags that bypass startup
-///   `nodev,nosuid` and kernel-filesystem `ro,noexec` hardening. Operator
-///   effect: non-privileged `HostToContainer` pods (such as `node-exporter`)
-///   fail before payload startup with `CreateContainerConfigError` /
-///   `CreateContainerError` unless switched to `None` or `privileged: true`;
-/// * any propagating mode is refused when the effective mount is read-only
-///   (`read_only`: `volumeMounts[].readOnly` or a kubelet-forced read-only
-///   volume) or the pod runs in a user namespace (`hostUsers: false`): a
-///   submount propagated in later arrives without the bind's `ro` /
-///   idmapping, so neither guarantee could hold for it.
+/// * Linux allows `HostToContainer` on read-only and writable mounts,
+///   including for unprivileged containers. Late submounts retain their
+///   host flags. Recursive read-only mode requires private propagation.
+/// * `Bidirectional` requires a privileged container and a writable mount.
+/// * Both modes require Linux and a pod outside a user namespace, since
+///   late submounts would lack the pod's ID mapping.
+///
 ///
 /// Unknown values (including other spellings such as `rshared`) are refused
 /// instead of silently running with private propagation.
