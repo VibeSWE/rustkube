@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # RustKube development and PR CI builder. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge (fork v0.2.4-rk1 by default) for dev, release, clippy, xtask, checks and tests
+#   ./dev [cargo-command ...]   Forge (fork v0.3.0-rk1 by default) for dev, release, clippy, xtask, checks and tests
 #   ./dev --print-dev-tool      show the builder selected (forge)
 #   ./dev --print-forge-source  show the Forge source (fork or upstream)
 #   ./dev --print-forge-version show the pinned Forge release tag for the active source
@@ -10,15 +10,15 @@
 #                               prepare Rust, Clippy, rustfmt and Forge on a host or VM
 #
 # Forge is used everywhere (local, dev, release, PR CI). Set RUSTKUBE_FORGE_SOURCE
-# (or FORGE_SOURCE) to "upstream" to switch from VibeSWE/forge (v0.2.4-rk1) to
-# 0xtlt/forge (v0.2.3). If Forge cannot run, ./dev stops.
+# (or FORGE_SOURCE) to "upstream" to switch from VibeSWE/forge (v0.3.0-rk1) to
+# 0xtlt/forge (v0.3.0). If Forge cannot run, ./dev stops.
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
 forge_source=${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}
 case "$forge_source" in
-    fork)     forge_version=v0.2.4-rk1 ;;
-    upstream) forge_version=v0.2.3 ;;
+    fork)     forge_version=v0.3.0-rk1 ;;
+    upstream) forge_version=v0.3.0 ;;
     *) echo "./dev: RUSTKUBE_FORGE_SOURCE must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
 esac
 # Rust toolchains with a bundled backend in this Forge release, preferred first.
@@ -190,9 +190,7 @@ case " ${toolchains[*]} " in
     *) die "rustc $release has no Forge $forge_version backend. Select Rust ${toolchains[*]}, or use RUSTKUBE_DEV_TOOL=cargo." ;;
 esac
 case "$host" in
-    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu) ;;
-    aarch64-apple-darwin)
-        [[ $forge_source == fork ]] && forge_version=v0.2.3-rk1 ;;
+    x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
     *) die "Forge $forge_version has no pinned build for $host. Use RUSTKUBE_DEV_TOOL=cargo." ;;
 esac
 
