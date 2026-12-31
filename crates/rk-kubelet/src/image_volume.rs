@@ -55,7 +55,7 @@
 //!   shares `st_dev` with the pods filesystem — per-pod disk accounting
 //!   never counts image bytes as pod usage;
 //! * **read-only binds**: every container bind of it is forced read-only,
-//!   resolves `subPath` without following any symlink and never propagates
+//!   resolves `subPath` without following symlinks and refuses bidirectional propagation
 //!   ([`crate::volumes::container_mounts`]).
 
 use std::collections::BTreeMap;
