@@ -310,7 +310,9 @@ class Rendering(unittest.TestCase):
 
     def test_local_csi_is_opt_in(self):
         self.assertIn("--no-local-csi", t.server_argv(self.p))
+        self.assertIn("--no-local-csi", t.agent_argv(self.p))
         self.p.local_csi = True
+        self.assertNotIn("--no-local-csi", t.agent_argv(self.p))
         argv = t.server_argv(self.p)
         self.assertNotIn("--no-local-csi", argv)
         self.assertEqual(argv[:4], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])

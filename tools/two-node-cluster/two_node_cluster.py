@@ -282,8 +282,8 @@ class Plan:
     k3s_cidrs: list[str] = field(default_factory=lambda: list(K3S_DEFAULT_CIDRS))
     k3s_node_port_range: str = K3S_DEFAULT_NODE_PORT_RANGE
     agent_proxy: bool = True
-    # Keep the server's built-in local.csi.rustkube.io driver (default off: `--no-local-csi`, so a
-    # server node that also hosts K3s never touches its local-path storage). Only for venues without
+    # Keep every node's built-in local.csi.rustkube.io driver (default off: `--no-local-csi`, so a
+    # node that also hosts K3s never touches its local-path storage). Only for venues without
     # K3s (the nspawn storage e2e venue).
     local_csi: bool = False
     # Pass `--allow-insecure-apiservice-tls` so aggregated APIServices setting
@@ -887,6 +887,9 @@ def agent_argv(p: Plan, role: str = "agent") -> list[str]:
         paths["cni_conf_dir"],
         "--cni-bin-dir",
         p.agent_cni_bin_dir,
+        # Without the server-side CSI role, a worker provisioner would keep
+        # retrying forbidden PV, PVC and StorageClass watches.
+        *([] if p.local_csi else ["--no-local-csi"]),
         "--enable-proxy" if p.agent_proxy else "--disable-proxy",
         # Same cluster DNS as node A's kubelet: without it node B's ClusterFirst
         # pods fall back to the host's resolvers and cannot resolve Services.
@@ -2711,7 +2714,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--local-csi",
             action="store_true",
-            help="keep node A's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
+            help="keep every node's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
         )
         sp.add_argument(
             "--allow-insecure-apiservice-tls",
