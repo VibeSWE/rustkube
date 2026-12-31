@@ -71,7 +71,9 @@ def steps():
         k("restart", "rollout", "restart", "deployment/rd1", checks=[has("deployment.apps/rd1 restarted")]),
         k("restart-annotation", "get", "deployment", "rd1", "-o", "json", parse="json", drop=["status"],
           checks=[jp_true("spec.template.metadata.annotations", lambda a: "kubectl.kubernetes.io/restartedAt" in a, "restartedAt annotation set")]),
-        k("status-no-watch", "rollout", "status", "deployment/rd1", "--watch=false", requires=CTRL, compare="rc", checks=[has("rd1")]),
+        # Until the controller observes the new generation, kubectl prints
+        # "Waiting for deployment spec update to be observed..." without a name.
+        k("status-no-watch", "rollout", "status", "deployment/rd1", "--watch=false", requires=CTRL, retry=30, compare="rc", checks=[has("rd1")]),
         k("status-wait", "rollout", "status", "deployment/rd1", "--timeout=240s", requires=NODES, timeout=250, compare="rc",
           filter=lambda t: t.strip().splitlines()[-1] + "\n", checks=[has('deployment "rd1" successfully rolled out')]),
         k("rs-owned", "get", "replicasets", "-l", "app=rd1", "-o", "json", parse="json", requires=CTRL, compare="rc",
