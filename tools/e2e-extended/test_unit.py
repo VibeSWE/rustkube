@@ -396,6 +396,10 @@ class CompareTest(unittest.TestCase):
         x, y = "[sig-a] x", "[sig-a] y"
         for rk, up, want in (
             ([(x, "pass")], [(x, "pass")], 0),
+            ([], [], 1),
+            ([], [(x, "skip")], 1),
+            ([], [(x, "fail")], 1),
+            ([(x, "skip")], [(x, "skip")], 0),
             ([(x, "fail")], [(x, "fail")], 0),  # the venue, not RustKube
             ([(x, "fail")], [(x, "pass")], 1),
             ([(x, "skip")], [(x, "pass")], 1),
@@ -642,7 +646,9 @@ class PinsTest(unittest.TestCase):
     def test_workflow_wires_the_tools(self):
         with open(WORKFLOW) as f:
             wf = f.read()
-        self.assertIn('extra+=(--fail-on-incomplete --fail-on-regression)', wf)
+        self.assertIn('extra+=(--fail-on-incomplete)', wf)
+        self.assertIn("EXPECT_UPSTREAM: ${{ github.event_name == 'schedule' || inputs.upstream }}", wf)
+        self.assertIn('extra+=(--baseline "$base" --fail-on-regression)', wf)
         self.assertIn('if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap)', wf)
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
                        "tools/e2e-extended/run-upstream-kind.sh", "tools/e2e-extended/run-upstream-host.sh",

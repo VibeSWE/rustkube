@@ -1,8 +1,8 @@
 # Extended upstream e2e: the non-[Conformance] kubernetes/kubernetes e2e.test v1.38.0 specs a
 # production cluster should pass (tools/e2e-extended/plan.py picks and shards them), run on a two-node
-# RustKube cluster AND on a two-node upstream v1.38.0 kind cluster on the same runner type. Only specs
-# that pass upstream and fail on RustKube are gaps (tools/e2e-extended/compare.py); everything that
-# fails on both is the venue. The zones tier runs on six nodes, two in each of three zones, the
+# RustKube cluster AND on a two-node upstream v1.38.0 kind cluster on the same runner type. Paired
+# runs fail on gaps or missing results. Shared failures and skips stay visible in the report.
+# The zones tier runs on six nodes, two in each of three zones, the
 # disruptive tier on a dedicated control plane and two workers, the iscsi tier on one node, on both sides.
 #
 # Free on public-repo GitHub-hosted runners. Gap-finding only: never a qualifying run, never touches
@@ -412,7 +412,7 @@ jobs:
       - name: Diff
         env:
           STRICT: ${{ inputs.strict }}
-          EXPECT_UPSTREAM: ${{ inputs.upstream }}
+          EXPECT_UPSTREAM: ${{ github.event_name == 'schedule' || inputs.upstream }}
           NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
         run: |
           set -euo pipefail
@@ -421,11 +421,11 @@ jobs:
           for d in dl/e2e-ext-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
           # A checked-in pass list (one spec per line), once there is one, turns drops into regressions.
           extra=(); base=conformance/extended-e2e-pass.txt
-          if [ -s "$base" ]; then extra=(--baseline "$base"); fi
+          if [ -s "$base" ]; then extra+=(--baseline "$base" --fail-on-regression); fi
           if [[ "$STRICT" == true ]]; then
-            extra+=(--fail-on-incomplete --fail-on-regression)
-            if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap); fi
+            extra+=(--fail-on-incomplete)
           fi
+          if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap); fi
           rc=0  # Show and upload the comparison before propagating failure.
           python3 -I tools/e2e-extended/compare.py --plan dl/e2e-ext-plan/plan.json --rk rk --up up \
             --note "$NOTE" --out report "${extra[@]}" || rc=$?

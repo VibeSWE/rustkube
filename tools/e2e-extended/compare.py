@@ -21,7 +21,7 @@ A spec that ran (pass or fail) under a name the plan does not have is reported a
 is in no bucket, so it can hide a gap. The report is written, then the exit code is 1.
 With --baseline <file> (spec names RustKube passed before), every baseline spec that no longer passes
 is a regression; --fail-on-regression then exits 1. --fail-on-gap exits 1 when any spec is in a gap
-bucket or a planned spec has no upstream result to compare with.
+bucket, the plan is empty, or either side lacks a result for any planned spec.
 """
 import argparse
 import collections
@@ -267,6 +267,18 @@ def render(rows, counts, regressions, meta, have_up, baseline_given, stray=(), d
     return "\n".join(L) + "\n"
 
 
+def check_gaps(rows, counts):
+    """Return a failing exit code for incomplete or divergent paired runs."""
+    gaps = sum(counts.get(b, 0) for b in GAP_BUCKETS)
+    no_upstream = sum(u == "missing" for _, u, _, _ in rows)
+    no_rustkube = sum(r == "missing" for _, _, r, _ in rows)
+    if not rows or gaps or no_upstream or no_rustkube:
+        print(f"::error::{len(rows)} planned, {gaps} gaps vs upstream, "
+              f"{no_upstream} missing upstream results, {no_rustkube} missing RustKube results")
+        return 1
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--plan", required=True, help="plan.json written by plan.py")
@@ -347,12 +359,8 @@ def main(argv=None):
     if a.fail_on_unmatched_skip and skipped - matched:
         print(f"::error::{len(skipped - matched)} RustKube skips without a matching upstream reason")
         return 1
-    if a.fail_on_gap:
-        gaps = sum(counts.get(b, 0) for b in GAP_BUCKETS)
-        no_upstream = sum(1 for _, u, _, _ in rows if u == "missing")
-        if gaps or no_upstream:
-            print(f"::error::{gaps} gaps vs upstream, {no_upstream} specs without an upstream result")
-            return 1
+    if a.fail_on_gap and check_gaps(rows, counts):
+        return 1
     if a.fail_on_incomplete and (not planned or incomplete):
         print(f"::error::{len(incomplete)} incomplete RustKube specs out of {len(planned)}")
         return 1

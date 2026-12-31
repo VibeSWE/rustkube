@@ -731,9 +731,16 @@ def prove_storagemigration(k: Kubectl) -> dict:
         "configmaps", "widgets"
     )
     k.ok("create", "-f", "-", stdin=bad)
+    # The migrator retries missing resources for a minute to allow discovery
+    # to catch up with new CRDs. Allow two retry periods to observe the write
+    # after the grace period (rk-controller-manager/storageversionmigrator.rs).
+    discovery_grace, retry = 60, 5
     failed = wait_for(
-        "StorageVersionMigration surface-svm-unknown to fail", finished("surface-svm-unknown", "Failed"), timeout=60
+        "StorageVersionMigration surface-svm-unknown to fail", finished("surface-svm-unknown", "Failed"),
+        timeout=discovery_grace + 2 * retry, interval=1,
     )
+    expect(svm_conditions(failed)["Failed"].get("reason") == "StorageVersionMigrationFailed",
+           f"unexpected migration failure: {failed.get('status')}")
     expect(
         "Succeeded" not in svm_conditions(failed) and not (failed.get("status") or {}).get("resourceVersion"),
         f"unknown resource must fail without a resourceVersion: {failed.get('status')}",

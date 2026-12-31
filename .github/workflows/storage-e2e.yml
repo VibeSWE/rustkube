@@ -442,15 +442,16 @@ jobs:
 
       - name: Diff
         env:
+          FAIL_ON_GAP: ${{ (github.event_name != 'workflow_dispatch' || inputs.upstream) && '--fail-on-gap' || '' }}
           NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
         run: |
           set -euo pipefail
           mkdir -p rk up report
           for d in dl/storage-e2e-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
           for d in dl/storage-e2e-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
-          rc=0  # an unmatched spec name fails the job, after the report is shown
+          rc=0  # Publish the report even when the comparison fails.
           python3 -I tools/storage-e2e/compare.py --plan dl/plan/plan.json --rk rk --up up \
-            --baseline-driver hostpath.csi.k8s.io --note "$NOTE" --out report || rc=$?
+            --baseline-driver hostpath.csi.k8s.io --note "$NOTE" --out report ${FAIL_ON_GAP:+"$FAIL_ON_GAP"} || rc=$?
           for d in dl/storage-e2e-csi-sanity-*/csi-sanity-*; do
             if [ -d "$d" ]; then cp -r "$d" report/; cat "$d/summary.txt" >> report/summary.txt 2>/dev/null || true; fi
           done

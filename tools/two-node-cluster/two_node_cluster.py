@@ -282,8 +282,8 @@ class Plan:
     k3s_cidrs: list[str] = field(default_factory=lambda: list(K3S_DEFAULT_CIDRS))
     k3s_node_port_range: str = K3S_DEFAULT_NODE_PORT_RANGE
     agent_proxy: bool = True
-    # Keep the server's built-in local.csi.rustkube.io driver (default off: `--no-local-csi`, so a
-    # server node that also hosts K3s never touches its local-path storage). Only for venues without
+    # Keep every node's built-in local.csi.rustkube.io driver (default off: `--no-local-csi`, so a
+    # node that also hosts K3s never touches its local-path storage). Only for venues without
     # K3s (the nspawn storage e2e venue).
     local_csi: bool = False
     # Pass `--allow-insecure-apiservice-tls` so aggregated APIServices setting
@@ -887,6 +887,9 @@ def agent_argv(p: Plan, role: str = "agent") -> list[str]:
         paths["cni_conf_dir"],
         "--cni-bin-dir",
         p.agent_cni_bin_dir,
+        # Without the server-side CSI role, a worker provisioner would keep
+        # retrying forbidden PV, PVC and StorageClass watches.
+        *([] if p.local_csi else ["--no-local-csi"]),
         "--enable-proxy" if p.agent_proxy else "--disable-proxy",
         # Same cluster DNS as node A's kubelet: without it node B's ClusterFirst
         # pods fall back to the host's resolvers and cannot resolve Services.
@@ -2083,6 +2086,27 @@ class Cluster:
                 raise HarnessError(f"timed out waiting for {desc} ({timeout:.0f}s){': ' + last if last else ''}")
             time.sleep(interval)
 
+    def wait_for_startup_pods(self, desc: str, fn) -> str:
+        try:
+            return self.wait(desc, fn, timeout=300, interval=3)
+        except HarnessError as failure:
+            # A Ready node may start evicting pods after the initial node check.
+            # Sample only on failure, without exposing messages or taint values.
+            try:
+                result = self.kubectl("get", "nodes", "-o", "json", timeout=5)
+                nodes = {n["metadata"]["name"]: n for n in json.loads(result["stdout"])["items"]}
+                pressure = []
+                for role in self.plan.roles():
+                    node = nodes.get(self.plan.node_name(role), {})
+                    for condition in ("DiskPressure", "MemoryPressure", "PIDPressure", "NetworkUnavailable"):
+                        if _cond(node, condition) == "True":
+                            pressure.append(f"{role}={condition}")
+            except (HarnessError, OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
+                pressure = []
+            if pressure:
+                raise HarnessError(f"{failure} (node conditions: {', '.join(pressure)})") from failure
+            raise
+
     def run_checks(self) -> None:
         p = self.plan
         names = {r: p.node_name(r) for r in ROLES}
@@ -2133,8 +2157,8 @@ class Cluster:
 
             return fn
 
-        self.check("schedule-nodeselector", lambda: self.wait("sleepers Running", running({"sleep-a": names["server"], "sleep-b": names["agent"]}), timeout=300, interval=3))
-        self.check("schedule-nodename", lambda: self.wait("web pods Running", running({"web-a": names["server"], "web-b": names["agent"]}), timeout=300, interval=3))
+        self.check("schedule-nodeselector", lambda: self.wait_for_startup_pods("sleepers Running", running({"sleep-a": names["server"], "sleep-b": names["agent"]})))
+        self.check("schedule-nodename", lambda: self.wait_for_startup_pods("web pods Running", running({"web-a": names["server"], "web-b": names["agent"]})))
 
         def succeeded(name: str, node: str):
             return lambda: self.wait(f"{name} Succeeded", lambda: check_pod_succeeded(pods().get(name), name, node), timeout=240, interval=3)
@@ -2560,11 +2584,35 @@ def check_nodes(nodes: dict, p: Plan) -> str:
     return "; ".join(out)
 
 
+def pod_wait_detail(pod: dict) -> str:
+    """Capture the last observed state before teardown removes the pods and node logs.
+
+    Only report status codes, never free-form messages (e.g. registry URLs or
+    mount arguments). Put the container reason first for truncated CI logs.
+    """
+    st = pod.get("status") or {}
+    reasons = []
+    for field in ("initContainerStatuses", "containerStatuses"):
+        for container in st.get(field) or []:
+            state = container.get("state") or {}
+            for key in ("waiting", "terminated"):
+                detail = state.get(key) or {}
+                if detail:
+                    reasons.append(detail.get("reason") or key)
+    reasons.append(st.get("reason"))
+    reasons.extend(c.get("reason") for c in st.get("conditions") or [] if c.get("status") != "True")
+    codes = dict.fromkeys(r for r in reasons if isinstance(r, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r))
+    return " reasons=" + ",".join(list(codes)[:4]) if codes else ""
+
+
 def check_pod_running(pod: dict | None, name: str, node: str) -> str:
     expect(pod is not None, f"pod {name} missing")
     st = pod.get("status") or {}
-    expect((pod.get("spec") or {}).get("nodeName") == node, f"pod {name} on {(pod.get('spec') or {}).get('nodeName')!r}, want {node}")
-    expect(st.get("phase") == "Running" and _cond(pod, "Ready") == "True", f"pod {name} {st.get('phase')} (Ready={_cond(pod, 'Ready')})")
+    assigned = (pod.get("spec") or {}).get("nodeName")
+    if assigned != node:
+        raise HarnessError(f"pod {name} on {assigned!r}, want {node}{pod_wait_detail(pod)}")
+    if st.get("phase") != "Running" or _cond(pod, "Ready") != "True":
+        raise HarnessError(f"pod {name} {st.get('phase')} (Ready={_cond(pod, 'Ready')}){pod_wait_detail(pod)} on {node}")
     return f"{name}@{node} {st.get('podIP')}"
 
 
@@ -2574,7 +2622,7 @@ def check_pod_succeeded(pod: dict | None, name: str, node: str) -> str | None:
     expect((pod.get("spec") or {}).get("nodeName") == node, f"pod {name} on wrong node")
     phase = (pod.get("status") or {}).get("phase")
     if phase == "Failed":
-        raise FatalCheck(f"pod {name} Failed")
+        raise FatalCheck(f"pod {name} Failed{pod_wait_detail(pod)}")
     return f"{name}@{node} Succeeded" if phase == "Succeeded" else None
 
 
@@ -2666,7 +2714,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--local-csi",
             action="store_true",
-            help="keep node A's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
+            help="keep every node's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
         )
         sp.add_argument(
             "--allow-insecure-apiservice-tls",

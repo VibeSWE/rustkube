@@ -310,7 +310,9 @@ class Rendering(unittest.TestCase):
 
     def test_local_csi_is_opt_in(self):
         self.assertIn("--no-local-csi", t.server_argv(self.p))
+        self.assertIn("--no-local-csi", t.agent_argv(self.p))
         self.p.local_csi = True
+        self.assertNotIn("--no-local-csi", t.agent_argv(self.p))
         argv = t.server_argv(self.p)
         self.assertNotIn("--no-local-csi", argv)
         self.assertEqual(argv[:4], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
@@ -1204,6 +1206,41 @@ class ReadinessChecks(unittest.TestCase):
         self.assertEqual(t.pod_ip(self.pod("b")), "10.247.1.5")
         with self.assertRaises(t.HarnessError):
             t.pod_ip({"status": {}})
+
+    def test_timeout_reports_scheduling_and_runtime_reasons_before_teardown(self):
+        p = self.pod("b", phase="Pending", ready="False")
+        p["status"]["containerStatuses"] = [
+            {"state": {"waiting": {"reason": "ImagePullBackOff", "message": "private details"}}},
+            {"state": {"waiting": {"reason": "invalid\nreason"}}},
+        ]
+        p["status"]["conditions"][0]["reason"] = "ContainersNotReady"
+        cl = t.Cluster(plan(), [], runner=object(), source="")
+        with self.assertRaises(t.HarnessError) as fail:
+            cl.wait("sleepers Running", lambda: t.check_pod_running(p, "sleep-a", "b"), timeout=0)
+        self.assertIn("reasons=ImagePullBackOff,ContainersNotReady on b", str(fail.exception))
+        self.assertNotIn("private", str(fail.exception))
+        self.assertNotIn("invalid", str(fail.exception))
+        p = {"status": {"conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]}}
+        with self.assertRaisesRegex(t.HarnessError, "Unschedulable"):
+            t.check_pod_running(p, "sleep-a", "b")
+
+    def test_startup_failure_includes_pressure_without_masking_pod_reason(self):
+        cl = t.Cluster(plan(), [], runner=object(), source="")
+        node = {"metadata": {"name": cl.plan.node_name("agent")}, "status": {"conditions": [
+            {"type": "DiskPressure", "status": "True", "message": "private details"},
+            {"type": "MemoryPressure", "status": "False"},
+        ]}}
+        with mock.patch.object(cl, "kubectl") as kubectl:
+            self.assertEqual(cl.wait_for_startup_pods("pods", lambda: "ok"), "ok")
+            kubectl.assert_not_called()
+            kubectl.return_value = {"stdout": json.dumps({"items": [node]})}
+            with mock.patch.object(cl, "wait", side_effect=t.HarnessError("pod sleep-a Pending")):
+                with self.assertRaises(t.HarnessError) as failed:
+                    cl.wait_for_startup_pods("pods", None)
+                self.assertEqual(str(failed.exception), "pod sleep-a Pending (node conditions: agent=DiskPressure)")
+                kubectl.side_effect = t.HarnessError("unavailable")
+                with self.assertRaisesRegex(t.HarnessError, "^pod sleep-a Pending$"):
+                    cl.wait_for_startup_pods("pods", None)
 
     def test_discovery(self):
         self.assertIn("group-versions", t.check_discovery("v1\napps/v1\ncertificates.k8s.io/v1\ncoordination.k8s.io/v1\n"))

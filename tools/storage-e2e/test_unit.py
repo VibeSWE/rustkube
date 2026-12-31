@@ -338,9 +338,10 @@ class CompareTest(unittest.TestCase):
             junit(os.path.join(d, "up", "s00", "junit_01.xml"),
                   [(n.replace(rk_d, up_d), "pass", "") for n in ext] + [(intree[0], "pass", "")])
             out = os.path.join(d, "out")
-            rc = compare.main(["--plan", os.path.join(d, "plan.json"), "--rk", os.path.join(d, "rk"),
-                               "--up", os.path.join(d, "up"), "--out", out])
-            self.assertEqual(rc, 0)
+            args = ["--plan", os.path.join(d, "plan.json"), "--rk", os.path.join(d, "rk"),
+                    "--up", os.path.join(d, "up"), "--out", out]
+            self.assertEqual(compare.main(args), 0)
+            self.assertEqual(compare.main([*args, "--fail-on-gap"]), 1)
             with open(os.path.join(out, "counts.json")) as f:
                 c = json.load(f)
             self.assertEqual(c["buckets"], {"both-pass": 2, "gap": 2})
@@ -668,7 +669,7 @@ class WorkflowTest(unittest.TestCase):
                        "tools/storage-e2e/csi-sanity.sh", "tools/storage-e2e/install-csi-hostpath.sh",
                        "tools/e2e-extended/run-upstream-kind.sh", "nightly-2n.sh", "RK_2N_LOCAL_CSI=1",
                        "RK_NSPAWN_LOOP", "--storage.testdriver=", "csi-sanity-serve", "t3/wave5-batch",
-                       "max-parallel", "schedule:", "workflow_dispatch:"):
+                       "max-parallel", "schedule:", "workflow_dispatch:", "--fail-on-gap", '${FAIL_ON_GAP:+"$FAIL_ON_GAP"}'):
             self.assertIn(needle, wf)
         kt = re.search(r"89e7fd9a[0-9a-f]{56}", read(".github", "workflows", "e2e-extended.yml")).group(0)
         self.assertIn(kt, wf)

@@ -10,7 +10,7 @@ tools/e2e-extended/compare.py's buckets and report, with two storage-specific st
 
 Usage:
   compare.py --plan plan.json --rk <dir> [--up <dir>] [--baseline-driver hostpath.csi.k8s.io]
-             [--note TEXT] --out <dir>
+             [--note TEXT] [--fail-on-gap] --out <dir>
 Writes summary.txt, results.tsv, counts.json, rk-pass.txt (as e2e-extended) and failures.tsv.
 """
 import argparse
@@ -86,6 +86,7 @@ def main(argv=None):
     ap.add_argument("--plan", required=True)
     ap.add_argument("--rk", required=True)
     ap.add_argument("--up")
+    ap.add_argument("--fail-on-gap", action="store_true")
     ap.add_argument("--baseline-driver", default="hostpath.csi.k8s.io")
     ap.add_argument("--note", default="")
     ap.add_argument("--out", required=True)
@@ -135,7 +136,7 @@ def main(argv=None):
     if stray:
         print(f"::error::{len(stray)} specs ran under a name the plan lacks, first: {stray[0]}")
         return 1
-    return 0
+    return ext.check_gaps(rows, counts) if a.fail_on_gap else 0
 
 
 if __name__ == "__main__":
