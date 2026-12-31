@@ -310,6 +310,7 @@ class Plan:
     # Both kubelets serve node log queries, and node A gets a kubelet.service whose journal holds the
     # node agent's lines of the server log, which the upstream NodeLogQuery specs read back over SSH.
     node_log_query: bool = False
+    dual_stack: bool = False
 
     # ---- roles -----------------------------------------------------------
     def roles(self) -> tuple[str, ...]:
@@ -351,14 +352,29 @@ class Plan:
         iptables nat rules carry it, so teardown can find exactly them)."""
         return f"{CNI_NETWORK}-{self.run_id}" if self.cni_profile == "conformance" else CNI_NETWORK
 
+    def ipv6_args(self, role: str) -> list[str]:
+        if not self.dual_stack:
+            return []
+        index = self.roles().index(role) + 1
+        return ["--ipv6-node-network", f"fd77:1::{index},fd77:2:0:{index}::/64"]
+
     def conflist(self, role: str) -> dict:
-        return cni_conflist(
+        config = cni_conflist(
             self.pod_cidr(role),
             self.paths(role)["cni_ipam_dir"],
             profile=self.cni_profile,
             cluster_cidr=self.cluster_cidr,
             network=self.cni_network(),
         )
+
+        if self.dual_stack:
+            # Keep cross-node source addresses intact under ptp ipMasq.
+            index = self.roles().index(role) + 1
+            ipam = config["plugins"][0]["ipam"]
+            ipam["ranges"].append([{"subnet": "fd77:2::/56", "gateway": f"fd77:2:0:{index}::1",
+                                    "rangeStart": f"fd77:2:0:{index}::2", "rangeEnd": f"fd77:2:0:{index}::ffff"}])
+            ipam["routes"].append({"dst": "::/0"})
+        return config
 
     # ---- paths -----------------------------------------------------------
     def workdir(self, role: str) -> str:
@@ -508,6 +524,8 @@ def check_base_path(base: str) -> list[str]:
 def plan_violations(p: Plan) -> list[str]:
     """Every offline isolation invariant the plan breaks (empty = OK)."""
     v: list[str] = []
+    if p.dual_stack and (p.cni_profile != "conformance" or p.extra_agents or p.iface != "host0"):
+        v.append("--dual-stack requires two isolated conformance nodes on host0")
     if p.cni_profile not in CNI_PROFILES:
         v.append(f"unknown --cni-profile {p.cni_profile!r} (one of {', '.join(CNI_PROFILES)})")
     if not RUN_ID_RE.match(p.run_id):
@@ -685,7 +703,7 @@ def cni_conflist(
     return {"cniVersion": "1.0.0", "name": network, "plugins": plugins}
 
 
-def cni_nat_cleanup(iptables_nat_rules: str, network: str) -> tuple[list[list[str]], list[str]]:
+def cni_nat_cleanup(iptables_nat_rules: str, network: str, tool: str = "iptables") -> tuple[list[list[str]], list[str]]:
     """From `iptables -t nat -S` text: the `-D` argvs for every rule tagged
     with CNI network `network` (ptp ipMasq / portmap comments carry
     `name: "<network>"`), and the CNI-* chains those rules jump to or live in
@@ -702,7 +720,7 @@ def cni_nat_cleanup(iptables_nat_rules: str, network: str) -> tuple[list[list[st
             continue
         if not any(tag in t for t in tok):
             continue
-        dels.append(["iptables", "-t", "nat", "-D", *tok[1:]])
+        dels.append([tool, "-t", "nat", "-D", *tok[1:]])
         for i, t in enumerate(tok):
             if t in ("-j", "-g") and i + 1 < len(tok) and tok[i + 1].startswith("CNI-") and not tok[i + 1].startswith("CNI-HOSTPORT-"):
                 chains.append(tok[i + 1])
@@ -772,7 +790,7 @@ def server_argv(p: Plan) -> list[str]:
         "--pod-cidr",
         p.server_pod_cidr,
         "--service-cidr",
-        p.service_cidr,
+        p.service_cidr + (",fd77:3::/112" if p.dual_stack else ""),
         "--cluster-dns",
         p.cluster_dns,
         "--service-node-port-range",
@@ -800,7 +818,7 @@ def server_argv(p: Plan) -> list[str]:
             argv += ["--lb-pool", p.lb_pool]
         if p.lb_mode == "l2" and p.iface:
             argv += ["--lb-interface", p.iface]
-    return argv
+    return argv + p.ipv6_args("server")
 
 
 def rt_argv(p: Plan, role: str = "agent") -> list[str]:
@@ -876,7 +894,7 @@ def agent_argv(p: Plan, role: str = "agent") -> list[str]:
         argv += ["--healthz-port", str(KUBELET_HEALTHZ_PORT)]
     if p.node_log_query:
         argv.append("--enable-system-log-query")
-    return argv
+    return argv + p.ipv6_args(role)
 
 
 def systemd_run_argv(
@@ -1309,6 +1327,10 @@ def node_preflight(plan: Plan, role: str) -> dict:
     tools = ["ip", "nft", "systemd-run", "systemctl"] + ([plan.kubectl] if role == "server" else [])
     if plan.cni_profile == "conformance":
         tools.append("iptables")  # ptp ipMasq / portmap backend, and the cni-nat teardown sweep
+    if plan.dual_stack:
+        tools.append("ip6tables")
+        if _read(PROC / "sys/net/ipv6/conf/all/forwarding").strip() != "1":
+            viol.append("dual-stack needs IPv6 forwarding")
     for t in tools:
         if not (shutil.which(t) or (os.path.isabs(t) and os.access(t, os.X_OK))):
             viol.append(f"missing tool {t}")
@@ -1692,21 +1714,21 @@ def _remove_run_tables(state: dict, problems: list[str]) -> str:
     return "; ".join(done)
 
 
-def _sweep_cni_nat(network: str) -> str:
+def _sweep_cni_nat(network: str, tool: str = "iptables") -> str:
     """Remove this run's ptp-ipMasq / portmap nat rules (pods killed with the
     cgroup never ran CNI DEL) and their now-unreferenced CNI-* chains."""
-    rc, out, err = sh(["iptables", "-t", "nat", "-S"])
-    expect(rc == 0, f"iptables -t nat -S failed: {err.strip()[:200]}")
-    dels, chains = cni_nat_cleanup(out, network)
+    rc, out, err = sh([tool, "-t", "nat", "-S"])
+    expect(rc == 0, f"{tool} -t nat -S failed: {err.strip()[:200]}")
+    dels, chains = cni_nat_cleanup(out, network, tool)
     for argv in dels:
         rc, o2, e2 = sh(argv)
         expect(rc == 0, f"{' '.join(argv[:6])} failed: {(o2 + e2).strip()[:200]}")
     gone = 0
     for ch in chains:
-        rc, out, _ = sh(["iptables", "-t", "nat", "-S"])
+        rc, out, _ = sh([tool, "-t", "nat", "-S"])
         if rc == 0 and re.search(rf"-[jg] {re.escape(ch)}(\s|$)", out):
             continue  # still referenced by something that is not ours
-        if sh(["iptables", "-t", "nat", "-F", ch])[0] == 0 and sh(["iptables", "-t", "nat", "-X", ch])[0] == 0:
+        if sh([tool, "-t", "nat", "-F", ch])[0] == 0 and sh([tool, "-t", "nat", "-X", ch])[0] == 0:
             gone += 1
     return f"deleted {len(dels)} rules, {gone} chains" if dels else "clean"
 
@@ -1835,6 +1857,8 @@ def node_teardown(plan: Plan, role: str) -> dict:
                     results[step] = "n/a (isolated profile)"
                 else:
                     results[step] = _sweep_cni_nat(plan.cni_network())
+                    if plan.dual_stack:
+                        results[step] += ", IPv6 " + _sweep_cni_nat(plan.cni_network(), "ip6tables")
             elif step == "nft-table":
                 results[step] = _remove_run_tables(state, problems)
             elif step == "route":
@@ -1875,9 +1899,10 @@ def node_teardown(plan: Plan, role: str) -> dict:
                     if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
                         left.append(f"route {cidr} remains")
                 if plan.cni_profile == "conformance":
-                    rc, out, _ = sh(["iptables", "-t", "nat", "-S"])
-                    if rc == 0 and cni_nat_cleanup(out, plan.cni_network())[0]:
-                        left.append(f"iptables nat rules of CNI network {plan.cni_network()} remain")
+                    for tool in (["iptables", "ip6tables"] if plan.dual_stack else ["iptables"]):
+                        rc, out, _ = sh([tool, "-t", "nat", "-S"])
+                        if rc == 0 and cni_nat_cleanup(out, plan.cni_network())[0]:
+                            left.append(f"{tool} nat rules of CNI network {plan.cni_network()} remain")
                 raw = read_mountinfo() or b""
                 rb = os.fsencode(paths["workdir"])
                 if mounts_strictly_under(rb, raw):
@@ -2609,6 +2634,7 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help=f"node B `rustkube agent --kubelet-port` (default {DEFAULT_AGENT_KUBELET_PORT}; 10250 with --cni-profile conformance)",
         )
+        sp.add_argument("--dual-stack", action="store_true", help="isolated nspawn dual-stack network")
         sp.add_argument("--cluster-cidr", default=DEFAULT_CLUSTER_CIDR)
         sp.add_argument("--server-pod-cidr", default=DEFAULT_SERVER_POD_CIDR)
         sp.add_argument("--agent-pod-cidr", default=DEFAULT_AGENT_POD_CIDR)
@@ -2722,6 +2748,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         metrics_port=a.metrics_port,
         kubelet_port=default_kubelet_port if a.kubelet_port is None else a.kubelet_port,
         agent_kubelet_port=default_agent_kubelet_port if a.agent_kubelet_port is None else a.agent_kubelet_port,
+        dual_stack=a.dual_stack,
         cluster_cidr=a.cluster_cidr,
         server_pod_cidr=a.server_pod_cidr,
         agent_pod_cidr=a.agent_pod_cidr,

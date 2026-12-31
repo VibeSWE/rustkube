@@ -142,6 +142,8 @@ pub struct PodStatusInput {
     pub sandbox_ready: bool,
     /// `status.hostIP`.
     pub host_ip: String,
+    /// Secondary host IP on a dual-stack node.
+    pub secondary_host_ip: Option<String>,
     /// `status.podIPs`.
     pub pod_ips: Vec<String>,
     /// `status.startTime` (first time the kubelet acknowledged the pod).
@@ -1558,9 +1560,10 @@ fn compute_pod_status_tracked(
         host_ips: if input.host_ip.is_empty() {
             Vec::new()
         } else {
-            vec![v1::HostIP {
-                ip: input.host_ip.clone(),
-            }]
+            std::iter::once(&input.host_ip)
+                .chain(&input.secondary_host_ip)
+                .map(|ip| v1::HostIP { ip: ip.clone() })
+                .collect()
         },
         pod_ip: input.pod_ips.first().cloned().unwrap_or_default(),
         pod_ips: input
@@ -1701,6 +1704,7 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
         app,
         sandbox_ready,
         host_ip,
+        secondary_host_ip,
         pod_ips,
         start_time,
         terminating,
@@ -1715,6 +1719,7 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
         && *terminating == b.terminating
         && *start_time == b.start_time
         && *host_ip == b.host_ip
+        && *secondary_host_ip == b.secondary_host_ip
         && *pod_ips == b.pod_ips
         && *failed == b.failed
         && *message == b.message
@@ -3744,6 +3749,32 @@ mod tests {
     use super::*;
     use crate::runtime::ContainerExit;
     use rk_client_api::UpdateOptions;
+
+    #[test]
+    fn dual_stack_status_preserves_primary_and_both_address_lists() {
+        let ips = vec!["192.0.2.1".to_owned(), "fd77:1::1".to_owned()];
+        let input = PodStatusInput {
+            host_ip: "192.0.2.1".into(),
+            secondary_host_ip: Some("fd77:1::1".into()),
+            pod_ips: ips.clone(),
+            ..Default::default()
+        };
+        let status = compute_pod_status(&v1::Pod::default(), &input, SystemTime::UNIX_EPOCH);
+        assert_eq!(status.host_ip, "192.0.2.1");
+        assert_eq!(status.pod_ip, status.host_ip);
+        assert_eq!(
+            status
+                .host_ips
+                .into_iter()
+                .map(|i| i.ip)
+                .collect::<Vec<_>>(),
+            ips
+        );
+        assert_eq!(
+            status.pod_ips.into_iter().map(|i| i.ip).collect::<Vec<_>>(),
+            ips
+        );
+    }
 
     fn ctr(name: &str) -> v1::Container {
         v1::Container {

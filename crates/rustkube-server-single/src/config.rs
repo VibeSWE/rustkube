@@ -373,6 +373,8 @@ pub struct ServerConfig {
     pub node_name: String,
     /// Node `InternalIP`.
     pub node_ip: IpAddr,
+    /// Optional operator-routed IPv6 network for this node.
+    pub ipv6_node_network: Option<Ipv6NodeNetwork>,
     /// Storage backend.
     pub storage: StorageMode,
     /// WAL tuning ([`StorageMode::Durable`] only).
@@ -1133,6 +1135,7 @@ impl ServerConfig {
             advertise_host: None,
             metrics_bind_addr: Some(DEFAULT_METRICS_BIND_ADDR),
             node_name: DEFAULT_NODE_NAME.to_owned(),
+            ipv6_node_network: None,
             node_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             storage: StorageMode::Durable,
             wal: WalTuning::default(),
@@ -1556,6 +1559,34 @@ impl ServerConfig {
         self.validate_in_process_dns()?;
         if self.pod_cidr.prefix > 30 {
             return Err(err_config("--pod-cidr is too small"));
+        }
+        if let Some(net) = self.ipv6_node_network {
+            use rk_apiserver::alloc::IpCidr;
+            let (
+                IpAddr::V4(_),
+                Some(IpCidr::V6 { addr, prefix }),
+                IpCidr::V6 {
+                    addr: pod,
+                    prefix: bits,
+                },
+            ) = (self.node_ip, self.secondary_service_cidr, net.pods)
+            else {
+                return Err(err_config(
+                    "--ipv6-node-network requires IPv4 primary and dual-stack --service-cidr",
+                ));
+            };
+            let mask = u128::MAX
+                .checked_shl(128 - u32::from(prefix.min(bits)))
+                .unwrap_or(0);
+            if u128::from(addr) & mask == u128::from(pod) & mask
+                || self
+                    .secondary_service_cidr
+                    .is_some_and(|s| s.contains_usable(net.address.into()))
+            {
+                return Err(err_config(
+                    "IPv6 service range overlaps node or pod network",
+                ));
+            }
         }
         self.node_cidr_policy().map_err(err_config)?;
         if self.audit_capacity == 0 {
@@ -2193,3 +2224,39 @@ impl crate::managed_rt::RuntimeHost for ServerConfig {
 #[cfg(test)]
 #[path = "config_tests.rs"]
 mod tests;
+
+/// Secondary InternalIP and a distinct, operator-routed pod subnet per node.
+/// IPv4 remains primary. The IPv4 allocator never owns the IPv6 subnet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ipv6NodeNetwork {
+    /// Node address on the underlay.
+    pub address: Ipv6Addr,
+    /// Local pod allocation block.
+    pub pods: rk_apiserver::alloc::IpCidr,
+}
+
+impl std::str::FromStr for Ipv6NodeNetwork {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, String> {
+        use rk_apiserver::alloc::IpCidr;
+        let (ip, subnet) = value
+            .split_once(',')
+            .ok_or("expected IPv6 address,IPv6 pod CIDR")?;
+        let address = ip
+            .parse()
+            .ok()
+            .and_then(usable_global_ipv6)
+            .ok_or("expected unicast IPv6 node address")?;
+        let pods = subnet.parse::<IpCidr>()?;
+        let IpCidr::V6 { addr, prefix } = pods else {
+            return Err("expected IPv6 pod subnet".into());
+        };
+        if !(1..=126).contains(&prefix)
+            || usable_global_ipv6(addr).is_none()
+            || u128::from(addr) == (u128::from(address) & (u128::MAX << (128 - prefix)))
+        {
+            return Err("expected usable IPv6 pod subnet separate from node address".into());
+        }
+        Ok(Self { address, pods })
+    }
+}

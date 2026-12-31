@@ -179,6 +179,13 @@ fn forbidden_ranges(cfg: &ServerConfig) -> Vec<(IpRange, String)> {
         &cfg.service_cidr.to_string(),
         format!("the Service network (--service-cidr {})", cfg.service_cidr),
     );
+    if let Some(net) = cfg.ipv6_node_network {
+        add(
+            &net.address.to_string(),
+            "this node's IPv6 address".to_owned(),
+        );
+        add(&net.pods.to_string(), "the IPv6 pod network".to_owned());
+    }
     if let Some(v6) = &cfg.secondary_service_cidr {
         add(
             &v6.to_string(),
@@ -363,6 +370,16 @@ mod tests {
         assert!(e.contains("only used with --lb-mode=l2"), "{e}");
         validate(&cfg_with(l2(&["198.51.100.240-198.51.100.250"]))).unwrap();
         validate(&cfg_with(LbSettings::default())).unwrap();
+    }
+
+    #[test]
+    fn dual_stack_pools_exclude_both_node_and_pod_addresses() {
+        for pool in ["fd77:1::1", "fd77:2:1::10", "fd77:3::8"] {
+            let mut cfg = cfg_with(l2(&[pool]));
+            cfg.ipv6_node_network = Some("fd77:1::1,fd77:2:1::/64".parse().unwrap());
+            cfg.secondary_service_cidr = Some("fd77:3::/112".parse().unwrap());
+            assert!(validate(&cfg).is_err(), "{pool}");
+        }
     }
 
     #[test]

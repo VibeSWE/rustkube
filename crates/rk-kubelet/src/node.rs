@@ -556,6 +556,7 @@ pub fn build_node(cfg: &KubeletConfig, health: HealthSnapshot, now: SystemTime) 
     if let Some(cidr) = &cfg.pod_cidr {
         node.spec.pod_cidr.clone_from(cidr);
         node.spec.pod_cidrs = vec![cidr.clone()];
+        node.spec.pod_cidrs.extend(cfg.secondary_pod_cidr.clone());
     }
     node.status = v1::NodeStatus {
         capacity: Some(cap),

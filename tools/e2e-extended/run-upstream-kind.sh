@@ -90,6 +90,18 @@ nodes:
 - role: control-plane
 EOF
 for _ in $(seq 2 "$NODES"); do echo "- role: worker" >> "$W/kind.yaml"; done
+if [ "${RK_2N_DUAL_STACK:-}" = 1 ]; then
+  if [ "${RK_2N_IPV6_EGRESS:-}" = 1 ]; then
+    ip -6 route show default | grep -q '^default' || { echo "ipv6-egress requires an IPv6 default route"; exit 4; }
+  fi
+  sudo modprobe sctp
+  cat >> "$W/kind.yaml" <<'EOF'
+networking:
+  ipFamily: dual
+  podSubnet: "10.247.0.0/16,fd77:2::/56"
+  serviceSubnet: "10.248.0.0/16,fd77:3::/112"
+EOF
+fi
 if [ "$FEATURES" = 1 ]; then
   cat >> "$W/kind.yaml" <<'EOF'
 runtimeConfig:

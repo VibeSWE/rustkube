@@ -69,6 +69,14 @@ async fn host_network_sandbox_request_and_dual_stack_host_ips_survive_restart() 
     let got = h.pod("hostnet-ds").expect("pod");
     assert_eq!(got.status.pod_ip, HOST_IP);
     assert_eq!(host_ips(&got), [HOST_IP, HOST_IP6]);
+    assert_eq!(
+        got.status
+            .host_ips
+            .iter()
+            .map(|ip| ip.ip.as_str())
+            .collect::<Vec<_>>(),
+        [HOST_IP, HOST_IP6]
+    );
     assert_eq!(got.status.host_ip, HOST_IP);
     assert!(h.net.setups().is_empty(), "no CNI ADD for hostNetwork");
     assert!(!h.net.attached().contains(&uid), "no CNI attachment");
@@ -79,6 +87,14 @@ async fn host_network_sandbox_request_and_dual_stack_host_ips_survive_restart() 
     assert_eq!(got.status.phase, "Running");
     assert_eq!(got.status.pod_ip, HOST_IP, "adopted: still the node IP");
     assert_eq!(host_ips(&got), [HOST_IP, HOST_IP6]);
+    assert_eq!(
+        got.status
+            .host_ips
+            .iter()
+            .map(|ip| ip.ip.as_str())
+            .collect::<Vec<_>>(),
+        [HOST_IP, HOST_IP6]
+    );
     assert!(h.net.setups().is_empty(), "no CNI ADD after a restart");
     assert_eq!(h.rt.sandbox_uids(), std::slice::from_ref(&uid));
     assert_eq!(

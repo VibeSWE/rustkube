@@ -5262,6 +5262,10 @@ fn build_kubelet_config(
 ) -> KubeletConfig {
     let mut kcfg = KubeletConfig::new(&config.node_name);
     kcfg.internal_ips = vec![config.node_ip.to_string()];
+    if let Some(net) = config.ipv6_node_network {
+        kcfg.internal_ips.push(net.address.to_string());
+        kcfg.secondary_pod_cidr = Some(net.pods.to_string());
+    }
     // `daemonEndpoints.kubeletEndpoint.Port`: where the endpoint really listens.
     if let Some(port) = kubelet_port {
         kcfg.kubelet_port = i32::from(port);

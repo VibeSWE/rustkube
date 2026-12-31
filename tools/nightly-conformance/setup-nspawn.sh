@@ -182,9 +182,31 @@ Host $NODES
   CheckHostIP no
 EOF
 chown "$DRV:$DRV" "$S/config"; chmod 0600 "$S/config"
+if [ "${RK_2N_DUAL_STACK:-}" = 1 ]; then
+  [ "$NODES" = "rkA rkB" ] || { echo "dual-stack requires rkA rkB"; exit 2; }
+  modprobe sctp
+  modprobe ip6table_nat
+  if [ "${RK_2N_IPV6_EGRESS:-}" = 1 ]; then
+    ip -6 route show default | grep -q '^default' || { echo "ipv6-egress requires an IPv6 default route"; exit 4; }
+    sysctl -qw net.ipv6.conf.all.forwarding=1
+    ip -6 addr add fd77:1::ff/64 dev br-rk nodad
+    ip6tables -t nat -A POSTROUTING -s fd77:1::/64 ! -o br-rk -j MASQUERADE
+    ip6tables -I FORWARD -i br-rk -s fd77:1::/64 -j ACCEPT
+    ip6tables -I FORWARD -o br-rk -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  fi
+fi
 for M in $NODES; do machinectl start "$M"; done
 for M in $NODES; do
   for i in $(seq 1 60); do sudo -u "$DRV" ssh -o BatchMode=yes -o ConnectTimeout=3 "$M" true 2>/dev/null && break; sleep 2; done
+  if [ "${RK_2N_DUAL_STACK:-}" = 1 ]; then
+    case "$M" in rkA) local_id=1; peer=2 ;; rkB) local_id=2; peer=1 ;; esac
+    sudo -u "$DRV" ssh -o BatchMode=yes "$M" "sudo -n sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.host0.disable_ipv6=0 net.ipv6.conf.all.forwarding=1 &&
+      sudo -n ip -6 addr add fd77:1::$local_id/64 dev host0 nodad &&
+      sudo -n ip -6 route add fd77:2:0:$peer::/64 via fd77:1::$peer dev host0"
+    if [ "${RK_2N_IPV6_EGRESS:-}" = 1 ]; then
+      sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'sudo -n ip -6 route add default via fd77:1::ff dev host0'
+    fi
+  fi
   # Fail closed: a venue without these turns ~20 conformance specs into venue failures.
   sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control && sudo -n test -w /proc/sys/kernel/shm_rmid_forced && grep -Eq "^Seccomp:[[:space:]]+0$" /proc/self/status' || {
     echo "VENUE_BROKEN $M: cpu not in container root subtree_control, /proc/sys read-only, or Seccomp != 0"

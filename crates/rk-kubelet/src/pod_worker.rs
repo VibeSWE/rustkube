@@ -2265,6 +2265,7 @@ impl<E: KubeletEnv> Worker<E> {
         let r = &self.sh.config.resources;
         PodRuntimeFacts {
             host_ip: self.sh.config.host_ip().to_owned(),
+            secondary_host_ip: self.sh.config.internal_ips.get(1).cloned(),
             pod_ips: self.st.pod_ips.clone(),
             node_cpu_millis: r.cpu_millis - r.reserved_cpu_millis,
             node_memory_bytes: r.memory_bytes - r.reserved_memory_bytes,
@@ -8940,6 +8941,7 @@ impl<E: KubeletEnv> Worker<E> {
         let mut input = PodStatusInput {
             sandbox_ready,
             host_ip: self.sh.config.host_ip().to_owned(),
+            secondary_host_ip: self.sh.config.internal_ips.get(1).cloned(),
             pod_ips,
             start_time: self.st.start_time,
             terminating,
