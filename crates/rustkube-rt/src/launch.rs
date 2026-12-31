@@ -7348,11 +7348,22 @@ fn apply_apparmor_onexec(spec: &LaunchSpec, name: &str) -> io::Result<()> {
     })
 }
 
+// Called only in the isolated launch process or fork child, never in the
+// multithreaded runtime. A service umask of 077 would otherwise turn new
+// mount parents such as /var/run/secrets into 0700, blocking non-root pods.
+// Use the OCI default for both the filesystem setup and the payload.
+fn set_container_umask() {
+    let _previous = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o022));
+}
+
 /// `init` mode (pid 1 of the container, or host-PID-ns confined setup stage
 /// for `pid_target` ephemeral containers). Only returns on failure (or on
 /// clean exit after `pid_target` commit).
 #[must_use]
 pub fn run_init(spec: &LaunchSpec) -> u8 {
+    if spec.iso() == Isolation::Full {
+        set_container_umask();
+    }
     // fd 0 is the status socket: keep a CLOEXEC dup (vanishes on successful execve).
     let status = rustix::io::fcntl_dupfd_cloexec(io::stdin(), 3).ok();
     let confined_pid_target = spec.joins_existing_pid_ns() && spec.iso() == Isolation::Full;
@@ -7532,6 +7543,9 @@ impl ExecChild {
     /// after `setns(user)`, after `setgid`, after `setuid` and right before std's `execve`.
     fn run(&mut self) -> Result<(), ChildErr> {
         check_nondumpable(ChildStage::AfterFork)?;
+        if self.full {
+            set_container_umask();
+        }
         if let Some(cmd) = &self.apparmor {
             // F-286: in the host mount namespace (its procfs shows this
             // thread), before `setns(mnt)` and any identity change.
@@ -9627,6 +9641,53 @@ mod tests {
             rustix::fs::Mode::empty(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn nonroot_mount_parents_ignore_service_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        const CHILD: &str = "RK_LAUNCH_UMASK_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            // The test runner has other threads sharing the process umask.
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "launch::tests::nonroot_mount_parents_ignore_service_umask",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert!(String::from_utf8_lossy(&output.stdout).contains("mount parent modes checked"));
+            return;
+        }
+        let _old = rustix::process::umask(rustix::fs::Mode::from_raw_mode(0o077));
+        let base = scratch("umask");
+        let root = open_dir(&base);
+        std::fs::create_dir(base.join("private")).unwrap();
+        set_container_umask();
+        let path = Path::new("/var/run/secrets/kubernetes.io/serviceaccount");
+        open_mount_target(root.as_fd(), path, true).unwrap();
+        for part in path
+            .strip_prefix("/")
+            .unwrap()
+            .ancestors()
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            let mode = base.join(part).metadata().unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "{part:?}");
+        }
+        open_mount_target(root.as_fd(), Path::new("/private/new"), true).unwrap();
+        let private = base
+            .join("private")
+            .metadata()
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(private & 0o777, 0o700);
+        std::fs::remove_dir_all(base).unwrap();
+        println!("mount parent modes checked");
     }
 
     /// P1-1: destinations resolving to `/` are rejected; creation never walks
