@@ -1121,30 +1121,9 @@ fn apply_eviction_flag(
     flag: &str,
     value: &str,
 ) -> Result<bool, ServerError> {
-    match flag {
-        "--eviction-hard" => eviction.hard = Some(value.to_owned()),
-        "--eviction-soft" => value.clone_into(&mut eviction.soft),
-        "--eviction-soft-grace-period" => value.clone_into(&mut eviction.soft_grace_period),
-        "--eviction-minimum-reclaim" => value.clone_into(&mut eviction.minimum_reclaim),
-        "--eviction-pressure-transition-period" => {
-            eviction.pressure_transition_period = Some(value.to_owned());
-        }
-        "--eviction-max-pod-grace-period" => {
-            let secs = value
-                .parse::<i64>()
-                .ok()
-                .filter(|s| *s >= 0)
-                .ok_or_else(|| {
-                    err_config(format!("invalid --eviction-max-pod-grace-period {value:?}"))
-                })?;
-            eviction.max_pod_grace_period = Some(secs);
-        }
-        "--eviction-monitoring-period" => eviction.monitoring_interval = Some(value.to_owned()),
-        "--eviction-psi-accelerate" => eviction.psi_accelerate = Some(value.to_owned()),
-        "--eviction-psi-min" => eviction.psi_min = Some(value.to_owned()),
-        _ => return Ok(false),
-    }
-    Ok(true)
+    eviction
+        .apply(flag, value)
+        .map_err(|e| err_config(e.to_string()))
 }
 
 /// `--shutdown-grace-period*`; `false` when `flag` is none of them.
