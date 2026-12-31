@@ -42,7 +42,10 @@
 //! * **Re-addressing:** [`TlsTransport::set_peer`] with a new address drops the open
 //!   connection to the old one at once and reconnects to the new one.
 
-use std::collections::{BTreeMap, VecDeque};
+mod outbound;
+pub use outbound::OutboundStats;
+use outbound::{Outbound, Pending};
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -199,7 +202,10 @@ pub struct TlsTransportConfig {
     pub backoff_min: Duration,
     /// Largest reconnect delay.
     pub backoff_max: Duration,
-    /// Frames queued per peer before the oldest is dropped.
+    /// Frames queued per peer (default 4096, minimum one). Evict oldest
+    /// until both this limit and the 40 MiB + 196 logical byte budget fit.
+    /// The sender takes at most 64 frames and 1 MiB per batch, except
+    /// that one larger legal frame can travel alone. See [`OutboundStats`].
     pub queue_capacity: usize,
     /// Accepted connections served at once.
     pub max_connections: usize,
@@ -299,7 +305,7 @@ struct PeerQueue {
     addr: Mutex<(SocketAddr, u64)>,
     /// Outbound Raft messages queued for the peer sender thread (encoded off
     /// `rk-raft-ha-loop` on the per-peer sender thread).
-    frames: Mutex<VecDeque<Message>>,
+    frames: Mutex<Outbound>,
     ready: Condvar,
     removed: AtomicBool,
     /// Generation of `addr` (read lock-free by the sender between batches).
@@ -476,7 +482,7 @@ impl TlsTransport {
         }
         let q = Arc::new(PeerQueue {
             addr: Mutex::new((addr, 0)),
-            frames: Mutex::new(VecDeque::new()),
+            frames: Mutex::new(Outbound::default()),
             ready: Condvar::new(),
             removed: AtomicBool::new(false),
             addr_gen: AtomicU64::new(0),
@@ -499,10 +505,18 @@ impl TlsTransport {
         }
     }
 
+    /// Current and peak logical outbound charges for a registered peer.
+    #[must_use]
+    pub fn outbound_stats(&self, id: NodeId) -> Option<OutboundStats> {
+        let q = lock(&self.inner.peers).get(&id).cloned()?;
+        Some(lock(&q.frames).stats)
+    }
+
     /// Stops sending to peer `id`.
     pub fn remove_peer(&self, id: NodeId) {
         if let Some(q) = lock(&self.inner.peers).remove(&id) {
             q.removed.store(true, Ordering::Release);
+            lock(&q.frames).clear();
             q.ready.notify_all();
             self.inner.wal_v3_gen.fetch_add(1, Ordering::Release);
         }
@@ -559,6 +573,7 @@ impl TlsTransport {
             ));
         }
         for q in lock(&self.inner.peers).values() {
+            lock(&q.frames).clear();
             q.ready.notify_all();
         }
         let me = std::thread::current().id();
@@ -605,24 +620,25 @@ impl RaftTransport for TlsTransport {
         self.inner.wal_v3_gen.load(Ordering::Acquire)
     }
 
-    fn send(&self, mut msg: Message) {
+    fn send(&self, msg: Message) {
         let c = &self.inner.counters;
         let Some(q) = lock(&self.inner.peers).get(&msg.to).cloned() else {
             c.dropped.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        // Detach snapshot chunk slices from their backing `SnapshotBlob` (up to
-        // 1 GiB) before queueing so a stalled peer cannot pin obsolete snapshot
-        // generations in memory.
-        if let MsgBody::Snapshot(ref mut chunk) = msg.body {
-            chunk.data = bytes::Bytes::copy_from_slice(&chunk.data);
-        }
-        let mut frames = lock(&q.frames);
-        if frames.len() >= self.inner.cfg.queue_capacity.max(1) {
-            frames.pop_front();
+        let Some(frame) = Pending::new(msg) else {
             c.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        let mut frames = lock(&q.frames);
+        if self.inner.stop.load(Ordering::Acquire) || q.removed.load(Ordering::Acquire) {
+            c.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
         }
-        frames.push_back(msg);
+        let dropped = frames.push(frame, self.inner.cfg.queue_capacity);
+        if dropped != 0 {
+            c.dropped.fetch_add(dropped, Ordering::Relaxed);
+        }
         drop(frames);
         q.ready.notify_one();
     }
@@ -665,25 +681,23 @@ fn zstd_compress_batch(
     src: &[u8],
     dst: &mut Vec<u8>,
 ) -> io::Result<()> {
-    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
-
     dst.clear();
-    let initial = src.len().clamp(4096, 64 * 1024);
-    dst.reserve(initial);
-    let mut in_buf = InBuffer::around(src);
-    while in_buf.pos < src.len() {
-        dst.reserve(4096);
-        let start = dst.len();
-        let mut out_buf = OutBuffer::around_pos(dst, start);
-        enc.run(&mut in_buf, &mut out_buf)?;
+    zstd_compress_append(enc, src, dst)
+}
+
+// Allow twice the largest framed input plus 64 KiB for flushes, headers
+// and block boundaries (at most 64 runs, or one large frame). Bound growth
+// explicitly even if the streaming compressor keeps requesting space.
+const MAX_WIRE: usize = 2 * (MAX_MESSAGE_BYTES + 4) + 64 * 1024;
+
+fn wire_space(dst: &mut Vec<u8>, extra: usize) -> io::Result<()> {
+    let needed = dst.len().saturating_add(extra);
+    if needed > MAX_WIRE {
+        return Err(invalid("oversized compressed raft batch"));
     }
-    loop {
-        dst.reserve(4096);
-        let start = dst.len();
-        let mut out_buf = OutBuffer::around_pos(dst, start);
-        if enc.flush(&mut out_buf)? == 0 {
-            break;
-        }
+    if needed > dst.capacity() {
+        let target = needed.max(dst.capacity().saturating_mul(2)).min(MAX_WIRE);
+        dst.reserve_exact(target - dst.len());
     }
     Ok(())
 }
@@ -694,16 +708,16 @@ fn zstd_compress_batch(
 /// Any standard streaming `zstd` decoder (`ZstdRecv`, including unmodified mixed-version
 /// peers) decodes concatenated frames and raw blocks at memcpy speed, avoiding wasted
 /// double-compression CPU on already zstd-compressed `MsgBody::Snapshot` chunks.
-fn zstd_append_raw_frame(src: &[u8], dst: &mut Vec<u8>) {
+fn zstd_append_raw_frame(src: &[u8], dst: &mut Vec<u8>) -> io::Result<()> {
     const MAX_RAW_BLOCK: usize = 128 * 1024;
     // Zstd magic (0xFD2FB528 LE) | FHD = 0x00 (Window_Descriptor present, no FCS/dict/cksum)
     // | Window_Descriptor = 0x38 (exponent 7 => 1 << 17 = 128 KiB <= MAX_ZSTD_WINDOW_LOG).
     const HEADER: [u8; 6] = [0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x38];
     if src.is_empty() {
-        return;
+        return Ok(());
     }
     let blocks = src.len().div_ceil(MAX_RAW_BLOCK);
-    dst.reserve(HEADER.len() + blocks * 3 + src.len());
+    wire_space(dst, HEADER.len() + blocks * 3 + src.len())?;
     dst.extend_from_slice(&HEADER);
     let mut rem = src;
     while !rem.is_empty() {
@@ -718,6 +732,7 @@ fn zstd_append_raw_frame(src: &[u8], dst: &mut Vec<u8>) {
         dst.extend_from_slice(chunk);
         rem = rest;
     }
+    Ok(())
 }
 
 /// Writes the `zstd` end-of-frame marker so the acceptor sees a clean stream boundary
@@ -729,7 +744,7 @@ fn zstd_finish_append(
     use zstd::stream::raw::{Operation, OutBuffer};
 
     loop {
-        dst.reserve(64);
+        wire_space(dst, 64)?;
         let start = dst.len();
         let mut out_buf = OutBuffer::around_pos(dst, start);
         if enc.finish(&mut out_buf, true)? == 0 {
@@ -748,16 +763,16 @@ fn zstd_compress_append(
     use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
 
     let initial = src.len().clamp(4096, 64 * 1024);
-    dst.reserve(initial);
+    wire_space(dst, initial)?;
     let mut in_buf = InBuffer::around(src);
     while in_buf.pos < src.len() {
-        dst.reserve(4096);
+        wire_space(dst, 4096)?;
         let start = dst.len();
         let mut out_buf = OutBuffer::around_pos(dst, start);
         enc.run(&mut in_buf, &mut out_buf)?;
     }
     loop {
-        dst.reserve(4096);
+        wire_space(dst, 4096)?;
         let start = dst.len();
         let mut out_buf = OutBuffer::around_pos(dst, start);
         if enc.flush(&mut out_buf)? == 0 {
@@ -927,6 +942,8 @@ fn write_queued_batch(
     out: &mut Vec<u8>,
     wire: &mut Vec<u8>,
 ) -> io::Result<(u64, u64, u64, u64)> {
+    out.clear();
+    out.reserve_exact(batch.iter().map(|f| 4 + f.body.len()).sum());
     let fwd_ok = d.fwd;
     let wal_v3_ok = d.wal_v3;
     if d.zstd.is_none()
@@ -987,7 +1004,7 @@ fn write_queued_batch(
                     zstd_finish_append(enc, wire)?;
                     d.zstd_started = false;
                 }
-                zstd_append_raw_frame(out, wire);
+                zstd_append_raw_frame(out, wire)?;
             } else {
                 zstd_compress_append(enc, out, wire)?;
                 d.zstd_started = true;
@@ -1067,7 +1084,11 @@ fn dial_peer(
     }
 }
 
-fn encode_messages(inner: &Inner, raw_batch: &mut Vec<Message>, batch: &mut Vec<QueuedFrame>) {
+fn encode_messages(
+    counters: &Counters,
+    raw_batch: &mut Vec<Message>,
+    batch: &mut Vec<QueuedFrame>,
+) {
     batch.clear();
     for msg in raw_batch.drain(..) {
         let fwd = is_forwarding(&msg.body);
@@ -1087,7 +1108,7 @@ fn encode_messages(inner: &Inner, raw_batch: &mut Vec<Message>, batch: &mut Vec<
                 precompressed,
             }),
             Err(_) => {
-                inner.counters.dropped.fetch_add(1, Ordering::Relaxed);
+                counters.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }
@@ -1106,8 +1127,12 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let mut raw_batch: Vec<Message> = Vec::new();
     let mut batch: Vec<QueuedFrame> = Vec::new();
     loop {
+        // Every path (including failed dials, encode errors and redials)
+        // returns here before waiting or taking another prefix.
+        shrink_sender_scratch(&mut raw_batch, &mut batch, &mut out, &mut wire);
         {
             let mut frames = lock(&q.frames);
+            frames.finish_batch();
             while frames.is_empty()
                 && !inner.stop.load(Ordering::Acquire)
                 && !q.removed.load(Ordering::Acquire)
@@ -1118,14 +1143,10 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                     .wait_timeout(frames, Duration::from_millis(500))
                     .map_or_else(|p| p.into_inner().0, |(g, _)| g);
             }
-            raw_batch.clear();
-            raw_batch.extend(frames.drain(..));
-            if frames.is_empty() && frames.capacity() > 64 {
-                frames.shrink_to(64);
+            if inner.stop.load(Ordering::Acquire) || q.removed.load(Ordering::Acquire) {
+                break;
             }
-        }
-        if inner.stop.load(Ordering::Acquire) || q.removed.load(Ordering::Acquire) {
-            break;
+            frames.take_batch(&mut raw_batch);
         }
         let generation = q.addr_gen.load(Ordering::Acquire);
         if generation != conn_gen {
@@ -1162,7 +1183,6 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                     .counters
                     .dropped
                     .fetch_add(raw_batch.len() as u64, Ordering::Relaxed);
-                raw_batch.clear();
                 continue;
             }
             conn = dial_peer(inner, to, q, &mut conn_gen, &mut backoff, &mut retry_at);
@@ -1171,12 +1191,11 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                     .counters
                     .dropped
                     .fetch_add(raw_batch.len() as u64, Ordering::Relaxed);
-                raw_batch.clear();
                 continue;
             }
             freshly_connected = true;
         }
-        encode_messages(inner, &mut raw_batch, &mut batch);
+        encode_messages(&inner.counters, &mut raw_batch, &mut batch);
         if batch.is_empty() {
             continue;
         }
@@ -1229,7 +1248,6 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                 }
             }
         }
-        shrink_sender_scratch(&mut raw_batch, &mut batch, &mut out, &mut wire);
     }
     if let Some(c) = conn {
         close_dialed(c);
@@ -1254,7 +1272,7 @@ fn shrink_sender_scratch(
     if out.capacity() > 64 * 1024 {
         *out = Vec::new();
     }
-    if wire.capacity() > 1 << 20 {
+    if wire.capacity() > 64 * 1024 {
         *wire = Vec::new();
     }
 }
@@ -1625,7 +1643,7 @@ mod tests {
         zstd_compress_append(&mut enc, a, &mut wire).expect("compress a");
         zstd_finish_append(&mut enc, &mut wire).expect("finish a");
         // 2. Precompressed raw frame (multi-block, zero double compression).
-        zstd_append_raw_frame(&raw_payload, &mut wire);
+        zstd_append_raw_frame(&raw_payload, &mut wire).expect("raw frame");
         // 3. Another compressed frame on the same stream.
         zstd_compress_append(&mut enc, b, &mut wire).expect("compress b");
         zstd_finish_append(&mut enc, &mut wire).expect("finish b");
