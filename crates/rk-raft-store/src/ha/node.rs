@@ -2168,7 +2168,7 @@ impl RaftNode {
         let voters = self.membership.voters();
         if leader != 0 && self.cfg.pre_vote && voters.len() == 3 && voters.contains(&leader) {
             let first = voters.iter().copied().find(|&id| id != leader);
-            let delayed = (first == Some(self.cfg.id)) == (self.term % 2 == 0);
+            let delayed = (first == Some(self.cfg.id)) == self.term.is_multiple_of(2);
             let base = self.cfg.election_ticks.max(1);
             let early = base + (self.randomized - base) / 4;
             self.randomized = early.saturating_add(if delayed { base / 2 } else { 0 });
