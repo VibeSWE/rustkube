@@ -5260,8 +5260,7 @@ fn build_kubelet_config(
     kubelet_port: Option<u16>,
     healthz_port: u16,
 ) -> KubeletConfig {
-    let mut kcfg = KubeletConfig::new(&config.node_name);
-    kcfg.internal_ips = vec![config.node_ip.to_string()];
+    let mut kcfg = config.node_kubelet_config();
     // `daemonEndpoints.kubeletEndpoint.Port`: where the endpoint really listens.
     if let Some(port) = kubelet_port {
         kcfg.kubelet_port = i32::from(port);

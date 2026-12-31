@@ -672,6 +672,45 @@ mod tests {
     }
 
     #[test]
+    fn dual_stack_service_resolves_both_families_with_ipv6_primary() {
+        let mut svc = make_service("default", "web", "fd77:3::20", 80);
+        Arc::get_mut(&mut svc)
+            .unwrap()
+            .0
+            .spec
+            .cluster_ips
+            .push("10.96.10.20".into());
+        let catalog = build_catalog("cluster.local", &[svc], &[]).unwrap();
+        let name = WireName::from_dotted("web.default.svc.cluster.local").unwrap();
+        for (ty, address) in [
+            (RecordType::A, vec![10, 96, 10, 20]),
+            (
+                RecordType::AAAA,
+                "fd77:3::20"
+                    .parse::<std::net::Ipv6Addr>()
+                    .unwrap()
+                    .octets()
+                    .to_vec(),
+            ),
+        ] {
+            let mut q = [0; 512];
+            let mut r = [0; 1232];
+            let n = encode_query(1, &name, ty, DnsClass::IN, None, &mut q).unwrap();
+            let ResolveOutcome::Responded { len, .. } =
+                catalog.resolve_packet(q.get(..n).unwrap(), Transport::Udp, 1232, false, &mut r)
+            else {
+                panic!("missing DNS answer")
+            };
+            assert!(
+                r.get(..len)
+                    .unwrap()
+                    .windows(address.len())
+                    .any(|w| w == address)
+            );
+        }
+    }
+
+    #[test]
     fn build_catalog_resolves_clusterip_and_headless_endpointslice() {
         let svcs = vec![
             make_service("default", "web", "10.96.10.20", 80),

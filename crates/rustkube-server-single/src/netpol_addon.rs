@@ -138,6 +138,11 @@ pub(crate) fn server_gate_cidrs(config: &ServerConfig) -> Vec<Cidr> {
     let pc = config.pod_cidr;
     Cidr::new(IpAddr::V4(pc.addr), pc.prefix)
         .into_iter()
+        .chain(
+            config
+                .ipv6_node_network
+                .and_then(|n| Cidr::parse(&n.pods.to_string())),
+        )
         .collect()
 }
 

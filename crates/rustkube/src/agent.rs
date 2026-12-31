@@ -183,6 +183,7 @@ options:
                                   system:node:<NAME> client certificate (no TLS
                                   bootstrap, no rotation; e.g. K3s / kubeadm)
   --node-name <NAME>              Node name (identity system:node:<NAME>)
+  --ipv6-node-network <IP,CIDR> Secondary IPv6 node address and routed local pod subnet
   --node-ip <IP>                  Node InternalIP (default: this host's source address toward
                                   the API server, so peers can route to its pods)
   --kubelet-port <PORT>           kubelet HTTPS endpoint port on the node IP (logs, exec,
@@ -591,6 +592,8 @@ pub struct AgentConfig {
     pub node_name: String,
     /// Node `InternalIP`.
     pub node_ip: String,
+    /// Secondary address and routed pod block on this node.
+    pub ipv6_node_network: Option<rustkube_server_single::config::Ipv6NodeNetwork>,
     /// Replace [`Self::node_ip`] at start with the source address toward
     /// the API server ([`node_ip`], F-125): set by the command line when
     /// `--node-ip` is not given.
@@ -728,6 +731,7 @@ impl AgentConfig {
             bootstrap,
             node_name: node_name.into(),
             node_ip: "127.0.0.1".to_owned(),
+            ipv6_node_network: None,
             node_ip_auto: false,
             kubelet_port: None,
             healthz_port: 0,
@@ -971,6 +975,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut taints = Vec::new();
     let mut labels = BTreeMap::new();
     let mut node_name = None;
+    let mut ipv6_node_network = None;
     let mut node_ip = None;
     let mut kubelet_port = None;
     let mut healthz_port = 0u16;
@@ -1131,6 +1136,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--lb-interface" => lb_interface = Some(value),
             "--node-name" => node_name = Some(value),
+            "--ipv6-node-network" => ipv6_node_network = Some(value.parse()?),
             "--node-ip" => node_ip = Some(value),
             "--kubelet-port" => {
                 kubelet_port = Some(
@@ -1299,6 +1305,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         apply_common(
             &mut cfg,
             CommonFlags {
+                ipv6_node_network,
                 node_ip,
                 kubelet_port,
                 healthz_port,
@@ -1382,6 +1389,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     apply_common(
         &mut cfg,
         CommonFlags {
+            ipv6_node_network,
             node_ip,
             kubelet_port,
             healthz_port,
@@ -1421,6 +1429,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
 
 /// Flags shared by every credential mode of [`parse_args`].
 struct CommonFlags {
+    ipv6_node_network: Option<rustkube_server_single::config::Ipv6NodeNetwork>,
     node_ip: Option<String>,
     kubelet_port: Option<u16>,
     healthz_port: u16,
@@ -1460,6 +1469,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     let runtime = cri::select_agent_runtime(&f)?;
     cri_server::validate_config(&f.cri_server)?;
     cfg.cri_server = f.cri_server;
+    cfg.ipv6_node_network = f.ipv6_node_network;
     cfg.node_ip_auto = f.node_ip.is_none();
     if let Some(ip) = f.node_ip {
         cfg.node_ip = ip;
@@ -1475,6 +1485,17 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     cfg.pod_manifest_path = f.pod_manifest_path;
     cfg.volume_plugin_dir = f.volume_plugin_dir;
     cfg.pod_cidr = f.pod_cidr;
+    if cfg.ipv6_node_network.is_some()
+        && (cfg.node_ip_auto
+            || cfg.node_ip.parse::<std::net::Ipv4Addr>().is_err()
+            || cfg
+                .pod_cidr
+                .as_deref()
+                .and_then(rustkube_server_single::node_ipam::parse_pod_cidr)
+                .is_none())
+    {
+        return Err("--ipv6-node-network requires explicit IPv4 --node-ip and --pod-cidr".into());
+    }
     cfg.pod_overlay = f.pod_overlay;
     cfg.pod_overlay_given = f.overlay_given;
     cfg.taints = f.taints;
@@ -2996,7 +3017,11 @@ impl AgentKubelet {
         AgentError,
     > {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
-        kcfg.internal_ips = vec![cfg.node_ip.clone()];
+        rustkube_server_single::config::configure_node_ips(
+            &mut kcfg,
+            cfg.node_ip.clone(),
+            cfg.ipv6_node_network,
+        );
         loopback.apply_ports(&mut kcfg, kubelet_port);
         kcfg.root_dir = cfg.data_dir.join("kubelet");
         kcfg.set_log_layout(&cfg.log_layout());
@@ -3979,6 +4004,10 @@ fn netpol_gate_cidrs(cfg: &AgentConfig) -> Vec<Cidr> {
         .and_then(|p| Cidr::new(IpAddr::V4(p.cluster.addr), p.cluster.prefix));
     let node = cfg.pod_cidr.as_deref().and_then(Cidr::parse);
     let mut out: Vec<Cidr> = pool.into_iter().chain(node).collect();
+    out.extend(
+        cfg.ipv6_node_network
+            .and_then(|n| Cidr::parse(&n.pods.to_string())),
+    );
     out.dedup();
     out
 }
@@ -4246,6 +4275,11 @@ async fn start_proxy(
     } else if let Some(raw) = cfg.pod_cidr.as_deref() {
         if let Ok(cidr) = rk_proxy::rk_proxy_model::IpCidr::parse(raw) {
             pcfg.proxy.cluster_cidrs = vec![cidr];
+        }
+    }
+    if let Some(net) = cfg.ipv6_node_network {
+        if let Ok(cidr) = rk_proxy::rk_proxy_model::IpCidr::parse(&net.pods.to_string()) {
+            pcfg.proxy.cluster_cidrs.push(cidr);
         }
     }
     if let Some(range) = cfg.service_node_port_range {

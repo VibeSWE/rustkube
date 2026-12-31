@@ -400,15 +400,30 @@ pub fn plan_dirs(
 /// unchanged file is never rewritten.
 #[must_use]
 pub fn render(data_dir: &Path, pod_cidr: &str, mtu: Option<u32>) -> String {
+    render_network(data_dir, pod_cidr, mtu, None)
+}
+
+fn render_network(
+    data_dir: &Path,
+    pod_cidr: &str,
+    mtu: Option<u32>,
+    secondary: Option<String>,
+) -> String {
     let ipam_dir = data_dir.join("cni").join("ipam");
+    let mut ranges = vec![serde_json::json!([{"subnet": pod_cidr}])];
+    let mut routes = vec![serde_json::json!({"dst": "0.0.0.0/0"})];
+    if let Some(subnet) = secondary {
+        ranges.push(serde_json::json!([{"subnet": subnet}]));
+        routes.push(serde_json::json!({"dst": "::/0"}));
+    }
     let mut ptp = serde_json::json!({
         "type": "ptp",
         "ipMasq": false,
         "ipam": {
             "type": "host-local",
             "dataDir": ipam_dir.display().to_string(),
-            "ranges": [[{ "subnet": pod_cidr }]],
-            "routes": [{ "dst": "0.0.0.0/0" }],
+            "ranges": ranges,
+            "routes": routes,
         },
     });
     if let (Some(m), Some(o)) = (mtu, ptp.as_object_mut()) {
@@ -605,7 +620,12 @@ pub fn effective(cfg: &ServerConfig, pod_cidr: Option<&str>) -> Result<CniSettin
     };
     let outcome = write_owned(
         &settings.conf_dir,
-        &render(&cfg.data_dir, pod_cidr, mtu.key()),
+        &render_network(
+            &cfg.data_dir,
+            pod_cidr,
+            mtu.key(),
+            cfg.ipv6_node_network.map(|n| n.pods.to_string()),
+        ),
     )?;
     if outcome == WriteOutcome::Foreign {
         crate::log::warn(
@@ -666,6 +686,27 @@ mod tests {
             .unwrap_or_else(|e| panic!("write: {e}"));
         assert_eq!(remove_owned(&dir).ok(), Some(false), "foreign");
         assert!(dir.join(FILE_NAME).exists());
+    }
+
+    #[test]
+    fn dual_stack_allocates_one_address_per_range_set() {
+        let raw = render_network(
+            Path::new("/tmp/rk"),
+            "10.244.0.0/24",
+            None,
+            Some("fd77:2:1::/64".into()),
+        );
+        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(
+            v.pointer("/plugins/0/ipam/ranges/1/0/subnet")
+                .and_then(|s| s.as_str()),
+            Some("fd77:2:1::/64")
+        );
+        assert_eq!(
+            v.pointer("/plugins/0/ipam/routes/1/dst")
+                .and_then(|s| s.as_str()),
+            Some("::/0")
+        );
     }
 
     #[test]

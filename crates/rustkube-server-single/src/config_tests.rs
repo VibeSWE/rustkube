@@ -69,6 +69,31 @@ fn cidr_parse_and_first_host() {
 }
 
 #[test]
+fn dual_stack_node_network_checks_families_and_disjoint_ranges() {
+    let mut cfg = ServerConfig::for_tests("/tmp/rk-dual");
+    assert!(cfg.ipv6_node_network.is_none());
+    for invalid in [
+        "::,fd77:2::/64",
+        "fe80::1,fd77:2::/64",
+        "fd77:1::1,10.0.0.0/24",
+        "fd77:1::1,fd77:1::/64",
+        "fd77:1::1,fd77:2::1/64",
+    ] {
+        assert!(invalid.parse::<Ipv6NodeNetwork>().is_err(), "{invalid}");
+    }
+    cfg.ipv6_node_network = Some("fd77:1::1,fd77:2:1::/64".parse().unwrap());
+    assert!(cfg.validate().is_err());
+    cfg.secondary_service_cidr = Some("fd77:2:1::/112".parse().unwrap());
+    assert!(cfg.validate().is_err());
+    cfg.secondary_service_cidr = Some("fd77:3::/112".parse().unwrap());
+    cfg.validate().unwrap();
+    let pc = crate::proxy_controller_config(&cfg);
+    assert_eq!(pc.proxy.cluster_cidrs.len(), 2);
+    assert_eq!(pc.ebpf.node_addresses.len(), 2);
+    assert_eq!(crate::netpol_addon::server_gate_cidrs(&cfg).len(), 2);
+}
+
+#[test]
 fn validate_rejects_bad_flags() {
     let mut c = ServerConfig::for_tests("/tmp/x");
     assert!(c.validate().is_ok());

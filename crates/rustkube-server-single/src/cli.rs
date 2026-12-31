@@ -125,6 +125,7 @@ Options:
   --no-metrics                 Disable dedicated metrics listener
   --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
                                else rustkube-node)
+  --ipv6-node-network <IP,CIDR> Secondary IPv6 node address and routed local pod subnet
   --node-ip <IP>               Node InternalIP (default: the default-route address with a real
                                runtime, else 127.0.0.1)
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
@@ -1259,6 +1260,9 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.metrics_bind_addr = Some(addr);
         }
         "--node-name" => state.cfg.node_name = value,
+        "--ipv6-node-network" => {
+            state.cfg.ipv6_node_network = Some(value.parse().map_err(err_config)?);
+        }
         "--node-ip" => {
             state.cfg.node_ip = value
                 .parse::<IpAddr>()

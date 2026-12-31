@@ -11,6 +11,35 @@ use rk_kubelet::runtime::{PodNetwork as _, PodRuntime, SandboxConfig};
 
 use crate::harness::{HOST_IP, Harness, config, container, pod, wait_until};
 
+#[test]
+fn dual_stack_status_preserves_primary_and_both_address_lists() {
+    use rk_kubelet::status::{PodStatusInput, compute_pod_status};
+    use std::time::SystemTime;
+
+    let ips = vec!["192.0.2.1".to_owned(), "fd77:1::1".to_owned()];
+    let input = PodStatusInput {
+        host_ip: "192.0.2.1".into(),
+        secondary_host_ip: Some("fd77:1::1".into()),
+        pod_ips: ips.clone(),
+        ..Default::default()
+    };
+    let status = compute_pod_status(&v1::Pod::default(), &input, SystemTime::UNIX_EPOCH);
+    assert_eq!(status.host_ip, "192.0.2.1");
+    assert_eq!(status.pod_ip, status.host_ip);
+    assert_eq!(
+        status
+            .host_ips
+            .into_iter()
+            .map(|i| i.ip)
+            .collect::<Vec<_>>(),
+        ips
+    );
+    assert_eq!(
+        status.pod_ips.into_iter().map(|i| i.ip).collect::<Vec<_>>(),
+        ips
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn host_network_pods_skip_cni_and_use_the_host_ip() {
     let h = Harness::start().await;
@@ -69,6 +98,14 @@ async fn host_network_sandbox_request_and_dual_stack_host_ips_survive_restart() 
     let got = h.pod("hostnet-ds").expect("pod");
     assert_eq!(got.status.pod_ip, HOST_IP);
     assert_eq!(host_ips(&got), [HOST_IP, HOST_IP6]);
+    assert_eq!(
+        got.status
+            .host_ips
+            .iter()
+            .map(|ip| ip.ip.as_str())
+            .collect::<Vec<_>>(),
+        [HOST_IP, HOST_IP6]
+    );
     assert_eq!(got.status.host_ip, HOST_IP);
     assert!(h.net.setups().is_empty(), "no CNI ADD for hostNetwork");
     assert!(!h.net.attached().contains(&uid), "no CNI attachment");
@@ -79,6 +116,14 @@ async fn host_network_sandbox_request_and_dual_stack_host_ips_survive_restart() 
     assert_eq!(got.status.phase, "Running");
     assert_eq!(got.status.pod_ip, HOST_IP, "adopted: still the node IP");
     assert_eq!(host_ips(&got), [HOST_IP, HOST_IP6]);
+    assert_eq!(
+        got.status
+            .host_ips
+            .iter()
+            .map(|ip| ip.ip.as_str())
+            .collect::<Vec<_>>(),
+        [HOST_IP, HOST_IP6]
+    );
     assert!(h.net.setups().is_empty(), "no CNI ADD after a restart");
     assert_eq!(h.rt.sandbox_uids(), std::slice::from_ref(&uid));
     assert_eq!(

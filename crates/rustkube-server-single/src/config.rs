@@ -12,6 +12,10 @@ use std::time::Duration;
 use rk_controller_runtime::LeaderElectionConfig;
 use rk_raft_store::ha::NodeId;
 
+mod ipv6;
+use ipv6::usable_global_ipv6;
+pub use ipv6::{Ipv6NodeNetwork, configure_node_ips};
+
 pub use crate::agent_join::AgentJoin;
 use crate::error::{ServerError, err_config};
 use crate::ha_voter::{DEFAULT_CLUSTER_TOKEN, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, MAX_VOTERS};
@@ -373,6 +377,8 @@ pub struct ServerConfig {
     pub node_name: String,
     /// Node `InternalIP`.
     pub node_ip: IpAddr,
+    /// Optional operator-routed IPv6 network for this node.
+    pub ipv6_node_network: Option<Ipv6NodeNetwork>,
     /// Storage backend.
     pub storage: StorageMode,
     /// WAL tuning ([`StorageMode::Durable`] only).
@@ -1133,6 +1139,7 @@ impl ServerConfig {
             advertise_host: None,
             metrics_bind_addr: Some(DEFAULT_METRICS_BIND_ADDR),
             node_name: DEFAULT_NODE_NAME.to_owned(),
+            ipv6_node_network: None,
             node_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             storage: StorageMode::Durable,
             wal: WalTuning::default(),
@@ -1557,6 +1564,7 @@ impl ServerConfig {
         if self.pod_cidr.prefix > 30 {
             return Err(err_config("--pod-cidr is too small"));
         }
+        self.validate_ipv6_node_network()?;
         self.node_cidr_policy().map_err(err_config)?;
         if self.audit_capacity == 0 {
             return Err(err_config("--audit-capacity must be >= 1"));
@@ -1954,25 +1962,6 @@ fn resolve_wildcard_external_host(
             }
         }
         IpAddr::V4(_) => host_v4.map_or_else(|| "127.0.0.1".to_owned(), |v4| v4.to_string()),
-    }
-}
-
-/// Returns `Some(v6)` when `ip` is a global unicast IPv6 address (matching Go
-/// `net.IP.IsGlobalUnicast`: not unspecified, loopback, multicast, or
-/// link-local `fe80::/10`, and not an IPv4-mapped address).
-#[must_use]
-fn usable_global_ipv6(ip: Ipv6Addr) -> Option<Ipv6Addr> {
-    let [seg0, ..] = ip.segments();
-    let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
-    if !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_multicast()
-        && !is_unicast_link_local
-        && ip.to_ipv4_mapped().is_none()
-    {
-        Some(ip)
-    } else {
-        None
     }
 }
 

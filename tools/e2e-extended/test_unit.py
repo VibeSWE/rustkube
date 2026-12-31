@@ -71,6 +71,37 @@ class RegexTest(unittest.TestCase):
 
 
 class PlanTest(unittest.TestCase):
+    def test_dualstack_venue_requires_both_families_on_each_node(self):
+        import runpy
+        check = runpy.run_path(os.path.join(HERE, "check-dualstack.py"))["check_nodes"]
+        nodes = [{"metadata": {"name": f"node-{n}"},
+                  "status": {"addresses": [{"type": "InternalIP", "address": ip}
+                                           for ip in (f"192.0.2.{n}", f"fd77:1::{n}")]},
+                  "spec": {"podCIDRs": [f"10.247.{n}.0/24", f"fd77:2:0:{n}::/64"]}} for n in (1, 2)]
+        check(nodes)
+        nodes[1]["status"]["addresses"].pop()
+        with self.assertRaises(ValueError):
+            check(nodes)
+
+    def test_network_specs_have_a_matching_venue(self):
+        for name in self.names:
+            if "sig-network" not in plan.tags(name) or plan._base_exclusion(plan.tags(name)):
+                continue
+            tiers = [t for t in ("all", "features", "dualstack", "ipv6-egress") if plan.in_tier(name, t)]
+            self.assertEqual(len(tiers), 1, name)
+            if "[Feature:Networking-IPv6]" in name:
+                self.assertEqual(tiers, ["ipv6-egress"])
+
+    def test_dualstack_exact_pinned_set(self):
+        names = plan.read_list(LIST)
+        expected = {n for n in names if "[Feature:IPv6DualStack]" in n}
+        self.assertEqual(len(expected), 23)
+        self.assertEqual({n for n in names if plan.in_tier(n, "dualstack")}, expected)
+        for name in expected:
+            self.assertFalse(plan.in_tier(name, "all"))
+            for tag in ("[Provider:gce]", "[sig-windows]", "[Feature:Unknown]"):
+                self.assertFalse(plan.in_tier(name + tag, "dualstack"))
+
     @classmethod
     def setUpClass(cls):
         cls.names = plan.read_list(LIST)

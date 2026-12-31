@@ -13,6 +13,8 @@ Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list
   slow      the [Slow] specs that otherwise pass the default filters
   features  opt-in production [Feature:*] probe tier (FEATURE_PROBES: DRA, InPlacePodVerticalScaling,
             LoadBalancer, VolumeAttributesClass, UserNamespacesSupport)
+  ipv6-egress  experimental Internet connectivity on hosts with a public IPv6 route
+  dualstack Linux IPv6DualStack specs on isolated IPv4-primary dual-stack nodes
   zones     the default/slow specs that say more on a larger cluster (six nodes, two in each of three
             zones): every network, scheduling and apps spec, and the storage specs about topology or
             different nodes. They also run on two nodes in their own tier
@@ -65,11 +67,16 @@ FEATURE_ALLOW = frozenset({
 FEATURE_PROBES = frozenset({
     "DynamicResourceAllocation",
     "LoadBalancer",
+    "KubeProxyNFAcct",
+    "Networking-Performance",
+    "Networking-IPv4",
+    "Networking-DNS",
+    "PerformanceDNS",
     "NodeLogQuery",
     "VolumeSourceXFS",
 })
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
-TIERS = ("default", "slow", "features", "zones", "disruptive", "iscsi", "all")
+TIERS = ("default", "slow", "features", "dualstack", "ipv6-egress", "zones", "disruptive", "iscsi", "all")
 # upstream framework.ProvidersWithSSH: --provider=local is one of them
 _SSH_TAG = "Provider:gce,aws,local,azure"
 _DISRUPTIVE_FEATURES = frozenset({"Feature:DownwardAPIHugePages", "Feature:EphemeralStorage"})
@@ -160,6 +167,11 @@ def in_disruptive_tier(name):
 
 
 def in_tier(name, tier):
+    if tier in ("dualstack", "ipv6-egress"):
+        feature = "Feature:IPv6DualStack" if tier == "dualstack" else "Feature:Networking-IPv6"
+        tg = tags(name)
+        return ("sig-network" in tg and feature in tg
+                and exclusion_reason(name.replace(f"[{feature}]", "")) is None)
     if tier == "disruptive":
         return in_disruptive_tier(name)
     if tier == "features":

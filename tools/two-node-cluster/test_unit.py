@@ -283,6 +283,27 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
 
 
 class Rendering(unittest.TestCase):
+    def test_dual_stack_service_route_requires_node_source(self):
+        p = plan(dual_stack=True, cni_profile="conformance", iface="host0")
+        route = [{"dev": "host0", "prefsrc": "fd77:1::1"}]
+        self.assertFalse(p.ipv6_service_route_ok("server", []))
+        self.assertTrue(p.ipv6_service_route_ok("server", route))
+        self.assertFalse(p.ipv6_service_route_ok("agent", route))
+        self.assertFalse(p.ipv6_service_route_ok("server", [{"dev": "lo", "prefsrc": "fd77:1::1"}]))
+
+    def test_dual_stack_routed_node_blocks(self):
+        p = plan(dual_stack=True, cni_profile="conformance", iface="host0")
+        for index, role in enumerate(p.roles(), 1):
+            args = t.server_argv(p) if role == "server" else t.agent_argv(p)
+            self.assertIn(f"fd77:1::{index},fd77:2:0:{index}::/64", args)
+            ipam = p.conflist(role)["plugins"][0]["ipam"]
+            self.assertEqual(ipam["ranges"][1][0]["rangeStart"], f"fd77:2:0:{index}::2")
+            self.assertEqual(ipam["routes"][-1]["dst"], "::/0")
+        self.assertIn(p.service_cidr + ",fd77:3::/112", t.server_argv(p))
+        self.assertNotIn("--ipv6-node-network", t.server_argv(plan()))
+        self.assertTrue(t.plan_violations(plan(dual_stack=True)))
+
+
     def setUp(self):
         self.p = plan()
 
