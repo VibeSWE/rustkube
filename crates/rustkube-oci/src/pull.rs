@@ -281,8 +281,18 @@ impl ImagePuller {
     /// still prove access independently in `settle_provenance`.
     #[must_use]
     pub fn with_pod_auth(&self, auth: AuthStore) -> Self {
+        self.scoped(self.client.with_pod_auth(auth))
+    }
+
+    /// Like [`Self::with_pod_auth`] but replaces the node-wide credentials.
+    #[must_use]
+    pub fn with_node_auth(&self, auth: AuthStore) -> Self {
+        self.scoped(self.client.with_node_auth(auth))
+    }
+
+    fn scoped(&self, client: RegistryClient) -> Self {
         Self {
-            client: self.client.with_pod_auth(auth),
+            client,
             store: self.store.clone(),
             unpack_options: self.unpack_options.clone(),
             max_concurrent_layers: self.max_concurrent_layers,

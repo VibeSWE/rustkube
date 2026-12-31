@@ -186,6 +186,14 @@ impl PodRuntime for NodePodRuntime {
         dispatch_rt_async!(self, r => r.update_container_resources(id, limits))
     }
 
+    async fn cpuset_support(&self) -> Option<bool> {
+        dispatch_rt_async!(self, r => r.cpuset_support())
+    }
+
+    async fn set_container_cpuset(&self, id: &str, cpus: &str) -> Result<()> {
+        dispatch_rt_async!(self, r => r.set_container_cpuset(id, cpus))
+    }
+
     async fn update_pod_resources(&self, pod_uid: &str, limits: &ResourceLimits) -> Result<()> {
         dispatch_rt_async!(self, r => r.update_pod_resources(pod_uid, limits))
     }
@@ -277,6 +285,13 @@ impl PodRuntime for NodePodRuntime {
         dispatch_rt_async!(self, r => r.release_pod_offline(pod_uid, hold))
     }
 
+    async fn sandbox_labels(
+        &self,
+        pod_uid: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        dispatch_rt_async!(self, r => r.sandbox_labels(pod_uid))
+    }
+
     async fn sandbox_ips(&self, pod_uid: &str) -> Result<Option<Vec<String>>> {
         dispatch_rt_async!(self, r => r.sandbox_ips(pod_uid))
     }
@@ -336,6 +351,24 @@ impl ImageService for NodeImageService {
         match self {
             Self::Oci(i) => i.reclaim_unused(in_use).await,
             Self::Fake(i) => i.reclaim_unused(in_use).await,
+        }
+    }
+
+    async fn reclaim_images(
+        &self,
+        images: &HashSet<String>,
+        in_use: &HashSet<String>,
+    ) -> Result<usize> {
+        match self {
+            Self::Oci(i) => i.reclaim_images(images, in_use).await,
+            Self::Fake(i) => i.reclaim_images(images, in_use).await,
+        }
+    }
+
+    async fn list_images(&self) -> Result<Vec<rk_kubelet::runtime::ListedImage>> {
+        match self {
+            Self::Oci(i) => i.list_images().await,
+            Self::Fake(i) => i.list_images().await,
         }
     }
 }

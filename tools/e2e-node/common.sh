@@ -54,6 +54,13 @@ ensure_nfs_client() {
   [ -x "$mount_nfs" ] || { echo "$mount_nfs missing after nfs-common install"; exit 4; }
 }
 
+# The device plugin pod of the SR-IOV specs has imagePullPolicy Never (testing-manifests/sriovdp-ds.yaml)
+# and the suite runs without --prepull-images: both sides load the image into their store first.
+SRIOVDP_IMAGE=docker.io/nfvpe/sriov-device-plugin:v3.1
+needs_sriovdp_image() {
+  case "${FOCUS:-}" in *"with +SRIOV +devices"*) return 0 ;; *) return 1 ;; esac
+}
+
 # run_suite <out dir> <procs> <side-specific e2e_node.test flags...>: ginkgo over e2e_node.test with
 # the shared flags; JUnit lands in <out>/junit_01.xml, the log in <out>/ginkgo.log. Returns ginkgo's
 # exit code (spec failures are in the JUnit). Run as root (the suite reads host logs, cgroups, /proc).

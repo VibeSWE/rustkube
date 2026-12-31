@@ -30,8 +30,13 @@ impl Inner {
 fn usage_below(pod: BorrowedFd<'_>, ids: &[String]) -> Option<PodMemoryUsage> {
     let of = |id: &String| {
         // Validated: a container ID is one path component.
-        let leaf = format!("ctr-{}", cid(id).ok()?.as_str());
-        let dir = open_dir_at(pod, &leaf).ok()??;
+        let id_name = cid(id).ok()?;
+        let leaf = format!("ctr-{}", id_name.as_str());
+        // Named by the bare ID in the `kubepods` layout (`ids::KUBEPODS`).
+        let dir = match open_dir_at(pod, &leaf).ok()? {
+            Some(dir) => dir,
+            None => open_dir_at(pod, id_name.as_str()).ok()??,
+        };
         Some((id.clone(), current(dir.as_fd())?))
     };
     Some(PodMemoryUsage {

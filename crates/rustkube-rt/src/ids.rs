@@ -106,7 +106,30 @@ pub fn is_strictly_below(path: &Path, root: &Path) -> bool {
 /// with `ctr-`, so `ctr-<id>` can never alias one.
 pub const LEAF_PREFIX: &str = "ctr-";
 
-/// cgroup v2 leaf for a container: `<cgroup_parent>/pod-<uid>/ctr-<id>`.
+/// Last component of a `--cgroup-parent` that opts into the names the upstream
+/// kubelet's `cgroupfs` driver gives a Guaranteed pod: `kubepods/pod<uid>/<id>`
+/// instead of `pod-<uid>/ctr-<id>`. The parent itself selects the layout, so every
+/// process given the same parent agrees on it. Pods of the other `QoS` classes get
+/// the same names; the upstream `burstable` / `besteffort` level is not created.
+pub const KUBEPODS: &str = "kubepods";
+
+fn is_kubepods(cgroup_parent: &Path) -> bool {
+    cgroup_parent.file_name() == Some(OsStr::new(KUBEPODS))
+}
+
+/// Prefix of the pod cgroup names directly under `cgroup_parent`.
+#[must_use]
+pub fn pod_prefix(cgroup_parent: &Path) -> &'static str {
+    if is_kubepods(cgroup_parent) {
+        "pod"
+    } else {
+        "pod-"
+    }
+}
+
+/// cgroup v2 leaf for a container: `<cgroup_parent>/pod-<uid>/ctr-<id>`, or
+/// `kubepods/pod<uid>/<id>` ([`KUBEPODS`]; ids with a `.` are refused there, they
+/// could name a control file).
 ///
 /// # Errors
 /// See [`child_path`].
@@ -116,6 +139,12 @@ pub fn container_leaf(
     id: &ContainerId,
 ) -> Result<PathBuf, &'static str> {
     let pod_dir = pod_cgroup(cgroup_parent, pod)?;
+    if is_kubepods(cgroup_parent) {
+        if id.as_str().contains('.') {
+            return Err("container id with a dot in a kubepods cgroup");
+        }
+        return child_path(&pod_dir, id.as_str());
+    }
     let mut name = String::with_capacity(LEAF_PREFIX.len() + id.as_str().len());
     name.push_str(LEAF_PREFIX);
     name.push_str(id.as_str());
@@ -124,14 +153,15 @@ pub fn container_leaf(
 
 /// Pre-R2 leaf `<cgroup_parent>/pod-<uid>/<id>` (no [`LEAF_PREFIX`]), if `id` can be
 /// resolved that way unambiguously: an id that itself starts with [`LEAF_PREFIX`]
-/// could name another container's current leaf, so it never falls back.
+/// could name another container's current leaf, so it never falls back. The
+/// [`KUBEPODS`] layout has no older one.
 #[must_use]
 pub fn legacy_container_leaf(
     cgroup_parent: &Path,
     pod: &PodUid,
     id: &ContainerId,
 ) -> Option<PathBuf> {
-    if id.as_str().starts_with(LEAF_PREFIX) {
+    if id.as_str().starts_with(LEAF_PREFIX) || is_kubepods(cgroup_parent) {
         return None;
     }
     child_path(&pod_cgroup(cgroup_parent, pod).ok()?, id.as_str()).ok()
@@ -158,13 +188,14 @@ pub fn resolve_existing_leaf(
         .unwrap_or(cur))
 }
 
-/// cgroup v2 pod directory: `<cgroup_parent>/pod-<uid>`.
+/// cgroup v2 pod directory: `<cgroup_parent>/pod-<uid>` (`pod<uid>` under
+/// [`KUBEPODS`]).
 ///
 /// # Errors
 /// See [`child_path`].
 pub fn pod_cgroup(cgroup_parent: &Path, pod: &PodUid) -> Result<PathBuf, &'static str> {
     let mut name = String::with_capacity(4 + pod.as_str().len());
-    name.push_str("pod-");
+    name.push_str(pod_prefix(cgroup_parent));
     name.push_str(pod.as_str());
     child_path(cgroup_parent, &name)
 }
@@ -197,6 +228,24 @@ pub fn sandbox_dir(run_dir: &Path, pod: &PodUid) -> Result<PathBuf, &'static str
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn a_kubepods_parent_gets_the_upstream_names() {
+        let pod = PodUid::new("0a1b-22").unwrap();
+        let id = ContainerId::new("k6eb60138-0").unwrap();
+        let cg = Path::new("/sys/fs/cgroup/kubepods");
+        let leaf = container_leaf(cg, &pod, &id).unwrap();
+        assert_eq!(leaf, cg.join("pod0a1b-22/k6eb60138-0"));
+        assert_eq!(resolve_existing_leaf(cg, &pod, &id).unwrap(), leaf);
+        assert!(legacy_container_leaf(cg, &pod, &id).is_none());
+        for control in ["cgroup.procs", "memory.max", "cgroup.kill"] {
+            let id = ContainerId::new(control).unwrap();
+            assert!(container_leaf(cg, &pod, &id).is_err(), "{control}");
+        }
+        // Only the last component counts.
+        let below = Path::new("/sys/fs/cgroup/kubepods/x");
+        assert_eq!(pod_cgroup(below, &pod).unwrap(), below.join("pod-0a1b-22"));
+    }
 
     /// The reaper leaf never aliases a container leaf, a legacy bare-id
     /// leaf, or a cgroupfs control file.

@@ -27,6 +27,10 @@ Tiers:
   serial   pure [Serial] specs (no kubelet restart/reconfig/CRI/podresources, no [Feature:*],
            no [Disruptive]/[Flaky]/[Alpha]); must run with --procs 1
 
+  config, restart, tls, oom, noswap, cri-write, cpu, sriov, cri-metrics, registry, runtime-outage
+           isolated cases, one fresh host per case per side, complete selection only,
+           serial, both sides must pass with no skips.
+
 Ginkgo matches --focus against "<suite description> <spec text>", so a spec is selected exactly by
 `(?:^|\\s)<escaped name>$`. `--verify-e2e <e2e_node.test>` dry-runs every shard and fails unless ginkgo
 selects exactly the planned number of specs.
@@ -58,7 +62,44 @@ PHASE2_SUPPORTED_NEEDS = ("kubelet-restart", "podresources", "cri")
 # socket is read-only and lives in the kubelet process.
 PHASE2_UNSUPPORTED_PAIR = frozenset(("kubelet-restart", "cri"))
 PHASE2_ALLOWED_FEATURES = ("Feature:PodResourcesAPI",)
-TIERS = (*ext.TIERS, "serial", "phase2")
+# Opt-in only. Each case gets a fresh runner on both sides. Match only
+# reviewed families and fail if the pinned inventory or host changes.
+ISOLATED = {
+    "tls": (2, ("KubletTLS certificate reload ", "ReloadKubeletClientCAFileTest certificate reload ")),
+    "oom": (5, ("OOMKiller [LinuxOnly] ",)),
+    "config": (3, ("Kubelet Endpoints when config is updated ", "SeccompDefault ")),
+    # testPodUpdateOnReboot(false) lists sandboxes before stopping the
+    # kubelet. Only the other branch writes to CRI while it is down.
+    "restart": (3, (
+        "Containers Lifecycle when A node running restartable init containers reboots "
+        "when A node is rebooting and receives an update request should handle an update during the kubelet restart ",
+        "Device Plugin [Feature:DevicePlugin] DevicePlugin Can schedule a pod with a restartable init container ",
+        "MirrorPod [FeatureGate:ChangeContainerStatusOnKubeletRestart] when kubelet restarts ",
+    )),
+    "noswap": (5, ("Swap [LinuxOnly] [Feature:NodeSwap] ",)),
+    # Mutate the runtime over CRI, four of them while the kubelet is stopped.
+    "cri-write": (6, (
+        "Containers Lifecycle when A node running restartable init containers reboots "
+        "should restart the containers in right order after the node reboot ",
+        "Containers Lifecycle when A node running restartable init containers reboots "
+        "when A node is rebooting and receives an update request should handle an update during the node reboot ",
+        "ImageGarbageCollect when ImageMaximumGCAge is set ",
+        "StaticPod when the static pod has ",
+    )),
+    "cpu": (2, (
+        "CPU Manager [Feature:CPUManager] When checking the sidecar containers ",
+        "POD Resources API [Feature:PodResourcesAPI] without SRIOV devices in the system "
+        "with CPU manager Static policy ",
+    )),
+    # Needs a host with provisioned SR-IOV virtual functions.
+    "sriov": (1, ("POD Resources API [Feature:PodResourcesAPI] with SRIOV devices in the system ",)),
+    "cri-metrics": (1, ("CRIContainerMetrics ",)),
+    "registry": (1, ("Container Runtime Conformance Test container runtime conformance blackbox test "
+                     "when running a container with a new image should be able to pull from private registry ",)),
+    "runtime-outage": (1, ("MirrorPodWithGracePeriod when create a mirror pod and the container runtime "
+                           "is temporarily down ",)),
+}
+TIERS = (*ext.TIERS, "serial", "phase2", *ISOLATED)
 _RAN = re.compile(r"Ran (\d+) of (\d+) Specs")
 
 
@@ -173,7 +214,15 @@ def build_plan(rows, tier, shards, limit=0, registered=None):
         raise ValueError(f"tier must be one of {TIERS}")
     if shards < 1 or shards > 10:
         raise ValueError("shards must be 1..10")
-    if tier == "serial":
+    if tier in ISOLATED:
+        count, prefixes = ISOLATED[tier]
+        picked = sorted(n for n, _ in rows if n.removeprefix("[sig-node] ").startswith(prefixes))
+        if len(picked) != count or any(registered is not None and norm(n) not in registered for n in picked):
+            raise ValueError(f"{tier} requires all {count} pinned cases on this host")
+        if limit:
+            raise ValueError("isolated tiers require the complete selection")
+        shards = len(picked)
+    elif tier == "serial":
         picked = ext.thin(sorted(n for n, needs in rows if is_pure_serial(n, needs, registered)),
                           limit)
     elif tier == "phase2":
@@ -208,9 +257,11 @@ def dry_run_names(e2e_node, focus):
     import tempfile
     with tempfile.TemporaryDirectory() as d:
         report = os.path.join(d, "dry.json")
-        subprocess.run([e2e_node, "--ginkgo.dry-run", "--ginkgo.no-color", f"--ginkgo.focus={focus}",
+        result = subprocess.run([e2e_node, "--ginkgo.dry-run", "--ginkgo.no-color", f"--ginkgo.focus={focus}",
                         f"--ginkgo.json-report={report}"],
                        capture_output=True, text=True, timeout=600, cwd=os.environ.get("RUNNER_TEMP"))
+        if result.returncode:
+            return None
         try:
             with open(report, encoding="utf-8") as f:
                 suites = json.load(f)
@@ -248,9 +299,13 @@ def verify(plan, e2e_node):
         m = _RAN.findall(r.stdout + r.stderr)
         got = int(m[-1][0]) if m else None
         print(f"{s['id']}: planned {s['count']}, ginkgo dry-run selects {got}")
-        if got != s["count"]:
+        names = dry_run_names(e2e_node, s["focus"]) if plan["tier"] in ISOLATED else None
+        mismatch = plan["tier"] in ISOLATED and (
+            names is None or {norm(n) for n in names} != {norm(n) for n in s["names"]})
+        if r.returncode or got != s["count"] or mismatch:
             bad.append(s["id"])
-            names = dry_run_names(e2e_node, s["focus"])
+            if plan["tier"] not in ISOLATED:
+                names = dry_run_names(e2e_node, s["focus"])
             if names is not None:
                 got_names = {norm(n) for n in names}
                 for n in s["names"]:
@@ -280,7 +335,10 @@ def main(argv=None):
         plan = build_plan(rows, a.tier, a.shards, a.limit, registered)
     except ValueError as e:
         raise SystemExit(str(e))
-    plan["excluded"] = excluded_summary(rows, registered, include_serial=(a.tier in ("serial", "phase2")))
+    if a.tier in ISOLATED:
+        plan["excluded"] = {"outside isolated tier": len(rows) - plan["selected"]}
+    else:
+        plan["excluded"] = excluded_summary(rows, registered, include_serial=(a.tier in ("serial", "phase2")))
     ext.write(plan, a.out)
     print(f"tier={a.tier} selected={plan['selected']} of {len(rows)} specs in {len(plan['shards'])} shards: "
           + ", ".join(f"{s['id']}={s['count']}" for s in plan["shards"]))

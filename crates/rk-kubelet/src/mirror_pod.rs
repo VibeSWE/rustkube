@@ -207,6 +207,12 @@ impl MirrorUidMap {
         self.lock().static_uids.clone()
     }
 
+    /// How many static pods have a mirror pod.
+    #[must_use]
+    pub fn mirror_count(&self) -> usize {
+        self.lock().static_to_mirror.len()
+    }
+
     /// Atomically binds `static_uid <-> mirror_uid`, replacing any previous
     /// binding on either side.
     pub fn bind(&self, static_uid: &str, mirror_uid: &str) {

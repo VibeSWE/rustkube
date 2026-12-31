@@ -409,6 +409,19 @@ impl Client {
     pub fn release_idle_buffers(&mut self) {
         release_idle_buf_pair(&mut self.buf, &mut self.scratch);
     }
+
+    /// Whether this connection, idle between two requests, can take another.
+    /// rt sends nothing unasked, so anything to read is its end of file: the
+    /// runtime was stopped or restarted meanwhile.
+    #[must_use]
+    pub fn is_idle_and_open(&self) -> bool {
+        use rustix::net::RecvFlags;
+        let look = RecvFlags::PEEK | RecvFlags::DONTWAIT;
+        matches!(
+            rustix::net::recv(&self.fd, &mut [0u8; 1], look),
+            Err(rustix::io::Errno::AGAIN)
+        )
+    }
 }
 
 /// Clears `buf` and `scratch`, releasing their backing allocations whenever
@@ -694,6 +707,18 @@ impl Client {
             cpu_quota_us,
             cpu_period_us,
             cpu_shares,
+        })
+    }
+
+    /// `SetContainerCpuset`: pins a running container to `cpus` (kernel list
+    /// format). Send only to an rt with [`crate::api::CAP_CPUSET`].
+    ///
+    /// # Errors
+    /// See [`Self::call`].
+    pub fn set_container_cpuset(&mut self, id: ContainerId, cpus: &str) -> io::Result<()> {
+        self.call_ok(Request::SetContainerCpuset {
+            id,
+            cpus: cpus.to_owned(),
         })
     }
 
@@ -1342,6 +1367,15 @@ impl Client {
         self.supports_capability(api::CAP_DEVICE_MAPPINGS)
     }
 
+    /// Whether the rt pins containers to CPUs right now
+    /// ([`api::CAP_CPUSET`]); decided like [`Self::device_mappings_support`].
+    ///
+    /// # Errors
+    /// Undecided, as [`Self::device_mappings_support`].
+    pub fn cpuset_support(&mut self) -> io::Result<bool> {
+        self.supports_capability(api::CAP_CPUSET)
+    }
+
     fn supports_capability(&mut self, mask: u64) -> io::Result<bool> {
         let bits = match self.capabilities_once() {
             Err(e) if !self.subscribed && is_peer_drop(&e) => {
@@ -1622,6 +1656,8 @@ mod tests {
         AddressFamily, RecvFlags, SendFlags, SocketAddrUnix, SocketFlags, SocketType, socketpair,
     };
     use std::os::fd::AsFd;
+
+    mod idle;
 
     fn sample_exited_draining() -> ContainerStatus {
         ContainerStatus {

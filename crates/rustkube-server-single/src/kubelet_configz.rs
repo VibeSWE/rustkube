@@ -106,6 +106,15 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
     put("kind", json!("KubeletConfiguration"));
     put("apiVersion", json!(KUBELET_CONFIG_API_VERSION));
     put("enableServer", json!(true));
+    put(
+        "fileCheckFrequency",
+        json!(go_duration(kubelet.file_check_frequency)),
+    );
+    put("seccompDefault", json!(kubelet.seccomp_default));
+    put(
+        "imageMaximumGCAge",
+        json!(go_duration(kubelet.image_maximum_gc_age)),
+    );
     put("registerNode", json!(true));
     put("address", json!(serving.address.to_string()));
     put("port", json!(kubelet.kubelet_port));
@@ -116,10 +125,18 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
     if kubelet.read_only_port != 0 {
         put("readOnlyPort", json!(kubelet.read_only_port));
     }
+    let mut x509 = Map::new();
+    if let Some(files) = &kubelet.serving_files {
+        put("tlsCertFile", json!(path_str(&files.cert)));
+        put("tlsPrivateKeyFile", json!(path_str(&files.key)));
+        if let Some(ca) = &files.client_ca {
+            x509.insert("clientCAFile".to_owned(), json!(path_str(ca)));
+        }
+    }
     put(
         "authentication",
         json!({
-            "x509": {},
+            "x509": x509,
             "webhook": { "enabled": serving.bearer_tokens },
             "anonymous": { "enabled": false },
         }),
@@ -160,21 +177,12 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
     if let Some(cidr) = &kubelet.pod_cidr {
         put("podCIDR", json!(cidr));
     }
-    let mut reserved = Map::new();
-    if kubelet.resources.reserved_cpu_millis > 0 {
-        reserved.insert(
-            "cpu".to_owned(),
-            json!(cpu_quantity(kubelet.resources.reserved_cpu_millis)),
-        );
-    }
-    if kubelet.resources.reserved_memory_bytes > 0 {
-        reserved.insert(
-            "memory".to_owned(),
-            json!(byte_quantity(kubelet.resources.reserved_memory_bytes)),
-        );
-    }
-    if !reserved.is_empty() {
-        put("systemReserved", Value::Object(reserved));
+    put(
+        "singleProcessOOMKill",
+        json!(kubelet.single_process_oom_kill),
+    );
+    if !kubelet.feature_gates.is_empty() {
+        put("featureGates", json!(kubelet.feature_gates));
     }
     put("cgroupsPerQOS", json!(false));
     match serving.runtime {
@@ -196,9 +204,69 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
             json!(kubelet.allowed_unsafe_sysctls),
         );
     }
+    reserved_resources(&mut c, kubelet);
+    cpu_manager(&mut c, kubelet);
     eviction(&mut c, &kubelet.eviction);
     node_shutdown(&mut c, &kubelet.node_shutdown);
     Value::Object(c)
+}
+
+/// `systemReserved` and `kubeReserved`.
+fn reserved_resources(c: &mut Map<String, Value>, kubelet: &KubeletConfig) {
+    let mut put = |k: &str, v: Value| {
+        c.insert(k.to_owned(), v);
+    };
+    let mut reserved = Map::new();
+    let system_cpu = kubelet
+        .resources
+        .reserved_cpu_millis
+        .saturating_sub(kubelet.kube_reserved_cpu_millis);
+    if system_cpu > 0 {
+        reserved.insert("cpu".to_owned(), json!(cpu_quantity(system_cpu)));
+    }
+    let system_memory = kubelet
+        .resources
+        .reserved_memory_bytes
+        .saturating_sub(kubelet.kube_reserved_memory);
+    if system_memory > 0 {
+        reserved.insert("memory".to_owned(), json!(byte_quantity(system_memory)));
+    }
+    if !reserved.is_empty() {
+        put("systemReserved", Value::Object(reserved));
+    }
+    let mut kube_reserved = Map::new();
+    if kubelet.kube_reserved_cpu_millis > 0 {
+        let cpu = cpu_quantity(kubelet.kube_reserved_cpu_millis);
+        kube_reserved.insert("cpu".to_owned(), json!(cpu));
+    }
+    if kubelet.kube_reserved_memory > 0 {
+        let memory = byte_quantity(kubelet.kube_reserved_memory);
+        kube_reserved.insert("memory".to_owned(), json!(memory));
+    }
+    if !kube_reserved.is_empty() {
+        put("kubeReserved", Value::Object(kube_reserved));
+    }
+}
+
+/// `cpuManagerPolicy` and what belongs to it.
+fn cpu_manager(c: &mut Map<String, Value>, kubelet: &KubeletConfig) {
+    let mut put = |k: &str, v: Value| {
+        c.insert(k.to_owned(), v);
+    };
+    let policy = if kubelet.cpu_manager_static {
+        "static"
+    } else {
+        "none"
+    };
+    put("cpuManagerPolicy", json!(policy));
+    put(
+        "cpuManagerReconcilePeriod",
+        json!(go_duration(kubelet.cpu_manager_reconcile_period)),
+    );
+    if !kubelet.reserved_system_cpus.is_empty() {
+        let cpus = kubelet.reserved_system_cpus.to_string();
+        put("reservedSystemCPUs", json!(cpus));
+    }
 }
 
 /// `eviction*` fields: hard and soft thresholds by signal name, soft grace
@@ -467,6 +535,12 @@ mod tests {
             "volumePluginDir": rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR,
             "nodeStatusUpdateFrequency": go_duration(k.node_status_update_frequency),
             "nodeLeaseDurationSeconds": k.node_lease_duration_seconds,
+            "fileCheckFrequency": "250ms",
+            "seccompDefault": false,
+            "imageMaximumGCAge": "0s",
+            "singleProcessOOMKill": false,
+            "cpuManagerPolicy": "none",
+            "cpuManagerReconcilePeriod": "10s",
             "maxPods": 110,
             "podCIDR": "10.42.0.0/24",
             "systemReserved": {"cpu": "250m", "memory": "512Mi"},
@@ -497,7 +571,6 @@ mod tests {
             "staticPodPath",
             "readOnlyPort",
             "featureGates",
-            "cpuManagerPolicy",
             "memoryManagerPolicy",
             "topologyManagerPolicy",
             "enforceNodeAllocatable",

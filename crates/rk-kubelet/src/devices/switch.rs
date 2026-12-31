@@ -12,8 +12,9 @@
 //! containers keep their devices.
 
 use std::io;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
+use rk_device_plugin::WatchedPlugins;
 use rk_device_plugin::api::{ContainerAllocateResponse, ContainerPreferredAllocationRequest};
 use tokio::sync::watch;
 
@@ -27,17 +28,41 @@ pub trait DevicePluginHost: Send + Sync + 'static {
     /// The service cannot start (directory, socket). `AddrInUse` and
     /// `WouldBlock` indicate another listener owns the registration path.
     fn start(&self) -> io::Result<Arc<dyn DevicePlugins>>;
+
+    /// Also serves the plugins the kubelet's plugin watcher finds, from the
+    /// next [`Self::start`] on.
+    fn serve_watched(&self, _watched: WatchedPlugins) {}
 }
 
-impl DevicePluginHost for rk_device_plugin::DevicePluginConfig {
+/// [`DevicePluginHost`] over a device-plugin directory.
+#[derive(Debug)]
+pub(super) struct ServedDir {
+    pub(super) config: rk_device_plugin::DevicePluginConfig,
+    pub(super) watched: OnceLock<WatchedPlugins>,
+}
+
+impl DevicePluginHost for ServedDir {
     fn start(&self) -> io::Result<Arc<dyn DevicePlugins>> {
-        match rk_device_plugin::DevicePluginManager::start(self.clone()) {
-            Ok(m) => Ok(Arc::new(m)),
+        match rk_device_plugin::DevicePluginManager::start(self.config.clone()) {
+            Ok(m) => {
+                if let Some(watched) = self.watched.get() {
+                    m.serve_watched(watched);
+                }
+                Ok(Arc::new(m))
+            }
             Err(e) => Err(io::Error::new(
                 e.kind(),
-                format!("cannot serve device plugins in {}: {e}", self.dir.display()),
+                format!(
+                    "cannot serve device plugins in {}: {e}",
+                    self.config.dir.display()
+                ),
             )),
         }
+    }
+
+    fn serve_watched(&self, watched: WatchedPlugins) {
+        // Set once, while the kubelet is put together.
+        let _set = self.watched.set(watched);
     }
 }
 

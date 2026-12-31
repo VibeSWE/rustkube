@@ -159,6 +159,16 @@ impl<'a> Decoder<'a> {
         self.take(len)
     }
 
+    /// Reads one little-endian 64-bit value.
+    ///
+    /// # Errors
+    /// Truncated payloads.
+    pub fn read_fixed64(&mut self) -> Result<u64, DecodeError> {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(self.take(8)?);
+        Ok(u64::from_le_bytes(bytes))
+    }
+
     /// Skips one field value of wire type `wire`.
     ///
     /// # Errors
@@ -388,6 +398,33 @@ pub mod field {
         ) -> Result<(), DecodeError> {
             expect(wire, WireType::Varint)?;
             *v = dec.read_varint()?;
+            Ok(())
+        }
+    }
+
+    /// `double`, held as its bits so that messages stay `Eq`.
+    pub mod double_bits {
+        use super::{DecodeError, Decoder, WireType, encode_key, expect};
+
+        /// Encodes every value but `+0.0`.
+        pub fn encode(tag: u32, bits: &u64, buf: &mut Vec<u8>) {
+            if *bits != 0 {
+                encode_key(tag, WireType::Fixed64, buf);
+                buf.extend_from_slice(&bits.to_le_bytes());
+            }
+        }
+
+        /// Decodes.
+        ///
+        /// # Errors
+        /// Wrong wire type or a truncated value.
+        pub fn merge(
+            bits: &mut u64,
+            wire: WireType,
+            dec: &mut Decoder<'_>,
+        ) -> Result<(), DecodeError> {
+            expect(wire, WireType::Fixed64)?;
+            *bits = dec.read_fixed64()?;
             Ok(())
         }
     }

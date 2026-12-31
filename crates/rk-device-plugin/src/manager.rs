@@ -62,6 +62,7 @@ use crate::api::{
     is_extended_resource_name,
 };
 use crate::registry::{DevicePluginEvent, DeviceRegistry, ResourceView};
+use crate::watched::WatchedPlugins;
 
 /// Deadline of `GetDevicePluginOptions`, of opening `ListAndWatch` and of
 /// each liveness probe.
@@ -141,9 +142,9 @@ impl Default for DevicePluginConfig {
         Self::new(DEFAULT_DEVICE_PLUGIN_DIR)
     }
 }
-struct Shared {
+pub(crate) struct Shared {
     cfg: DevicePluginConfig,
-    registry: DeviceRegistry,
+    pub(crate) registry: DeviceRegistry,
     next_gen: AtomicU64,
     stop: watch::Sender<bool>,
 }
@@ -206,6 +207,12 @@ impl DevicePluginManager {
             server: Some(server),
             sweeper,
         })
+    }
+
+    /// Also serves the plugins of the plugin registration directory:
+    /// `watched` hands them to this manager from now on.
+    pub fn serve_watched(&self, watched: &WatchedPlugins) {
+        watched.attach(&self.shared);
     }
 
     /// `kubelet.sock`.
@@ -300,23 +307,38 @@ impl GrpcHandler for Registration {
     }
 }
 
+#[cold]
+#[inline(never)]
+fn refuse(shared: &Shared, resource: String, error: String) -> Status {
+    shared.registry.emit(DevicePluginEvent::Rejected {
+        resource,
+        error: error.clone(),
+    });
+    Status::new(Code::Unknown, error)
+}
+
 /// `Register`: validate, dial the plugin and read its options (upstream
 /// `Connect`, any failure goes back to the plugin as `UNKNOWN`, like the plain
 /// Go error upstream returns), own the resource, then follow `ListAndWatch`
 /// in the background.
 async fn register(shared: &Arc<Shared>, raw: &[u8]) -> Result<Vec<u8>, Status> {
     let req: RegisterRequest = decode_request(raw)?;
-    let refuse = |resource: String, error: String| {
-        shared.registry.emit(DevicePluginEvent::Rejected {
-            resource,
-            error: error.clone(),
-        });
-        Status::new(Code::Unknown, error)
-    };
     if let Err(error) = validate(&req) {
-        return Err(refuse(req.resource_name, error));
+        return Err(refuse(shared, req.resource_name, error));
     }
-    let resource = req.resource_name;
+    let endpoint = shared.cfg.dir.join(&req.endpoint);
+    connect(shared, req.resource_name, endpoint).await?;
+    Ok(Empty {}.encode_to_vec())
+}
+
+/// Upstream `connectClient`: dials the plugin of `resource` at `endpoint` and
+/// follows it. Returns the generation of the registration.
+pub(crate) async fn connect(
+    shared: &Arc<Shared>,
+    resource: String,
+    endpoint: PathBuf,
+) -> Result<u64, Status> {
+    let refuse = |resource: String, error: String| refuse(shared, resource, error);
     if !shared.registry.has_room_for(&resource) {
         let max = shared.cfg.max_resources;
         let error = format!("more than {max} device-plugin resources");
@@ -326,7 +348,6 @@ async fn register(shared: &Arc<Shared>, raw: &[u8]) -> Result<Vec<u8>, Status> {
         .next_gen
         .fetch_add(1, Ordering::Relaxed)
         .wrapping_add(1);
-    let endpoint = shared.cfg.dir.join(&req.endpoint);
     let channel = UdsChannel::new(&endpoint);
     let timeout = shared.cfg.call_timeout;
     let options = match channel
@@ -365,7 +386,7 @@ async fn register(shared: &Arc<Shared>, raw: &[u8]) -> Result<Vec<u8>, Status> {
         owner,
         generation,
     )));
-    Ok(Empty {}.encode_to_vec())
+    Ok(generation)
 }
 
 /// Upstream `Register` validation, plus a plain-name endpoint.

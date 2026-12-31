@@ -30,6 +30,9 @@
 //!    ([`CsiPluginRegistry::deregister`] without a socket), an earlier
 //!    registration of the same driver included.
 //!
+//! `DevicePlugin` registrations go to the [`DevicePluginHandler`], when the
+//! watcher has one, in place of steps 2-4.
+//!
 //! Transient handshake failures (and a failed `NotifyRegistrationStatus(true)`,
 //! which deregisters the name) are retried with capped exponential
 //! backoff for as long as the socket inode exists — there is no attempt cap.
@@ -62,7 +65,9 @@ use crate::dra::{
     DEFAULT_DRA_RPC_TIMEOUT, DraPluginClient, DraPluginRegistry, RegisteredDraPlugin,
     negotiate_dra_version,
 };
-use crate::registration::{CSI_PLUGIN_TYPE, DRA_PLUGIN_TYPE, highest_supported_csi_version};
+use crate::registration::{
+    CSI_PLUGIN_TYPE, DEVICE_PLUGIN_TYPE, DRA_PLUGIN_TYPE, highest_supported_csi_version,
+};
 use crate::registry::{CsiPluginRegistry, NodeCapabilities, RegisteredCsiDriver};
 use crate::status::{Code, Status};
 
@@ -169,7 +174,7 @@ pub enum WatcherEvent {
 struct Tracked {
     ino: u64,
     driver: Option<String>,
-    is_dra: bool,
+    kind: PluginKind,
     /// Last failure was transient (`UNAVAILABLE`, `DEADLINE_EXCEEDED`, ...)
     /// or a failed acknowledgement.
     retryable: bool,
@@ -179,9 +184,46 @@ struct Tracked {
     next_retry: Instant,
 }
 
+/// Which registry holds a registered plugin.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PluginKind {
+    Csi,
+    Dra,
+    Device,
+}
+
 enum Handshaken {
     Csi(RegisteredCsiDriver),
     Dra(RegisteredDraPlugin),
+    /// The resource, registered with the [`DevicePluginHandler`].
+    Device(String),
+}
+
+/// Future of [`DevicePluginHandler::register`].
+pub type DeviceRegisterFuture<'a> = Pin<Box<dyn Future<Output = Result<(), Status>> + Send + 'a>>;
+
+/// The device manager's side of `DevicePlugin` registrations found in the
+/// plugin registration directory (upstream `cm/devicemanager/plugin/v1beta1`
+/// `handler.go`).
+pub trait DevicePluginHandler: Send + Sync + 'static {
+    /// Upstream `ValidatePlugin`.
+    ///
+    /// # Errors
+    /// `resource` or `versions` are not acceptable.
+    fn validate(&self, resource: &str, versions: &[String]) -> Result<(), Status>;
+
+    /// Upstream `RegisterPlugin`: connects to the plugin at `endpoint`,
+    /// announced through the registration socket `socket`.
+    fn register<'a>(
+        &'a self,
+        resource: &'a str,
+        socket: &'a Path,
+        endpoint: &'a Path,
+    ) -> DeviceRegisterFuture<'a>;
+
+    /// Upstream `DeRegisterPlugin`: `false` when `resource` is not registered
+    /// through `socket`.
+    fn deregister(&self, resource: &str, socket: &Path) -> bool;
 }
 
 /// Why a handshake did not produce a candidate ([`PluginWatcher::add`]).
@@ -234,6 +276,7 @@ pub struct PluginWatcher {
     config: PluginWatcherConfig,
     registry: CsiPluginRegistry,
     dra_registry: Option<DraPluginRegistry>,
+    devices: Option<Arc<dyn DevicePluginHandler>>,
     hook: Option<Arc<dyn RegistrationHook>>,
     events: broadcast::Sender<WatcherEvent>,
     tracked: BTreeMap<PathBuf, Tracked>,
@@ -403,6 +446,7 @@ impl PluginWatcher {
             config,
             registry,
             dra_registry: None,
+            devices: None,
             hook: None,
             events,
             tracked: BTreeMap::new(),
@@ -415,6 +459,13 @@ impl PluginWatcher {
     #[must_use]
     pub fn with_dra_registry(mut self, dra_registry: DraPluginRegistry) -> Self {
         self.dra_registry = Some(dra_registry);
+        self
+    }
+
+    /// Hands `DevicePlugin` registrations to `devices`.
+    #[must_use]
+    pub fn with_device_plugins(mut self, devices: Arc<dyn DevicePluginHandler>) -> Self {
+        self.devices = Some(devices);
         self
     }
 
@@ -519,10 +570,9 @@ impl PluginWatcher {
             if socket.parent() != Some(self.config.dir.as_path()) {
                 continue;
             }
-            let live = self
-                .tracked
-                .get(&socket)
-                .is_some_and(|t| !t.is_dra && t.driver.as_deref() == Some(name.as_str()));
+            let live = self.tracked.get(&socket).is_some_and(|t| {
+                t.kind == PluginKind::Csi && t.driver.as_deref() == Some(name.as_str())
+            });
             if !live && self.registry.deregister(&name, Some(&socket)) {
                 self.emit(WatcherEvent::Deregistered {
                     driver: name,
@@ -535,10 +585,9 @@ impl PluginWatcher {
                 if socket.parent() != Some(self.config.dir.as_path()) {
                     continue;
                 }
-                let live = self
-                    .tracked
-                    .get(&socket)
-                    .is_some_and(|t| t.is_dra && t.driver.as_deref() == Some(name.as_str()));
+                let live = self.tracked.get(&socket).is_some_and(|t| {
+                    t.kind == PluginKind::Dra && t.driver.as_deref() == Some(name.as_str())
+                });
                 if !live && dra.deregister(&name, Some(&socket)) {
                     self.emit(WatcherEvent::Deregistered {
                         driver: name,
@@ -657,7 +706,7 @@ impl PluginWatcher {
                 let prior = self
                     .tracked
                     .remove(&path)
-                    .and_then(|t| t.driver.map(|d| (d, t.is_dra)));
+                    .and_then(|t| t.driver.map(|d| (d, t.kind)));
                 self.add(path, new, prior).await;
             }
             (None, Some(new)) => {
@@ -674,33 +723,37 @@ impl PluginWatcher {
             return;
         };
         if let Some(driver) = t.driver {
-            self.deregister_from(driver, t.is_dra, path);
+            self.deregister_from(driver, t.kind, path);
         }
     }
 
     /// The registered driver announced through the socket at `path`, if any.
-    fn registered_through(&self, path: &Path) -> Option<(String, bool)> {
+    fn registered_through(&self, path: &Path) -> Option<(String, PluginKind)> {
         if let Some(name) = self.registry.names().into_iter().find(|name| {
             self.registry
                 .get(name)
                 .is_some_and(|d| d.registration_socket == path)
         }) {
-            return Some((name, false));
+            return Some((name, PluginKind::Csi));
         }
         self.dra_registry
             .as_ref()
             .and_then(|dra| dra.driver_for_socket(path))
-            .map(|name| (name, true))
+            .map(|name| (name, PluginKind::Dra))
     }
 
     /// Deregisters `driver` if it is still registered through `path`.
-    fn deregister_from(&self, driver: String, is_dra: bool, path: &Path) {
-        let removed = if is_dra {
-            self.dra_registry
+    fn deregister_from(&self, driver: String, kind: PluginKind, path: &Path) {
+        let removed = match kind {
+            PluginKind::Csi => self.registry.deregister(&driver, Some(path)),
+            PluginKind::Dra => self
+                .dra_registry
                 .as_ref()
-                .is_some_and(|dra| dra.deregister(&driver, Some(path)))
-        } else {
-            self.registry.deregister(&driver, Some(path))
+                .is_some_and(|dra| dra.deregister(&driver, Some(path))),
+            PluginKind::Device => self
+                .devices
+                .as_ref()
+                .is_some_and(|devices| devices.deregister(&driver, path)),
         };
         if removed {
             self.emit(WatcherEvent::Deregistered {
@@ -719,16 +772,20 @@ impl PluginWatcher {
     /// (upstream `RegisterPlugin` calls `unregisterDriver(name)` on a
     /// `NodeGetInfo` error); a refused validation (R9-3) leaves the
     /// registry as it is.
-    async fn add(&mut self, path: PathBuf, ino: u64, prior: Option<(String, bool)>) {
+    async fn add(&mut self, path: PathBuf, ino: u64, prior: Option<(String, PluginKind)>) {
         let reg = RegistrationClient::new(path.clone(), self.config.rpc_timeout);
-        let (driver, is_dra, retryable) = match self.handshake(&reg, &path).await {
+        let (driver, kind, retryable) = match self.handshake(&reg, &path).await {
             Ok(Handshaken::Csi(driver)) => {
                 let (name, retryable) = Box::pin(self.publish(&reg, &path, driver)).await;
-                (name, false, retryable)
+                (name, PluginKind::Csi, retryable)
             }
             Ok(Handshaken::Dra(plugin)) => {
                 let (name, retryable) = self.publish_dra(&reg, &path, plugin).await;
-                (name, true, retryable)
+                (name, PluginKind::Dra, retryable)
+            }
+            Ok(Handshaken::Device(resource)) => {
+                let (name, retryable) = self.acknowledge_device(&reg, &path, resource).await;
+                (name, PluginKind::Device, retryable)
             }
             Err(refusal) => {
                 let (status, retryable) = match refusal {
@@ -750,25 +807,49 @@ impl PluginWatcher {
                     socket: path.clone(),
                     error,
                 });
-                (None, false, retryable)
+                (None, PluginKind::Csi, retryable)
             }
         };
-        if let Some((prior_name, prior_dra)) =
-            prior.filter(|(p, d)| driver.as_ref() != Some(p) || *d != is_dra)
+        if let Some((prior_name, prior_kind)) =
+            prior.filter(|(p, d)| driver.as_ref() != Some(p) || *d != kind)
         {
-            self.deregister_from(prior_name, prior_dra, &path);
+            self.deregister_from(prior_name, prior_kind, &path);
         }
         self.tracked.insert(
             path,
             Tracked {
                 ino,
                 driver,
-                is_dra,
+                kind,
                 retryable,
                 failures: 1,
                 next_retry: Instant::now() + retry_delay(&self.config, 1),
             },
         );
+    }
+
+    /// Tells the device plugin behind `path` that `resource` is registered;
+    /// one that cannot be told is dropped and tried again.
+    async fn acknowledge_device(
+        &self,
+        reg: &RegistrationClient,
+        path: &Path,
+        resource: String,
+    ) -> (Option<String>, bool) {
+        let socket = path.to_owned();
+        match reg.notify_registration_status(true, "").await {
+            Ok(()) => {
+                let driver = resource.clone();
+                self.emit(WatcherEvent::Registered { driver, socket });
+                (Some(resource), false)
+            }
+            Err(e) => {
+                self.deregister_from(resource, PluginKind::Device, path);
+                let error = format!("NotifyRegistrationStatus: {e}");
+                self.emit(WatcherEvent::Rejected { socket, error });
+                (None, true)
+            }
+        }
     }
 
     async fn publish_dra(
@@ -902,6 +983,12 @@ impl PluginWatcher {
             let plugin = self.connect_dra(info, socket).map_err(Refusal::Invalid)?;
             return Ok(Handshaken::Dra(plugin));
         }
+        if info.r#type == DEVICE_PLUGIN_TYPE {
+            return Box::pin(self.connect_device(info, socket))
+                .await
+                .map(Handshaken::Device)
+                .map_err(Refusal::Invalid);
+        }
         self.validate(&info, socket).map_err(Refusal::Invalid)?;
         let name = info.name.clone();
         self.connect(info, socket)
@@ -970,6 +1057,9 @@ impl PluginWatcher {
             }
             return Ok(info);
         }
+        if info.r#type == DEVICE_PLUGIN_TYPE && self.devices.is_some() {
+            return Ok(info);
+        }
         if info.r#type != CSI_PLUGIN_TYPE {
             return Err(Status::new(
                 Code::InvalidArgument,
@@ -989,6 +1079,29 @@ impl PluginWatcher {
             ));
         }
         Ok(info)
+    }
+
+    /// Validates and registers a device plugin with the device manager.
+    /// Returns its resource.
+    async fn connect_device(
+        &self,
+        info: crate::registration::PluginInfo,
+        socket: &Path,
+    ) -> Result<String, Status> {
+        let devices = self.devices.as_ref().ok_or_else(|| {
+            Status::new(Code::InvalidArgument, "device plugins are not supported")
+        })?;
+        devices.validate(&info.name, &info.supported_versions)?;
+        let endpoint = if info.endpoint.is_empty() {
+            socket.to_owned()
+        } else {
+            let raw = info.endpoint.trim_start_matches("unix://");
+            let (endpoint, _) = translate_registration_endpoint(&self.config.dir, raw)?;
+            verify_endpoint_on_disk_confinement(&self.config.dir, &endpoint)?;
+            endpoint
+        };
+        devices.register(&info.name, socket, &endpoint).await?;
+        Ok(info.name)
     }
 
     fn connect_dra(

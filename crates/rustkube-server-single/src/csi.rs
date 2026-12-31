@@ -50,6 +50,7 @@ use rk_csi_node::{
     Code, CsiPluginRegistry, DraPluginRegistry, NodeCapabilities, PluginWatcher,
     PluginWatcherConfig, PluginWatcherHandle, RegistrationHook, Status,
 };
+use rk_kubelet::devices::WatchedPlugins;
 use rk_kubelet::error::{Error, ErrorKind};
 use rk_kubelet::volumes::{
     CsiExpandOutcome, CsiVolume, CsiVolumeHost, FinalExpandError, LOCAL_VOLUME_FS_GROUP_POLICY,
@@ -931,7 +932,7 @@ pub struct NodeCsi {
     /// External drivers' registrations (fed by `watcher`).
     registry: CsiPluginRegistry,
     /// External DRA kubelet plugins discovered by the same `watcher`.
-    dra_registry: DraPluginRegistry,
+    plugins: NodePlugins,
     /// The running plugin watcher (taken by [`Self::shutdown`]).
     watcher: Mutex<Option<PluginWatcherHandle>>,
     /// The `CSINode` convergence loop, when started with a client (taken
@@ -1314,6 +1315,36 @@ async fn run_recovery(
     }
 }
 
+/// What the plugin watcher finds besides CSI drivers.
+#[derive(Clone, Debug)]
+pub struct NodePlugins {
+    /// DRA drivers.
+    pub dra: DraPluginRegistry,
+    /// Device plugins.
+    pub devices: WatchedPlugins,
+}
+
+/// [`NodePlugins::install`] when the node CSI stack started.
+pub(crate) fn install_plugins(
+    plugins: Option<NodePlugins>,
+    config: &mut rk_kubelet::KubeletConfig,
+) {
+    if let Some(plugins) = plugins {
+        plugins.install(config);
+    }
+}
+
+impl NodePlugins {
+    /// Hands the plugins to the kubelet of `config`, whose
+    /// [`rk_kubelet::KubeletConfig::device_plugins`] is already set.
+    pub fn install(self, config: &mut rk_kubelet::KubeletConfig) {
+        if let Some(host) = &config.device_plugins {
+            host.0.serve_watched(self.devices);
+        }
+        config.dra_plugins = Some(self.dra);
+    }
+}
+
 impl NodeCsi {
     /// Opens the driver (crash recovery included), starts the volume
     /// manager over `csi_root` and the plugin watcher over `plugins_dir`
@@ -1625,10 +1656,12 @@ impl NodeCsi {
             Arc::clone(&recovery),
         )))));
         let dra_registry = DraPluginRegistry::new();
+        let device_plugins = WatchedPlugins::default();
         let watcher = {
             let _entered = runtime.enter();
             let w = PluginWatcher::new(PluginWatcherConfig::new(plugins_dir), registry.clone())
-                .with_dra_registry(dra_registry.clone());
+                .with_dra_registry(dra_registry.clone())
+                .with_device_plugins(Arc::new(device_plugins.clone()));
             match hook {
                 Some(hook) => w.with_registration_hook(hook),
                 None => w,
@@ -1642,7 +1675,10 @@ impl NodeCsi {
             builtin_why: builtin_unavailable_reason(local),
             manager,
             registry,
-            dra_registry,
+            plugins: NodePlugins {
+                dra: dra_registry,
+                devices: device_plugins,
+            },
             watcher: Mutex::new(Some(watcher)),
             csi_node_sync: Mutex::new(None),
             allocatable_refresh: Mutex::new(None),
@@ -1671,10 +1707,10 @@ impl NodeCsi {
         &self.registry
     }
 
-    /// The registry of external DRA plugins discovered by the same watcher.
+    /// The DRA and device plugins discovered by the same watcher.
     #[must_use]
-    pub fn dra_plugin_registry(&self) -> &DraPluginRegistry {
-        &self.dra_registry
+    pub fn node_plugins(&self) -> &NodePlugins {
+        &self.plugins
     }
 
     /// The watched kubelet plugin registration directory.
@@ -2549,22 +2585,22 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    node_kubelet_csi_host_synced_with_dra(local, kubelet_root, data_dir, node_name, loopback)
+    node_kubelet_csi_host_synced_with_plugins(local, kubelet_root, data_dir, node_name, loopback)
         .map(|(host, _)| host)
 }
 
 /// [`node_kubelet_csi_host_synced`] also returning the watcher's
-/// [`DraPluginRegistry`] when the node CSI stack started.
+/// [`NodePlugins`] when the node CSI stack started.
 ///
 /// # Errors
 /// Same refusal conditions as [`node_kubelet_csi_host_synced`].
-pub fn node_kubelet_csi_host_synced_with_dra<S>(
+pub fn node_kubelet_csi_host_synced_with_plugins<S>(
     local: &LocalCsi,
     kubelet_root: &Path,
     data_dir: &Path,
     node_name: &str,
     loopback: AuditingLoopback<S>,
-) -> Result<(Arc<dyn CsiVolumeHost>, Option<DraPluginRegistry>), String>
+) -> Result<(Arc<dyn CsiVolumeHost>, Option<NodePlugins>), String>
 where
     S: KvStore + 'static,
     S::Watch: 'static,
@@ -2577,8 +2613,8 @@ where
         loopback,
     ) {
         Ok(csi) => {
-            let dra = csi.dra_plugin_registry().clone();
-            return Ok((Arc::new(csi), Some(dra)));
+            let plugins = csi.node_plugins().clone();
+            return Ok((Arc::new(csi), Some(plugins)));
         }
         Err(why) => why,
     };

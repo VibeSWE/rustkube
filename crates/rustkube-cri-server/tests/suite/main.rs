@@ -12,6 +12,7 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod isolated;
 mod list_streaming;
 mod uds_dst;
 
@@ -65,6 +66,11 @@ async fn cri_readonly_server_interop_and_security_invariants() {
         pod_uid: "pod-uid-123".to_owned(),
         name: "web-0".to_owned(),
         namespace: "default".to_owned(),
+        labels: [
+            ("test".to_owned(), "lifecycle".to_owned()),
+            ("io.kubernetes.pod.uid".to_owned(), "wrong".to_owned()),
+        ]
+        .into(),
         ..SandboxConfig::default()
     };
     rt.create_sandbox(&sb_cfg).await.expect("create sandbox");
@@ -108,12 +114,36 @@ async fn cri_readonly_server_interop_and_security_invariants() {
     let conds = status.status.expect("RuntimeStatus").conditions;
     assert!(conds.iter().any(|c| c.r#type == "RuntimeReady" && c.status));
 
+    // The socket stays up while the runtime is down: a new client must see
+    // that in `Version`, `Status` reports it.
+    rt.set_healthy(false);
+    let down = client.version().await.expect_err("runtime down");
+    assert!(down.to_string().contains("not running"), "{down}");
+    let status = client.status(false).await.expect("Status RPC");
+    let conds = status.status.expect("RuntimeStatus").conditions;
+    assert!(
+        conds
+            .iter()
+            .any(|c| c.r#type == "RuntimeReady" && !c.status)
+    );
+    rt.set_healthy(true);
+    client.version().await.expect("runtime back");
+
     let pods = client
         .list_pod_sandbox(None)
         .await
         .expect("ListPodSandbox RPC");
     assert_eq!(pods.len(), 1);
     assert_eq!(pods[0].id, "pod-uid-123");
+    assert_eq!(pods[0].labels["io.kubernetes.pod.uid"], "pod-uid-123");
+    let selected = client
+        .list_pod_sandbox(Some(cri::PodSandboxFilter {
+            label_selector: [("test".to_owned(), "lifecycle".to_owned())].into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("sandbox label selector");
+    assert_eq!(selected, pods);
     assert_eq!(pods[0].metadata.as_ref().expect("meta").name, "web-0");
 
     let sb_status = client

@@ -200,6 +200,7 @@ fn merge_allocate_response(
                 host_path: d.host_path,
                 container_path: d.container_path,
                 permissions: d.permissions,
+                node: None,
             },
         )
         .map_err(|w| bad("devices", &w))?;
@@ -219,6 +220,7 @@ fn merge_allocate_response(
                     host_path: p.to_string_lossy().into_owned(),
                     container_path: m.container_path,
                     permissions: "r".to_owned(),
+                    node: None,
                 },
             )
             .map_err(|w| bad("mounts", &w))?,

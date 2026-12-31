@@ -39,7 +39,7 @@ use crate::backend::{
     StreamingBackend,
 };
 use crate::body::{self, ResBody};
-use crate::cadvisor::{self, CadvisorStatsSource};
+use crate::cadvisor::CadvisorStatsSource;
 use crate::compress;
 use crate::cri_proxy;
 use crate::error::BackendError;
@@ -1135,8 +1135,7 @@ async fn handle_metrics_endpoint(
             }
             MetricsEndpoint::Cadvisor => {
                 if let Some(src) = &state.cadvisor {
-                    let snap = src.cadvisor_snapshot();
-                    cadvisor::encode(&snap, &mut out);
+                    out = src.cadvisor_text()?;
                 } else {
                     let snap = state.stats.snapshot();
                     stats::encode_cadvisor(&snap, &mut out);
@@ -1292,9 +1291,10 @@ async fn handle_stats_summary(
         Ok(Ok(StatsSummaryOutcome::Ready(payload, applied))) => {
             body::bytes_with_encoding(StatusCode::OK, "application/json", payload, applied, true)
         }
-        Ok(Ok(StatsSummaryOutcome::Summary(SummaryError::DeadlineExceeded))) | Err(_) => {
-            unavailable()
-        }
+        Ok(Ok(StatsSummaryOutcome::Summary(
+            SummaryError::DeadlineExceeded | SummaryError::Unavailable,
+        )))
+        | Err(_) => unavailable(),
         Ok(Ok(StatsSummaryOutcome::Summary(e @ SummaryError::TooLarge))) => body::text(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("{e} ({} bytes)\n", summary::MAX_SUMMARY_BYTES),

@@ -14,7 +14,7 @@
 //! * **Per-connection `SO_PEERCRED` peer auth**: only root (`uid=0`), the
 //!   server's own effective UID, and explicitly allowlisted UIDs may connect.
 //! * **Three-tier RPC gate**:
-//!   - [`AccessMode::ReadOnly`] (default): 13 read-only RPCs; all mutating and
+//!   - [`AccessMode::ReadOnly`] (default): 15 read-only RPCs; all mutating and
 //!     exec RPCs return `PERMISSION_DENIED`.
 //!   - [`AccessMode::ReadWrite { allow_exec: false }`]: adds 8 hardened
 //!     lifecycle/pull RPCs refusing privileged, host-namespace, host-mount,
@@ -41,6 +41,7 @@
 pub mod handler;
 mod identity;
 mod list_streaming;
+mod metrics;
 pub mod policy;
 pub mod proto;
 mod rw_handler;
@@ -50,6 +51,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub use handler::CriReadOnlyHandler;
+pub use metrics::MetricsSource;
 pub use policy::{
     AccessMode, DEFAULT_EXEC_TIMEOUT_SECS, DEFAULT_SOCKET_MODE, EXEC_SYNC_METHOD,
     GROUP_SOCKET_MODE, LIFECYCLE_METHODS, LIST_STREAMING_METHODS, MAX_CRI_ID_LEN,
@@ -81,6 +83,11 @@ pub struct CriServerConfig {
     pub runtime_version: String,
     /// Optional image store root directory reported by `ImageFsInfo`.
     pub image_fs_root: Option<PathBuf>,
+    /// Live pod labels for sandbox selectors, checked against runtime UIDs.
+    pub pods: Option<rk_kubelet::KubeletPodLookup>,
+    /// What `ListPodSandboxMetrics` and `ListMetricDescriptors` answer from
+    /// (`None`: both are `UNIMPLEMENTED`).
+    pub metrics: Option<MetricsSource>,
     /// Connection and concurrency bounds.
     pub serve_options: ServeOptions,
 }
@@ -98,6 +105,8 @@ impl CriServerConfig {
             runtime_name: "rustkube-rt".to_owned(),
             runtime_version: env!("CARGO_PKG_VERSION").to_owned(),
             image_fs_root: None,
+            pods: None,
+            metrics: None,
             serve_options: ServeOptions::default(),
         }
     }
@@ -148,13 +157,16 @@ pub fn serve_cri<R: PodRuntime, I: ImageService>(
     opts.socket_mode = Some(mode);
     opts.peer_uid_allowlist = Some(allowlist);
 
-    let handler = Arc::new(CriReadOnlyHandler::with_access_mode(
+    let mut handler = CriReadOnlyHandler::with_access_mode(
         runtime,
         images,
         cfg.runtime_name.clone(),
         cfg.runtime_version.clone(),
         cfg.image_fs_root.clone(),
         cfg.access_mode,
-    ));
+    );
+    handler.pods.clone_from(&cfg.pods);
+    handler.metrics.clone_from(&cfg.metrics);
+    let handler = Arc::new(handler);
     rk_csi_node::server::serve_uds_with(&cfg.socket_path, handler, opts)
 }

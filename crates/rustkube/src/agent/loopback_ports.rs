@@ -66,13 +66,17 @@ impl ReservedLoopbackPorts {
             .map(kubelet_healthz::serve_on)
             .transpose()
             .map_err(|e| agent_err(e.to_string()))?;
+        let cri_stats = super::cri_stats::source(cfg)?;
         let read_only = self
             .read_only
             .map(|listener| {
                 let usage = AgentKubelet::usage_mode(cfg);
                 let log_root = cfg.effective_log_root();
-                let sources =
+                let mut sources =
                     node_readonly_sources(&cfg.node_name, &cfg.data_dir, &usage, pods, &log_root);
+                if let Some(cadvisor) = cri_stats {
+                    sources.cadvisor = cadvisor;
+                }
                 kubelet_readonly::serve_on(listener, sources)
             })
             .transpose()

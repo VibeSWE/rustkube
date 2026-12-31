@@ -303,6 +303,18 @@ impl DeviceRegistry {
         });
     }
 
+    /// Registration `generation` was withdrawn: ends its session as
+    /// [`Self::disconnect`] does, whether or not the plugin still answers.
+    pub fn release(&self, resource: &str, generation: u64, error: String) {
+        self.disconnect(resource, generation, error);
+        let mut st = self.lock();
+        if let Some(r) = st.get_mut(resource).filter(|r| r.owner == generation) {
+            // No generation is 0: the session no longer owns the resource.
+            r.owner = 0;
+            r.owner_tx.send_replace(0);
+        }
+    }
+
     /// Removes the resources disconnected for at least `grace`.
     pub fn sweep_expired(&self, grace: Duration) {
         let now = Instant::now();

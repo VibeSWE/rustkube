@@ -24,6 +24,11 @@ pub const CONTAINER_EXITED: i32 = 2;
 /// `ContainerState.CONTAINER_UNKNOWN`.
 pub const CONTAINER_UNKNOWN: i32 = 3;
 
+/// `MetricType.COUNTER`.
+pub const METRIC_COUNTER: i32 = 0;
+/// `MetricType.GAUGE`.
+pub const METRIC_GAUGE: i32 = 1;
+
 /// `NamespaceMode.POD` (shared by all containers in the pod).
 pub const NAMESPACE_MODE_POD: i32 = 0;
 /// `NamespaceMode.CONTAINER` (private to one container).
@@ -630,5 +635,66 @@ proto_message! {
 proto_message! {
     PullImageResponse {
         1 => image_ref: String = string,
+    }
+}
+
+proto_message! {
+    DoubleValue {
+        /// `double value = 1`, as its bits.
+        1 => bits: u64 = double_bits,
+    }
+}
+
+proto_message! {
+    ListMetricDescriptorsRequest {}
+}
+
+proto_message! {
+    MetricDescriptor {
+        1 => name: String = string,
+        2 => help: String = string,
+        3 => label_keys: Vec<String> = strings,
+    }
+}
+
+proto_message! {
+    ListMetricDescriptorsResponse {
+        1 => descriptors: Vec<MetricDescriptor> = messages,
+    }
+}
+
+proto_message! {
+    ListPodSandboxMetricsRequest {}
+}
+
+proto_message! {
+    Metric {
+        1 => name: String = string,
+        2 => timestamp: i64 = int64,
+        3 => metric_type: i32 = int32,
+        4 => label_values: Vec<String> = strings,
+        5 => value: Option<UInt64Value> = message,
+        6 => double_value: Option<DoubleValue> = message,
+    }
+}
+
+proto_message! {
+    ContainerMetrics {
+        1 => container_id: String = string,
+        2 => metrics: Vec<Metric> = messages,
+    }
+}
+
+proto_message! {
+    PodSandboxMetrics {
+        1 => pod_sandbox_id: String = string,
+        2 => metrics: Vec<Metric> = messages,
+        3 => container_metrics: Vec<ContainerMetrics> = messages,
+    }
+}
+
+proto_message! {
+    ListPodSandboxMetricsResponse {
+        1 => pod_metrics: Vec<PodSandboxMetrics> = messages,
     }
 }

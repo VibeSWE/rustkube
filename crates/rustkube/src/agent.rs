@@ -149,7 +149,10 @@ pub mod cluster_settings;
 pub mod control;
 mod cri;
 mod cri_server;
+mod cri_service;
+mod cri_stats;
 pub mod default_network;
+mod kubelet_config;
 pub mod kubelet_endpoint;
 pub mod kubelet_webhook;
 mod loopback_ports;
@@ -166,6 +169,7 @@ use kubelet_endpoint::EndpointState;
 pub const USAGE: &str = "\
 usage: rustkube agent [OPTIONS]
        rustkube agent drain|rejoin|status [OPTIONS]
+       rustkube agent cri-service --cri-socket <PATH> [OPTIONS]
 
 Joins this host to a RustKube control plane as a worker node.
 
@@ -202,6 +206,10 @@ options:
   --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
   --log-root <PATH>               CRI pod-log root (default: <data-dir>/logs; must match
                                   rustkube-rt --log-root)
+  --kubelet-config <PATH>         v1beta1 file read on startup (fileCheckFrequency and
+                                  seccompDefault, singleProcessOOMKill, kubeReserved.memory,
+                                  authenticated loopback HTTPS with optional local TLS
+                                  cert/key and client CA, other settings ignored)
   --pod-manifest-path <PATH>      directory or file of static Pod manifests (default: disabled)
   --volume-plugin-dir <PATH>      FlexVolume plugin directory (default: /usr/libexec/kubernetes/kubelet-plugins/volume/exec)
   --enable-system-log-query       let clients with get nodes/log read the node's journal and
@@ -614,6 +622,8 @@ pub struct AgentConfig {
     /// Optional static pod manifest directory or file (`--pod-manifest-path`;
     /// disabled by default).
     pub pod_manifest_path: Option<PathBuf>,
+    /// Optional startup configuration for static scans and seccomp.
+    pub kubelet_config: Option<PathBuf>,
     /// Optional FlexVolume plugin directory override (`--volume-plugin-dir`;
     /// default [`rk_kubelet::config::defaults::VOLUME_PLUGIN_DIR`]).
     pub volume_plugin_dir: Option<PathBuf>,
@@ -630,6 +640,9 @@ pub struct AgentConfig {
     pub runtime: AgentRuntime,
     /// Opt-in read-only CRI v1 Unix socket exposure (`--expose-cri-socket`, default OFF).
     pub cri_server: cri_server::ExposeCriSocketConfig,
+    /// CRI socket that `/metrics/cadvisor` takes pod and container metrics from
+    /// (`--cri-stats-endpoint`; `None` = read cgroups directly).
+    pub cri_stats_endpoint: Option<PathBuf>,
     /// Exact loopback registry authorities explicitly configured for HTTP.
     pub insecure_registries: Vec<String>,
     /// Explicitly opt in to stripping leading `/` from regular-file and
@@ -736,6 +749,7 @@ impl AgentConfig {
             data_dir: PathBuf::from(DEFAULT_AGENT_DATA_DIR),
             log_root: None,
             pod_manifest_path: None,
+            kubelet_config: None,
             volume_plugin_dir: None,
             enable_system_log_query: false,
             pod_cidr: None,
@@ -743,6 +757,7 @@ impl AgentConfig {
             labels: BTreeMap::new(),
             runtime: AgentRuntime::Fake,
             cri_server: cri_server::ExposeCriSocketConfig::default(),
+            cri_stats_endpoint: None,
             default_cni: true,
             rotation_fraction: DEFAULT_ROTATION_FRACTION,
             cert_expiration: None,
@@ -803,6 +818,11 @@ impl AgentConfig {
     #[must_use]
     pub fn log_layout(&self) -> rk_kubelet::LogLayout {
         rk_kubelet::LogLayout::resolve(&self.data_dir, self.log_root.as_deref())
+    }
+
+    /// The kubelet root of an agent with this `--data-dir`.
+    fn kubelet_root_of(data_dir: &Path) -> PathBuf {
+        data_dir.join("kubelet")
     }
 
     fn registry_config(&self) -> Result<RegistryConfig, AgentError> {
@@ -980,6 +1000,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut data_dir = None;
     let mut log_root = None;
     let mut pod_manifest_path = None;
+    let mut kubelet_config = None;
     let mut volume_plugin_dir = None;
     let mut pod_cidr = None;
     let mut fake = false;
@@ -993,6 +1014,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cri_endpoint = None;
     let mut cri_staging_root = None;
     let mut cri_server = cri_server::ExposeCriSocketConfig::default();
+    let mut cri_stats_endpoint = None;
     let mut cni_conf = None;
     let mut cni_bin = None;
     let mut insecure_registries = Vec::new();
@@ -1153,6 +1175,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--cgroup-parent" => cgroup_parent = Some(PathBuf::from(value)),
             "--data-dir" => data_dir = Some(PathBuf::from(value)),
             "--log-root" => log_root = Some(PathBuf::from(value)),
+            "--kubelet-config" => kubelet_config = Some(PathBuf::from(value)),
             "--pod-manifest-path" => {
                 pod_manifest_path = (!value.is_empty()).then(|| PathBuf::from(value));
             }
@@ -1161,6 +1184,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cri-endpoint" => cri_endpoint = Some(PathBuf::from(value)),
             "--cri-staging-root" => cri_staging_root = Some(PathBuf::from(value)),
+            "--cri-stats-endpoint" => cri_stats_endpoint = Some(PathBuf::from(value)),
             "--expose-cri-socket" => cri_server.socket_path = Some(PathBuf::from(value)),
             "--cri-socket-mode" => {
                 cri_server.socket_mode = Some(cri_server::parse_socket_mode(&value)?);
@@ -1307,6 +1331,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 cgroup_parent,
                 data_dir,
                 log_root,
+                kubelet_config,
                 pod_manifest_path,
                 volume_plugin_dir,
                 pod_cidr,
@@ -1323,6 +1348,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 cri_endpoint,
                 cri_staging_root,
                 cri_server,
+                cri_stats_endpoint,
                 cni_conf,
                 cni_bin,
                 insecure_registries,
@@ -1390,6 +1416,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             cgroup_parent,
             data_dir,
             log_root,
+            kubelet_config,
             pod_manifest_path,
             volume_plugin_dir,
             pod_cidr,
@@ -1406,6 +1433,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             cri_endpoint,
             cri_staging_root,
             cri_server,
+            cri_stats_endpoint,
             cni_conf,
             cni_bin,
             insecure_registries,
@@ -1429,6 +1457,7 @@ struct CommonFlags {
     cgroup_parent: Option<PathBuf>,
     data_dir: Option<PathBuf>,
     log_root: Option<PathBuf>,
+    kubelet_config: Option<PathBuf>,
     pod_manifest_path: Option<PathBuf>,
     volume_plugin_dir: Option<PathBuf>,
     pod_cidr: Option<String>,
@@ -1445,6 +1474,7 @@ struct CommonFlags {
     cri_endpoint: Option<PathBuf>,
     cri_staging_root: Option<PathBuf>,
     cri_server: cri_server::ExposeCriSocketConfig,
+    cri_stats_endpoint: Option<PathBuf>,
     cni_conf: Option<PathBuf>,
     cni_bin: Option<PathBuf>,
     insecure_registries: Vec<String>,
@@ -1460,6 +1490,10 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     let runtime = cri::select_agent_runtime(&f)?;
     cri_server::validate_config(&f.cri_server)?;
     cfg.cri_server = f.cri_server;
+    if let Some(socket) = &f.cri_stats_endpoint {
+        cri_stats::validate(socket)?;
+    }
+    cfg.cri_stats_endpoint = f.cri_stats_endpoint;
     cfg.node_ip_auto = f.node_ip.is_none();
     if let Some(ip) = f.node_ip {
         cfg.node_ip = ip;
@@ -1472,6 +1506,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         cfg.data_dir = d;
     }
     cfg.log_root = f.log_root;
+    cfg.kubelet_config = f.kubelet_config;
     cfg.pod_manifest_path = f.pod_manifest_path;
     cfg.volume_plugin_dir = f.volume_plugin_dir;
     cfg.pod_cidr = f.pod_cidr;
@@ -2761,21 +2796,39 @@ fn init_agent_rt(
     let checkpoints =
         rk_kubelet::checkpoint::CheckpointDir::open(&kubelet_root.join("checkpoints"))
             .map_err(|e| agent_err(format!("open kubelet checkpoint directory: {e}")))?;
-    let run_dir = socket
-        .parent()
-        .map_or_else(|| PathBuf::from("/run/rustkube"), Path::to_path_buf);
-    let runtime = Arc::new(RtPodRuntime::new(RtRuntimeConfig {
-        socket: socket.to_path_buf(),
-        run_dir,
-        state_dir: cfg.data_dir.join("kubelet-rt"),
-        event_buffer: 1024,
-        // rt's `--cgroup-parent`: a pod of a dead rt is still stopped.
-        pod_cgroup_parent: match &cfg.runtime {
+    let runtime = Arc::new(RtPodRuntime::new(rt_runtime_config(
+        &cfg.data_dir,
+        kubelet_root,
+        socket,
+        match &cfg.runtime {
             AgentRuntime::Rt { cgroup_parent, .. } => Some(cgroup_parent.clone()),
             AgentRuntime::Fake => None,
             #[cfg(feature = "cri")]
             AgentRuntime::Cri { .. } => None,
         },
+    )));
+    let _ = runtime.probe_capabilities();
+    Ok((Arc::new(checkpoints), runtime))
+}
+
+/// The adapter configuration shared by the agent and its `cri-service`: both
+/// address the same `rustkube-rt` and the same per-pod state.
+fn rt_runtime_config(
+    data_dir: &Path,
+    kubelet_root: &Path,
+    socket: &Path,
+    pod_cgroup_parent: Option<PathBuf>,
+) -> RtRuntimeConfig {
+    let run_dir = socket
+        .parent()
+        .map_or_else(|| PathBuf::from("/run/rustkube"), Path::to_path_buf);
+    RtRuntimeConfig {
+        socket: socket.to_path_buf(),
+        run_dir,
+        state_dir: data_dir.join("kubelet-rt"),
+        event_buffer: 1024,
+        // rt's `--cgroup-parent`: a pod of a dead rt is still stopped.
+        pod_cgroup_parent,
         pod_cgroup_root: None,
         // Negotiated via `Request::Version` (starts false until
         // `rustkube-rt` reports `--isolation full`).
@@ -2789,9 +2842,7 @@ fn init_agent_rt(
         // lie outside `--volume-root`: passed as pinned fds too.
         csi_publish_root: Some(kubelet_root.join("csi").join("pods")),
         ..RtRuntimeConfig::default()
-    }));
-    let _ = runtime.probe_capabilities();
-    Ok((Arc::new(checkpoints), runtime))
+    }
 }
 
 /// Installs the host eviction stats provider on a joined agent node so
@@ -2902,7 +2953,7 @@ fn agent_volume_manager(
 type AgentVolumes = (
     HostVolumeManager,
     Option<rk_csi_local::LocalDriver>,
-    Option<rk_kubelet::DraPluginRegistry>,
+    Option<rustkube_server_single::csi::NodePlugins>,
 );
 
 fn agent_volume_manager_with_driver(
@@ -2947,8 +2998,8 @@ fn agent_volume_manager_with_driver(
     );
     let why = match started {
         Ok(csi) => {
-            let dra = csi.dra_plugin_registry().clone();
-            return Ok((volumes.with_csi(csi), driver, Some(dra)));
+            let plugins = csi.node_plugins().clone();
+            return Ok((volumes.with_csi(csi), driver, Some(plugins)));
         }
         Err(why) => why,
     };
@@ -2998,12 +3049,17 @@ impl AgentKubelet {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
         kcfg.internal_ips = vec![cfg.node_ip.clone()];
         loopback.apply_ports(&mut kcfg, kubelet_port);
-        kcfg.root_dir = cfg.data_dir.join("kubelet");
+        kcfg.root_dir = AgentConfig::kubelet_root_of(&cfg.data_dir);
         kcfg.set_log_layout(&cfg.log_layout());
         kcfg.static_pod_path.clone_from(&cfg.pod_manifest_path);
+        kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
+        if let Some(path) = &cfg.kubelet_config {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| agent_err(format!("--kubelet-config {}: {e}", path.display())))?;
+            kubelet_config::apply(&mut kcfg, &raw).map_err(agent_err)?;
+        }
         kcfg.volume_plugin_dir = cfg.effective_volume_plugin_dir();
         kcfg.enable_system_log_query = cfg.enable_system_log_query;
-        kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
         kcfg.taints.clone_from(&cfg.taints);
         kcfg.labels.clone_from(&cfg.labels);
@@ -3045,11 +3101,14 @@ impl AgentKubelet {
                                     cfg.memory_profile.oci_max_concurrent_layers(),
                                 )
                         })
+                        .and_then(|s| s.with_kubelet_root(&kcfg.root_dir))
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
                 );
-                let (volumes, csi_driver, dra_plugins) =
+                let (volumes, csi_driver, plugins) =
                     agent_volume_manager_with_driver(cfg, &kcfg.root_dir, &client)?;
-                kcfg.dra_plugins = dra_plugins;
+                if let Some(plugins) = plugins {
+                    plugins.install(&mut kcfg);
+                }
                 kcfg.pod_resources_socket =
                     Some(kcfg.root_dir.join("pod-resources").join("kubelet.sock"));
                 let volumes = Arc::new(volumes);
@@ -3071,21 +3130,25 @@ impl AgentKubelet {
                 let network = Arc::new(network);
                 let rt = Arc::new(NodePodRuntime::Rt(Arc::clone(&runtime)));
                 let imgs = Arc::new(NodeImageService::Oci(images));
-                let cri_srv = cri_server::CriSocketGuard::maybe_start(
-                    cfg,
-                    Arc::clone(&rt),
-                    Arc::clone(&imgs),
-                )?;
                 let deps = Deps::<UnifiedKubeletEnv> {
                     client: Arc::new(NodeClient::Remote(client)),
-                    runtime: rt,
-                    images: imgs,
+                    runtime: Arc::clone(&rt),
+                    images: Arc::clone(&imgs),
                     volumes: Arc::new(NodeVolumeManager::Host(volumes)),
                     network: Arc::new(NodePodNetwork::Cni(network)),
                     clock,
                 };
                 let kubelet = Kubelet::new(deps, kcfg.clone())
                     .map_err(|e| agent_err(format!("init kubelet: {e}")))?;
+                let cri_srv = cri_server::CriSocketGuard::maybe_start(
+                    cfg,
+                    rt,
+                    imgs,
+                    cfg.cri_server
+                        .socket_path
+                        .as_ref()
+                        .map(|_| kubelet.pod_lookup()),
+                )?;
                 install_agent_eviction_provider(cfg, &kcfg, kubelet.eviction(), false);
                 Ok((
                     Self {
@@ -4880,6 +4943,10 @@ async fn start_endpoint(
             return (None, watch::channel(EndpointState::Failed(why)).1);
         }
     };
+    let cadvisor = match cri_stats::source(cfg) {
+        Ok(source) => source,
+        Err(e) => return disabled(&e.to_string()),
+    };
     let params = kubelet_endpoint::EndpointParams {
         node: cfg.node_name.clone(),
         ip: node_ip,
@@ -4893,7 +4960,10 @@ async fn start_endpoint(
         usage: AgentKubelet::usage_mode(cfg),
         pods: kubelet.pod_lookup(),
         log_root: cfg.effective_log_root(),
+        cadvisor,
         configz: kubelet.configz(cfg, node_ip),
+        loopback: cfg.kubelet_config.is_some(),
+        files: kubelet.kubelet.config().serving_files.clone(),
         node_log_query: cfg.enable_system_log_query,
         memory_profile: cfg.memory_profile,
     };
@@ -4949,6 +5019,9 @@ async fn enrolled_client(
 pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> u8 {
     if let Some(cmd @ ("drain" | "rejoin" | "status")) = args.first().map(String::as_str) {
         return control_command(cmd, args.get(1..).unwrap_or_default(), out, err);
+    }
+    if args.first().is_some_and(|a| a == "cri-service") {
+        return cri_service::run(args.get(1..).unwrap_or_default(), out, err);
     }
     let cfg = match parse_args(args) {
         Ok(AgentCommand::Help) => return crate::help(out, USAGE),

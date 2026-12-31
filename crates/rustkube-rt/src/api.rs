@@ -391,6 +391,11 @@ pub struct ContainerSpec {
     pub stop_signal: Option<i32>,
     /// Optional Linux `oom_score_adj` (`-1000..=1000`).
     pub oom_score_adj: Option<i32>,
+    /// Keep other processes alive on a cgroup OOM.
+    pub single_process_oom_kill: bool,
+    /// `cpuset.cpus` of the leaf in the kernel's list format (`0,2-3`; empty:
+    /// every CPU of the parent). [`CPUSET_WIRE_TAG`]; needs [`CAP_CPUSET`].
+    pub cpuset_cpus: String,
 }
 
 /// F-300: one device node a device plugin allocated to a container
@@ -846,6 +851,14 @@ pub enum Request {
     /// failing the whole list (answered with [`Response::SandboxesV2`]).
     /// Sent only to an rt advertising [`CAP_SANDBOX_UNKNOWN`].
     ListSandboxesV3,
+    /// Rewrites `cpuset.cpus` of a **running** container's own cgroup leaf
+    /// (static CPU manager). Sent only to an rt advertising [`CAP_CPUSET`].
+    SetContainerCpuset {
+        /// Id.
+        id: ContainerId,
+        /// Kernel CPU list ([`cpuset_list_ok`]).
+        cpus: String,
+    },
     /// Extended snapshot carrying per-sandbox `user_ns` metadata (answered with
     /// [`Response::SnapshotChunkV2`] + [`Response::SnapshotEnd`]; v1
     /// [`Self::Snapshot`] stays wire-identical for mixed-version upgrades).
@@ -1019,12 +1032,18 @@ pub const CAP_DEVICE_MAPPINGS: u64 = 4;
 /// instead of a failed list) (F-340).
 pub const CAP_SANDBOX_UNKNOWN: u64 = 8;
 
+/// [`Response::Capabilities`] bit: this rt pins containers to
+/// [`ContainerSpec::cpuset_cpus`] and answers [`Request::SetContainerCpuset`].
+/// Set only under `--isolation full` with the `cpuset` controller delegated.
+pub const CAP_CPUSET: u64 = 16;
+
 /// Every assigned [`Response::Capabilities`] mask (add new ones here).
 const CAP_MASKS: &[u64] = &[
     CAP_APPARMOR_LOCALHOST,
     CAP_DEVICE_CGROUP,
     CAP_DEVICE_MAPPINGS,
     CAP_SANDBOX_UNKNOWN,
+    CAP_CPUSET,
 ];
 // BCE: `const` assertion loop bounded by `CAP_MASKS.len()`; OOB is a compile error.
 #[allow(clippy::indexing_slicing)]
@@ -1211,6 +1230,29 @@ pub const DEVICES_WIRE_TAG: u8 = 0xC7;
 pub const STOP_SIGNAL_WIRE_TAG: u8 = 0xC8;
 /// Optional trailing extension tag for [`ContainerSpec::oom_score_adj`] (`i32` in `-1000..=1000`).
 pub const OOM_SCORE_ADJ_WIRE_TAG: u8 = 0xC9;
+/// Optional final tag. Only an explicit single-process kill policy emits it.
+pub const SINGLE_PROCESS_OOM_WIRE_TAG: u8 = 0xCA;
+/// Optional trailing extension tag for [`ContainerSpec::cpuset_cpus`].
+pub const CPUSET_WIRE_TAG: u8 = 0xCB;
+
+/// Longest accepted `cpuset.cpus` list.
+const CPUSET_LIST_MAX: usize = 4096;
+
+/// Whether `s` is a non-empty kernel CPU list (`0,2-3`): decimal ids and
+/// ascending ranges only, so it can never be read as anything else.
+#[must_use]
+pub fn cpuset_list_ok(s: &str) -> bool {
+    let id = |v: &str| {
+        (!v.is_empty() && v.len() <= 5 && v.bytes().all(|b| b.is_ascii_digit()))
+            .then(|| v.parse::<u32>().ok())
+            .flatten()
+    };
+    s.len() <= CPUSET_LIST_MAX
+        && s.split(',').all(|part| match part.split_once('-') {
+            Some((a, b)) => matches!((id(a), id(b)), (Some(a), Some(b)) if a <= b),
+            None => id(part).is_some(),
+        })
+}
 pub use crate::oom::canonical_oom_score_adj;
 
 /// Returns the canonical non-default stop signal (`1..=64`, excluding `15 = SIGTERM`).
@@ -1255,6 +1297,8 @@ pub fn has_container_ext_tags(s: &ContainerSpec) -> bool {
         || s.apparmor_profile.is_some()
         || !s.devices.is_empty()
         || canonical_stop_signal(s.stop_signal).is_some()
+        || s.single_process_oom_kill
+        || !s.cpuset_cpus.is_empty()
         || canonical_oom_score_adj(s.oom_score_adj).is_some()
 }
 
@@ -1332,6 +1376,14 @@ fn enc_ext_tags(
         w.u8(OOM_SCORE_ADJ_WIRE_TAG);
         w.i32(score);
     }
+    if s.single_process_oom_kill {
+        w.u8(SINGLE_PROCESS_OOM_WIRE_TAG);
+        w.u8(1);
+    }
+    if !s.cpuset_cpus.is_empty() {
+        w.u8(CPUSET_WIRE_TAG);
+        w.str(&s.cpuset_cpus);
+    }
 }
 
 fn enc_devices(w: &mut Writer<'_>, devices: &[DeviceSpec]) {
@@ -1389,6 +1441,8 @@ pub fn dec_container_ext_tags(r: &mut Reader<'_>) -> Result<(u64, SeccompProfile
         || t.apparmor_profile.is_some()
         || !t.devices.is_empty()
         || t.stop_signal.is_some()
+        || t.single_process_oom_kill
+        || !t.cpuset_cpus.is_empty()
         || t.oom_score_adj.is_some()
     {
         return Err(DecodeError("security ext tag in a legacy tail"));
@@ -1418,6 +1472,10 @@ pub struct ExtTags {
     pub stop_signal: Option<i32>,
     /// [`OOM_SCORE_ADJ_WIRE_TAG`].
     pub oom_score_adj: Option<i32>,
+    /// Keep other processes alive on a cgroup OOM.
+    pub single_process_oom_kill: bool,
+    /// [`CPUSET_WIRE_TAG`].
+    pub cpuset_cpus: String,
 }
 
 /// Decodes the optional extension tags of a [`MOUNTS_WIRE_V1`] /
@@ -1430,6 +1488,15 @@ pub fn dec_container_spec_ext_tags(r: &mut Reader<'_>) -> Result<ExtTags, Decode
     dec_ext_tags(r, false)
 }
 
+/// The value byte of a flag tag, which is only ever written set.
+fn dec_set_flag(r: &mut Reader<'_>, what: &'static str) -> Result<bool, DecodeError> {
+    if r.u8()? == 1 {
+        Ok(true)
+    } else {
+        Err(DecodeError(what))
+    }
+}
+
 fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, DecodeError> {
     let mut shares = 0u64;
     let mut seccomp = SeccompProfile::Unconfined;
@@ -1439,13 +1506,31 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
     let mut apparmor: Option<String> = None;
     let mut devices: Vec<DeviceSpec> = Vec::new();
     let mut stop_signal: Option<i32> = None;
+    let mut single_process_oom_kill = false;
+    let mut cpuset_cpus = String::new();
     let mut oom_score_adj: Option<i32> = None;
     let mut saw_shares = false;
     let mut saw_seccomp = false;
     let mut saw_stdio = false;
     while r.remaining() > 0 {
         match r.u8()? {
-            // Always the last tag; payload `i32` in `-1000..=1000`.
+            CPUSET_WIRE_TAG if cpuset_cpus.is_empty() => {
+                cpuset_cpus = r.string()?;
+                if !cpuset_list_ok(&cpuset_cpus) {
+                    return Err(DecodeError("cpuset ext"));
+                }
+            }
+            _ if !cpuset_cpus.is_empty() => {
+                return Err(DecodeError("container ext tag after cpuset"));
+            }
+            SINGLE_PROCESS_OOM_WIRE_TAG if !single_process_oom_kill => {
+                single_process_oom_kill = dec_set_flag(r, "single_process_oom_kill ext")?;
+            }
+            _ if single_process_oom_kill => {
+                return Err(DecodeError(
+                    "container ext tag after single_process_oom_kill",
+                ));
+            }
             OOM_SCORE_ADJ_WIRE_TAG if oom_score_adj.is_none() => {
                 let score = r.i32()?;
                 if !(-1000..=1000).contains(&score) {
@@ -1467,19 +1552,13 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
                 return Err(DecodeError("container ext tag after stop_signal"));
             }
             UNMASKED_PROC_MOUNT_WIRE_TAG if !unmasked_proc_mount => {
-                if r.u8()? != 1 {
-                    return Err(DecodeError("unmasked_proc_mount ext"));
-                }
-                unmasked_proc_mount = true;
+                unmasked_proc_mount = dec_set_flag(r, "unmasked_proc_mount ext")?;
             }
             _ if unmasked_proc_mount => {
                 return Err(DecodeError("container ext tag after unmasked_proc_mount"));
             }
             PRIVILEGED_WIRE_TAG if !privileged => {
-                if r.u8()? != 1 {
-                    return Err(DecodeError("privileged ext"));
-                }
-                privileged = true;
+                privileged = dec_set_flag(r, "privileged ext")?;
             }
             _ if privileged => return Err(DecodeError("container ext tag after privileged")),
             DEVICES_WIRE_TAG if devices.is_empty() => devices = dec_devices(r)?,
@@ -1529,6 +1608,8 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
         devices,
         stop_signal,
         oom_score_adj,
+        single_process_oom_kill,
+        cpuset_cpus,
     })
 }
 
@@ -1660,6 +1741,10 @@ pub struct SpecTail {
     pub stop_signal: Option<i32>,
     /// [`ContainerSpec::oom_score_adj`] ([`OOM_SCORE_ADJ_WIRE_TAG`]).
     pub oom_score_adj: Option<i32>,
+    /// Keep other processes alive on a cgroup OOM.
+    pub single_process_oom_kill: bool,
+    /// [`ContainerSpec::cpuset_cpus`] ([`CPUSET_WIRE_TAG`]).
+    pub cpuset_cpus: String,
 }
 
 /// Encodes the trailing mounts + optional `pid_target` + optional `cpu_shares`
@@ -2080,6 +2165,11 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
         }
         Request::Capabilities => w.u8(27),
         Request::ListSandboxesV3 => w.u8(28),
+        Request::SetContainerCpuset { id, cpus } => {
+            w.u8(29);
+            enc_id(w, id);
+            w.str(cpus);
+        }
     }
 }
 
@@ -2407,6 +2497,8 @@ pub fn dec_container_spec(r: &mut Reader<'_>) -> Result<ContainerSpec, DecodeErr
     spec.devices = tail.devices;
     spec.stop_signal = tail.stop_signal;
     spec.oom_score_adj = tail.oom_score_adj;
+    spec.single_process_oom_kill = tail.single_process_oom_kill;
+    spec.cpuset_cpus = tail.cpuset_cpus;
     Ok(spec)
 }
 
@@ -2444,6 +2536,8 @@ pub fn dec_spec_tail(tail: &[u8]) -> Result<SpecTail, DecodeError> {
                     devices: t.devices,
                     stop_signal: t.stop_signal,
                     oom_score_adj: t.oom_score_adj,
+                    single_process_oom_kill: t.single_process_oom_kill,
+                    cpuset_cpus: t.cpuset_cpus,
                     ..SpecTail::default()
                 })
             });
@@ -2496,6 +2590,8 @@ pub fn dec_spec_tail_v2(r: &mut Reader<'_>) -> Result<SpecTail, DecodeError> {
         devices: t.devices,
         stop_signal: t.stop_signal,
         oom_score_adj: t.oom_score_adj,
+        single_process_oom_kill: t.single_process_oom_kill,
+        cpuset_cpus: t.cpuset_cpus,
     })
 }
 
@@ -2528,6 +2624,8 @@ pub fn dec_container_ext_spec(r: &mut Reader<'_>) -> Result<SpecTail, DecodeErro
         devices: t.devices,
         stop_signal: t.stop_signal,
         oom_score_adj: t.oom_score_adj,
+        single_process_oom_kill: t.single_process_oom_kill,
+        cpuset_cpus: t.cpuset_cpus,
     })
 }
 
@@ -2679,6 +2777,8 @@ pub fn dec_container_spec_base(r: &mut Reader<'_>) -> Result<ContainerSpec, Deco
         devices: Vec::new(),
         stop_signal: None,
         oom_score_adj: None,
+        single_process_oom_kill: false,
+        cpuset_cpus: String::new(),
     })
 }
 
@@ -2969,6 +3069,14 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
         26 => Request::SandboxStatus(dec_pod(r)?),
         27 => Request::Capabilities,
         28 => Request::ListSandboxesV3,
+        29 => {
+            let id = dec_id(r)?;
+            let cpus = r.string()?;
+            if !cpuset_list_ok(&cpus) {
+                return Err(DecodeError("cpuset list"));
+            }
+            Request::SetContainerCpuset { id, cpus }
+        }
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -3060,291 +3168,7 @@ fn dec_response(r: &mut Reader<'_>, version: u8) -> Result<Response, DecodeError
 }
 
 #[cfg(test)]
-pub(crate) mod strategies {
-    //! proptest strategies shared by the api and journal suites.
-    use super::*;
-    use proptest::prelude::*;
-
-    pub(crate) fn id() -> impl Strategy<Value = ContainerId> {
-        "[A-Za-z0-9_][A-Za-z0-9._-]{0,20}".prop_map(|s| ContainerId::new(&s).unwrap())
-    }
-
-    pub(crate) fn pod() -> impl Strategy<Value = PodUid> {
-        "[a-z0-9][a-z0-9-]{0,40}".prop_map(|s| PodUid::new(&s).unwrap())
-    }
-
-    pub(crate) fn exit() -> impl Strategy<Value = ExitInfo> {
-        (
-            any::<i32>(),
-            0i32..64,
-            prop_oneof![
-                Just(ExitReason::Completed),
-                Just(ExitReason::Error),
-                Just(ExitReason::OomKilled),
-                Just(ExitReason::Unknown)
-            ],
-            prop_oneof![
-                Just(ExitVia::PidfdInfoExit),
-                Just(ExitVia::AnchorWaitid),
-                Just(ExitVia::Unknown),
-                Just(ExitVia::Synthesized)
-            ],
-            any::<u64>(),
-            any::<u64>(),
-        )
-            .prop_map(
-                |(code, signal, reason, via, oom_kills, finished_ns)| ExitInfo {
-                    code,
-                    signal,
-                    reason,
-                    via,
-                    oom_kills,
-                    finished_ns,
-                },
-            )
-    }
-
-    pub(crate) fn spec() -> impl Strategy<Value = ContainerSpec> {
-        (
-            proptest::option::of(id()),
-            proptest::option::of(pod()),
-            ".{0,12}",
-            proptest::collection::vec(".{0,8}", 0..4),
-            proptest::collection::vec("[A-Z]{1,4}=.{0,6}", 0..4),
-            proptest::collection::vec(any::<u32>(), 0..3),
-            any::<(bool, bool, u32, u32, u64, u64, u32, u32, u32)>(),
-            any::<(bool, bool, bool)>(),
-        )
-            .prop_map(
-                |(id, pod_uid, name, argv, env, groups, t, st)| ContainerSpec {
-                    id,
-                    pod_uid,
-                    name,
-                    argv,
-                    env,
-                    working_dir: "/w".into(),
-                    rootfs: String::new(),
-                    readonly_rootfs: t.0,
-                    uid: t.2,
-                    gid: t.3,
-                    groups,
-                    no_new_privs: t.1,
-                    capabilities: t.4,
-                    memory_max: t.5,
-                    pids_max: t.6,
-                    cpu_quota_us: t.7,
-                    cpu_period_us: t.8,
-                    log_path: "/var/log/pods/x/0.log".into(),
-                    mounts: Vec::new(),
-                    stdin: st.0,
-                    stdin_once: st.1,
-                    tty: st.2,
-                    cpu_shares: 0,
-                    pid_target: None,
-                    seccomp_profile: SeccompProfile::Unconfined,
-                    privileged: false,
-                    unmasked_proc_mount: false,
-                    apparmor_profile: None,
-                    devices: Vec::new(),
-                    stop_signal: None,
-                    oom_score_adj: None,
-                },
-            )
-    }
-
-    pub(crate) fn event_kind() -> impl Strategy<Value = EventKind> {
-        prop_oneof![
-            (
-                pod(),
-                ".{0,8}",
-                any::<bool>(),
-                any::<bool>(),
-                (any::<bool>(), any::<bool>()),
-                proptest::option::of((any::<u32>(), any::<u32>()))
-            )
-                .prop_map(|(p, h, s, hn, (hp, hi), u)| EventKind::SandboxCreated(
-                    Box::new(SandboxSpec {
-                        pod_uid: p,
-                        name: "n".into(),
-                        namespace: "ns".into(),
-                        hostname: h,
-                        share_pid: s,
-                        host_network: hn,
-                        host_pid: hp,
-                        host_ipc: hi,
-                        user_ns: u.map(|(host_start, length)| UserNsMapping { host_start, length }),
-                    })
-                )),
-            pod().prop_map(EventKind::SandboxStopped),
-            pod().prop_map(EventKind::SandboxRemoved),
-            spec().prop_map(|s| EventKind::ContainerCreated(Box::new(s))),
-            (id(), any::<i32>()).prop_map(|(id, pid)| EventKind::ContainerStarted { id, pid }),
-            (id(), exit()).prop_map(|(id, exit)| EventKind::ContainerExited { id, exit }),
-            id().prop_map(EventKind::ContainerRemoved),
-            id().prop_map(EventKind::ContainerLogIncomplete),
-        ]
-    }
-
-    pub(crate) fn event() -> impl Strategy<Value = Event> {
-        (any::<u64>(), any::<u64>(), event_kind()).prop_map(|(seq, ts_ns, kind)| Event {
-            seq,
-            ts_ns,
-            kind,
-        })
-    }
-
-    pub(crate) fn status() -> impl Strategy<Value = ContainerStatus> {
-        (
-            id(),
-            pod(),
-            proptest::option::of(exit()),
-            any::<(i32, u64, u64, bool, bool)>(),
-        )
-            .prop_map(|(id, pod_uid, exit, t)| ContainerStatus {
-                id,
-                pod_uid,
-                name: "c".into(),
-                state: if exit.is_some() {
-                    ContainerState::Exited
-                } else {
-                    ContainerState::Running
-                },
-                pid: t.0,
-                created_ns: t.1,
-                started_ns: t.2,
-                exit,
-                log_path: "/l".into(),
-                log_incomplete: t.3,
-                logs_drained: Some(t.4),
-            })
-    }
-
-    pub(crate) fn request() -> impl Strategy<Value = Request> {
-        prop_oneof![
-            Just(Request::Version),
-            Just(Request::ListSandboxes),
-            Just(Request::ListSandboxesV2),
-            pod().prop_map(Request::SandboxStatus),
-            Just(Request::ListSandboxesV3),
-            Just(Request::Snapshot),
-            Just(Request::SnapshotV2),
-            Just(Request::Reexec),
-            Just(Request::Capabilities),
-            spec().prop_map(|s| Request::CreateContainer(Box::new(s))),
-            id().prop_map(Request::StartContainer),
-            (id(), any::<u32>()).prop_map(|(id, grace_ms)| Request::StopContainer { id, grace_ms }),
-            id().prop_map(Request::RemoveContainer),
-            proptest::option::of(pod()).prop_map(Request::ListContainers),
-            id().prop_map(Request::ContainerStatus),
-            id().prop_map(Request::Attach),
-            (id(), any::<bool>()).prop_map(|(id, stdin)| Request::AttachStreams { id, stdin }),
-            (id(), any::<u64>(), any::<u32>(), any::<u32>(), any::<u64>()).prop_map(
-                |(id, m, q, p, s)| Request::UpdateContainerResources {
-                    id,
-                    memory_max: m,
-                    cpu_quota_us: q,
-                    cpu_period_us: p,
-                    cpu_shares: s,
-                },
-            ),
-            (
-                pod(),
-                any::<u64>(),
-                any::<u32>(),
-                any::<u32>(),
-                any::<u64>()
-            )
-                .prop_map(|(pod_uid, m, q, p, s)| Request::UpdatePodResources {
-                    pod_uid,
-                    memory_max: m,
-                    cpu_quota_us: q,
-                    cpu_period_us: p,
-                    cpu_shares: s,
-                }),
-            (
-                id(),
-                proptest::collection::vec(".{0,6}", 0..3),
-                any::<bool>()
-            )
-                .prop_map(|(id, argv, tty)| Request::Exec { id, argv, tty }),
-            (
-                id(),
-                proptest::collection::vec(".{0,6}", 0..3),
-                any::<bool>()
-            )
-                .prop_map(|(id, argv, tty)| Request::ExecOwned { id, argv, tty }),
-            (
-                id(),
-                proptest::collection::vec(".{0,6}", 0..3),
-                any::<u16>(),
-                any::<u16>()
-            )
-                .prop_map(|(id, argv, rows, cols)| Request::ExecOwnedTty {
-                    id,
-                    argv,
-                    rows,
-                    cols
-                }),
-            (
-                id(),
-                proptest::collection::vec(".{0,6}", 0..3),
-                any::<bool>(),
-                any::<u16>(),
-                any::<u16>()
-            )
-                .prop_map(|(id, argv, tty, rows, cols)| Request::ExecWithStatus {
-                    id,
-                    argv,
-                    tty,
-                    rows,
-                    cols
-                }),
-            any::<u32>().prop_map(|exec_req_id| Request::ExecAck { exec_req_id }),
-            any::<u64>().prop_map(|from_seq| Request::SubscribeEvents { from_seq }),
-            (pod(), any::<u32>())
-                .prop_map(|(pod_uid, grace_ms)| Request::StopSandbox { pod_uid, grace_ms }),
-            pod().prop_map(Request::RemoveSandbox),
-        ]
-    }
-
-    pub(crate) fn response() -> impl Strategy<Value = Response> {
-        prop_oneof![
-            Just(Response::Ok),
-            ".{0,10}".prop_map(|m| Response::Error {
-                code: ErrorCode::NotFound,
-                message: m
-            }),
-            (proptest::collection::vec(status(), 0..3), any::<bool>())
-                .prop_map(|(list, more)| Response::Containers { list, more }),
-            status().prop_map(|s| Response::Status(Box::new(s))),
-            (any::<i32>(), any::<bool>()).prop_map(|(pid, tty)| Response::Exec { pid, tty }),
-            any::<u64>().prop_map(|bits| Response::Capabilities { bits }),
-            (any::<i32>(), any::<bool>(), any::<bool>()).prop_map(|(pid, tty, exit_relay)| {
-                Response::ExecWithStatus {
-                    pid,
-                    tty,
-                    exit_relay,
-                }
-            }),
-            (any::<u64>(), any::<u64>()).prop_map(|(a, b)| Response::Subscribed {
-                from_seq: a,
-                head_seq: b
-            }),
-            (any::<u64>(), any::<u64>()).prop_map(|(a, b)| Response::ResyncRequired {
-                oldest_seq: a,
-                head_seq: b
-            }),
-            proptest::collection::vec(status(), 0..3).prop_map(|containers| {
-                Response::SnapshotChunk {
-                    sandboxes: Vec::new(),
-                    containers,
-                }
-            }),
-            any::<u64>().prop_map(|head_seq| Response::SnapshotEnd { head_seq }),
-            any::<(bool, bool)>().prop_map(|(has_stdin, tty)| Response::Attach { has_stdin, tty }),
-        ]
-    }
-}
+pub(crate) mod strategies;
 
 /// Exact pre-upgrade byte fixtures produced by base commit `722d2ae` (before
 /// the mount table existed), used to prove old journals and requests still
@@ -3508,6 +3332,7 @@ pub(crate) mod pre_mount_fixtures {
             stdin_once: false,
             tty: false,
             cpu_shares: 0,
+            cpuset_cpus: String::new(),
             pid_target: None,
             seccomp_profile: SeccompProfile::Unconfined,
             privileged: false,
@@ -3516,6 +3341,7 @@ pub(crate) mod pre_mount_fixtures {
             devices: Vec::new(),
             stop_signal: None,
             oom_score_adj: None,
+            single_process_oom_kill: false,
         }
     }
 }
@@ -4964,6 +4790,49 @@ mod tests {
         let long = "x".repeat(APPARMOR_PROFILE_NAME_MAX + 1);
         for bad in ["", " p", "p ", "p\n", "a\0b", "a\rb", "\t", long.as_str()] {
             assert!(!apparmor_profile_name_ok(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn single_process_oom_wire_roundtrip() {
+        let spec = ContainerSpec {
+            id: ContainerId::new("ctr-1"),
+            pod_uid: PodUid::new("pod-1"),
+            name: "worker".into(),
+            argv: vec!["/bin/true".into()],
+            single_process_oom_kill: true,
+            oom_score_adj: Some(500),
+            cpuset_cpus: "0,2-3".into(),
+            ..ContainerSpec::default()
+        };
+        let req = Frame::Request {
+            req_id: 1,
+            req: Request::CreateContainer(Box::new(spec)),
+        };
+        assert_eq!(rt(&req), req);
+        for bad in [
+            &[SINGLE_PROCESS_OOM_WIRE_TAG, 0][..],
+            &[
+                SINGLE_PROCESS_OOM_WIRE_TAG,
+                1,
+                SINGLE_PROCESS_OOM_WIRE_TAG,
+                1,
+            ],
+            &[CPUSET_WIRE_TAG, 0, 0, 0, 0][..],
+        ] {
+            assert!(dec_container_spec_ext_tags(&mut Reader::new(bad)).is_err());
+        }
+    }
+
+    #[test]
+    fn cpuset_lists_are_plain_ascending_kernel_lists() {
+        for ok in ["0", "0,2-3", "7-7", "0-127,130"] {
+            assert!(cpuset_list_ok(ok), "{ok}");
+        }
+        for bad in [
+            "", ",", "0,", "3-2", "-1", "1-", "0-3:1/2", " 1", "1\n", "all", "123456",
+        ] {
+            assert!(!cpuset_list_ok(bad), "{bad:?}");
         }
     }
 

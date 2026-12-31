@@ -78,6 +78,7 @@ use rk_kubelet::KubeletPodLookup;
 use rk_kubelet_streaming::auth::{
     AuthzAttrs, Credentials, KubeletAuthenticator, KubeletAuthorizer,
 };
+use rk_kubelet_streaming::cadvisor::CadvisorStatsSource;
 use rk_kubelet_streaming::{KubeletServer, ReloadableServingCert, ServerHandle, TlsMaterial};
 use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::{NodeKubeletSources, NodeRuntime, node_kubelet_server};
@@ -705,6 +706,7 @@ pub fn kubelet_sar(identity: &Identity, attrs: &AuthzAttrs<'_>) -> SubjectAccess
 }
 
 /// Everything the endpoint task needs (see [`spawn`]).
+#[derive(Clone)]
 pub(super) struct EndpointParams {
     pub(super) node: String,
     pub(super) ip: IpAddr,
@@ -720,9 +722,13 @@ pub(super) struct EndpointParams {
     pub(super) usage: UsageMode,
     pub(super) pods: KubeletPodLookup,
     pub(super) log_root: PathBuf,
+    /// Replaces the node's own `/metrics/cadvisor` source.
+    pub(super) cadvisor: Option<Arc<dyn CadvisorStatsSource>>,
     /// The `/configz` document of the agent's kubelet
     /// (`rustkube_server_single::kubelet_configz::render`).
     pub(super) configz: Vec<u8>,
+    pub(super) loopback: bool,
+    pub(super) files: Option<rk_kubelet::config::ServingFiles>,
     /// Serve node log queries (`--enable-system-log-query`).
     pub(super) node_log_query: bool,
     /// Memory-footprint tuning preset (`--memory-profile`).
@@ -784,51 +790,91 @@ pub(super) fn spawn(
 ) -> (JoinHandle<()>, watch::Receiver<EndpointState>) {
     let (tx, rx) = watch::channel(EndpointState::Pending);
     let task = tokio::spawn(async move {
-        let Some((handle, serving, mut info)) = start(&p, listener, &tx, &mut shutdown).await
-        else {
-            return;
-        };
-        let mut retry = SERVING_RETRY_MIN;
-        // `Some` after a failed rotation: retry then (the current
-        // certificate keeps serving meanwhile).
-        let mut retry_in: Option<Duration> = None;
-        loop {
-            let due = retry_in
-                .take()
-                .unwrap_or_else(|| {
-                    rotation_deadline(info.issued_at, info.not_after, p.fraction)
-                        .duration_since(SystemTime::now())
-                        .unwrap_or(Duration::ZERO)
-                })
-                .max(super::MIN_ROTATION_INTERVAL);
-            if !pause(due, &mut shutdown).await {
-                break;
-            }
-            let rotated = tokio::select! {
-                () = shutdown.cancelled() => break,
-                r = Box::pin(obtain(&p, false)) => r,
+        // Keep the cluster-signed node identity for the authenticated API
+        // proxy. A file-backed localhost identity has a separate client CA.
+        let local = if p.loopback && !p.ip.is_loopback() && !p.ip.is_unspecified() {
+            let bind = async {
+                let port = listener.local_addr()?.port();
+                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await
             };
-            match rotated.and_then(|pair| {
-                serving
-                    .replace(pair.chain.clone(), pair.key())
-                    .map_err(|e| agent_err(format!("rotate serving certificate: {e}")))?;
-                Ok(pair.info)
-            }) {
-                Ok(next) => {
-                    info = next;
-                    retry = SERVING_RETRY_MIN;
-                    tx.send_replace(EndpointState::Serving(handle.local_addr()));
-                }
+            match bind.await {
+                Ok(local) => Some(local),
                 Err(e) => {
-                    tx.send_replace(EndpointState::Failed(e.to_string()));
-                    retry_in = Some(retry);
-                    retry = next_backoff(retry);
+                    tx.send_replace(EndpointState::Failed(format!("bind kubelet loopback: {e}")));
+                    return;
                 }
             }
+        } else {
+            None
+        };
+        if let Some(files) = p.files.clone() {
+            if let Some(local) = local {
+                let mut local_stop = shutdown.clone();
+                let (local_state, _) = watch::channel(EndpointState::Pending);
+                tokio::join!(
+                    serve_files(p.clone(), files, local, &local_state, &mut local_stop),
+                    serve_cluster(p, listener, None, tx, shutdown)
+                );
+            } else {
+                serve_files(p, files, listener, &tx, &mut shutdown).await;
+            }
+        } else {
+            serve_cluster(p, listener, local, tx, shutdown).await;
         }
-        handle.shutdown().await;
     });
     (task, rx)
+}
+
+async fn serve_cluster(
+    p: EndpointParams,
+    listener: TcpListener,
+    local: Option<TcpListener>,
+    tx: watch::Sender<EndpointState>,
+    mut shutdown: ShutdownSignal,
+) {
+    let Some((handle, serving, mut info)) = start(&p, listener, local, &tx, &mut shutdown).await
+    else {
+        return;
+    };
+    let mut retry = SERVING_RETRY_MIN;
+    // `Some` after a failed rotation: retry then (the current
+    // certificate keeps serving meanwhile).
+    let mut retry_in: Option<Duration> = None;
+    loop {
+        let due = retry_in
+            .take()
+            .unwrap_or_else(|| {
+                rotation_deadline(info.issued_at, info.not_after, p.fraction)
+                    .duration_since(SystemTime::now())
+                    .unwrap_or(Duration::ZERO)
+            })
+            .max(super::MIN_ROTATION_INTERVAL);
+        if !pause(due, &mut shutdown).await {
+            break;
+        }
+        let rotated = tokio::select! {
+            () = shutdown.cancelled() => break,
+            r = Box::pin(obtain(&p, false)) => r,
+        };
+        match rotated.and_then(|pair| {
+            serving
+                .replace(pair.chain.clone(), pair.key())
+                .map_err(|e| agent_err(format!("rotate serving certificate: {e}")))?;
+            Ok(pair.info)
+        }) {
+            Ok(next) => {
+                info = next;
+                retry = SERVING_RETRY_MIN;
+                tx.send_replace(EndpointState::Serving(handle.local_addr()));
+            }
+            Err(e) => {
+                tx.send_replace(EndpointState::Failed(e.to_string()));
+                retry_in = Some(retry);
+                retry = next_backoff(retry);
+            }
+        }
+    }
+    handle.shutdown().await;
 }
 
 /// The endpoint server presenting `pair` (rotatable), trusting exactly the
@@ -836,10 +882,11 @@ pub(super) fn spawn(
 /// and authorizing (SubjectAccessReview) through the API server, cached.
 fn build_server(
     p: &EndpointParams,
-    pair: &ServingPair,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
 ) -> Result<(KubeletServer, Arc<ReloadableServingCert>), AgentError> {
     let serving = Arc::new(
-        ReloadableServingCert::new(pair.chain.clone(), pair.key())
+        ReloadableServingCert::new(chain.clone(), key.clone_key())
             .map_err(|e| agent_err(format!("serving certificate: {e}")))?,
     );
     let reviewer = ApiReviewer(p.client.clone());
@@ -849,8 +896,8 @@ fn build_server(
     )?);
     let authz: Arc<dyn KubeletAuthorizer> = Arc::new(CachedSarAuthorizer::new(reviewer));
     let tls = TlsMaterial {
-        cert_chain: pair.chain.clone(),
-        key: pair.key(),
+        cert_chain: chain,
+        key,
         client_ca: p
             .client_ca
             .iter()
@@ -874,12 +921,104 @@ fn build_server(
     .with_limits(p.memory_profile.kubelet_streaming_limits())
     .with_serving_cert(Arc::clone(&serving))
     .with_configz(p.configz.clone());
+    let server = match &p.cadvisor {
+        Some(source) => server.with_cadvisor(Arc::clone(source)),
+        None => server,
+    };
     let server = if p.node_log_query {
         server.with_node_log_query(rk_kubelet_streaming::NodeLogQuery::default())
     } else {
         server
     };
     Ok((server, serving))
+}
+
+// File-backed identities replace the verifier and the request authenticator
+// together. Never fall back to the cluster CA on a failed client CA reload.
+#[derive(Eq, PartialEq)]
+struct FileIdentity {
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+    ca: Vec<Vec<u8>>,
+}
+
+impl FileIdentity {
+    fn read(
+        files: &rk_kubelet::config::ServingFiles,
+        default_ca: &[Vec<u8>],
+    ) -> Result<Self, AgentError> {
+        use rustls_pki_types::pem::PemObject as _;
+        let chain = ca_file_ders(&files.cert)?
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+        let bytes = Zeroizing::new(read_ca_file(&files.key)?);
+        let key = PrivateKeyDer::from_pem_slice(&bytes)
+            .map_err(|e| agent_err(format!("TLS key: {e}")))?;
+        let ca = match &files.client_ca {
+            Some(path) => ca_file_ders(path)?,
+            None => default_ca.to_vec(),
+        };
+        Ok(Self { chain, key, ca })
+    }
+}
+
+async fn serve_files(
+    mut p: EndpointParams,
+    files: rk_kubelet::config::ServingFiles,
+    listener: TcpListener,
+    tx: &watch::Sender<EndpointState>,
+    shutdown: &mut ShutdownSignal,
+) {
+    let listener = match listener.into_std() {
+        Ok(l) => l,
+        Err(e) => {
+            tx.send_replace(EndpointState::Failed(e.to_string()));
+            return;
+        }
+    };
+    let mut active: Option<(FileIdentity, ServerHandle)> = None;
+    loop {
+        let files = files.clone();
+        let ca = p.client_ca.clone();
+        let loaded = blocking(move || FileIdentity::read(&files, &ca)).await;
+        let result = loaded.and_then(|identity| {
+            if active
+                .as_ref()
+                .is_some_and(|(current, _)| current == &identity)
+            {
+                return Ok(None);
+            }
+            p.client_ca.clone_from(&identity.ca);
+            let (server, _) = build_server(&p, identity.chain.clone(), identity.key.clone_key())?;
+            let handle = listener
+                .try_clone()
+                .and_then(TcpListener::from_std)
+                .and_then(|l| server.serve_on(l))
+                .map_err(|e| agent_err(e.to_string()))?;
+            Ok(Some((identity, handle)))
+        });
+        match result {
+            Ok(Some(next)) => {
+                tx.send_replace(EndpointState::Serving(next.1.local_addr()));
+                if let Some((_, previous)) = active.replace(next) {
+                    previous.shutdown().await;
+                }
+            }
+            // A writer may still be replacing the key or CA. Keep the
+            // last validated identity until a complete set parses.
+            Err(e) if active.is_none() => {
+                tx.send_replace(EndpointState::Failed(e.to_string()));
+            }
+            _ => {}
+        }
+        if !pause(Duration::from_secs(1), shutdown).await {
+            break;
+        }
+    }
+    if let Some((_, handle)) = active {
+        handle.shutdown().await;
+    }
 }
 
 /// F-230: until the first serving certificate is installed, answers every
@@ -954,6 +1093,7 @@ async fn first_pair(
 async fn start(
     p: &EndpointParams,
     listener: TcpListener,
+    local: Option<TcpListener>,
     tx: &watch::Sender<EndpointState>,
     shutdown: &mut ShutdownSignal,
 ) -> Option<(ServerHandle, Arc<ReloadableServingCert>, CertInfo)> {
@@ -961,14 +1101,14 @@ async fn start(
         pair = Box::pin(first_pair(p, tx, shutdown)) => pair?,
         never = refuse_while_pending(&listener) => match never {},
     };
-    let (server, serving) = match build_server(p, &pair) {
+    let (server, serving) = match build_server(p, pair.chain.clone(), pair.key()) {
         Ok(b) => b,
         Err(e) => {
             tx.send_replace(EndpointState::Failed(e.to_string()));
             return None;
         }
     };
-    match server.serve_on(listener) {
+    match server.serve_on_listeners(std::iter::once(listener).chain(local).collect()) {
         Ok(handle) => {
             tx.send_replace(EndpointState::Serving(handle.local_addr()));
             Some((handle, serving, pair.info))
@@ -1132,6 +1272,40 @@ mod tests {
             "rk-agent-serving-{tag}-{}-{nanos:x}",
             std::process::id()
         ))
+    }
+
+    #[test]
+    fn file_identity_requires_a_matching_key_and_valid_client_ca() {
+        let dir = temp_data_dir("file-identity");
+        std::fs::create_dir(&dir).unwrap();
+        let ca_path = dir.join("ca.crt");
+        let paths = rk_kubelet::config::ServingFiles {
+            cert: dir.join("server.crt"),
+            key: dir.join("server.key"),
+            client_ca: Some(ca_path.clone()),
+        };
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let (dns, ips) = serving_sans("node-a", ip);
+        let mut prev = None;
+        for _ in 0..2 {
+            let issuer = ca();
+            let generated = generate_node_serving_csr("node-a", &dns, &ips).unwrap();
+            std::fs::write(&paths.cert, signed_serving(&issuer, &generated, ip)).unwrap();
+            std::fs::write(&ca_path, issuer.cert_der()).unwrap();
+            if prev.is_some() {
+                let mixed = FileIdentity::read(&paths, &[]).unwrap();
+                assert!(ReloadableServingCert::new(mixed.chain, mixed.key).is_err());
+            }
+            std::fs::write(&paths.key, generated.key_pem.as_bytes()).unwrap();
+            let identity = FileIdentity::read(&paths, &[]).unwrap();
+            assert_eq!(identity.ca, vec![issuer.cert_der().to_vec()]);
+            assert!(prev.as_ref() != Some(&identity));
+            ReloadableServingCert::new(identity.chain.clone(), identity.key.clone_key()).unwrap();
+            prev = Some(identity);
+            std::fs::write(&ca_path, "invalid").unwrap();
+            assert!(FileIdentity::read(&paths, &[issuer.cert_der().to_vec()]).is_err());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// A persisted serving pair is reused only while it matches node + IP,

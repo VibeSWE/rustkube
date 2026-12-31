@@ -4,7 +4,9 @@
 # `rustkube server` started exactly as README's quick start does (`sudo rustkube server`, distro CNI
 # plugins), with the suite in "already running node" mode (--start-services=false).
 #
-# Usage: sudo run-rustkube.sh --rustkube <bin> --focus-file <shard.focus> --out <dir> [--procs N] [--systemd]
+# Usage: sudo run-rustkube.sh --rustkube <bin> --focus-file <shard.focus> --out <dir> [--procs N] [--tier T] [--systemd]
+#        [--sriovdp-configmap-file <yaml>]
+# --tier names the plan.py tier: an isolated tier gets the units and options its case needs (below).
 # Needs root on a fresh host (GitHub-hosted ubuntu runner): no other Kubernetes, no /var/lib/rustkube,
 # containernetworking-plugins installed, swap off (the upstream side needs it off; both sides match).
 # The suite talks to the API server with --host + --bearer-token only (node e2e mode ignores
@@ -17,6 +19,8 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=tools/e2e-node/common.sh
 . "$HERE/common.sh"
 RK=""; FOCUS_FILE=""; OUT=""; PROCS=4; USE_SYSTEMD=0
+CONFIG_RESTART=0; TIER=""; CRI_SERVICE=""; CGROUP=/sys/fs/cgroup/rustkube; GATES=""; KUBELET_ROOT_LINK=0
+EXTRA_SUITE_FLAGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --rustkube) RK=$2; shift 2 ;;
@@ -24,10 +28,23 @@ while [ $# -gt 0 ]; do
     --out) OUT=$2; shift 2 ;;
     --procs) PROCS=$2; shift 2 ;;
     --systemd) USE_SYSTEMD=1; shift ;;
-    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --tier) TIER=$2; shift 2 ;;
+    --sriovdp-configmap-file) EXTRA_SUITE_FLAGS+=(--sriovdp-configmap-file="$(realpath "$2")"); shift 2 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
 done
+# What each tier adds to the default `rustkube server` node. A CRI service is a separate unit: the
+# suite uses it while the kubelet is stopped. Only cri-write lets it change anything.
+case "$TIER" in
+  config|oom|tls) USE_SYSTEMD=1; CONFIG_RESTART=1 ;;
+  # The CPU manager specs read a container's cpuset from the upstream cgroupfs-driver path.
+  cpu|sriov) USE_SYSTEMD=1; CONFIG_RESTART=1; KUBELET_ROOT_LINK=1; CGROUP=/sys/fs/cgroup/kubepods ;;
+  cri-write) USE_SYSTEMD=1; CONFIG_RESTART=1; CRI_SERVICE=rw ;;
+  cri-metrics) USE_SYSTEMD=1; CONFIG_RESTART=1; CRI_SERVICE=ro; GATES=PodAndContainerStatsFromCRI=true ;;
+  registry) USE_SYSTEMD=1; KUBELET_ROOT_LINK=1 ;;
+  phase2|restart|runtime-outage) USE_SYSTEMD=1 ;;
+esac
 [ -x "$RK" ] && [ -s "$FOCUS_FILE" ] && [ -n "$OUT" ] || { echo "need --rustkube <bin> --focus-file <file> --out <dir>"; exit 2; }
 [[ "$PROCS" =~ ^[1-9][0-9]?$ ]] || { echo "bad --procs"; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "needs root"; exit 2; }
@@ -63,25 +80,40 @@ if [ "$USE_SYSTEMD" = 1 ]; then
   POD_RESOURCES_SRC=/var/lib/rustkube-agent/kubelet/pod-resources
   PODS_SRC=/var/lib/rustkube-agent/kubelet/pods
 fi
-mkdir -p /var/lib/kubelet "$POD_RESOURCES_SRC" "$PODS_SRC"
-chmod 0755 /var/lib/kubelet "$PODS_SRC"
-rm -f /var/lib/kubelet/pod-resources /var/lib/kubelet/pods 2>/dev/null || true
-if [ ! -e /var/lib/kubelet/pod-resources ]; then
-  ln -s "$POD_RESOURCES_SRC" /var/lib/kubelet/pod-resources
-fi
-if [ ! -e /var/lib/kubelet/pods ]; then
-  ln -s "$PODS_SRC" /var/lib/kubelet/pods
+if [ "$KUBELET_ROOT_LINK" = 1 ]; then
+  # Specs that write into the kubelet root itself (config.json, image_manager, cpu_manager_state).
+  mkdir -p "$POD_RESOURCES_SRC" "$PODS_SRC"
+  chmod 0755 "$PODS_SRC"
+  if [ -d /var/lib/kubelet ] && [ ! -L /var/lib/kubelet ]; then
+    rm -f /var/lib/kubelet/pod-resources /var/lib/kubelet/pods
+    rmdir /var/lib/kubelet || { echo "/var/lib/kubelet is not empty: run on a fresh host"; exit 4; }
+  fi
+  ln -sfn /var/lib/rustkube-agent/kubelet /var/lib/kubelet
+else
+  mkdir -p /var/lib/kubelet "$POD_RESOURCES_SRC" "$PODS_SRC"
+  chmod 0755 /var/lib/kubelet "$PODS_SRC"
+  rm -f /var/lib/kubelet/pod-resources /var/lib/kubelet/pods 2>/dev/null || true
+  if [ ! -e /var/lib/kubelet/pod-resources ]; then
+    ln -s "$POD_RESOURCES_SRC" /var/lib/kubelet/pod-resources
+  fi
+  if [ ! -e /var/lib/kubelet/pods ]; then
+    ln -s "$PODS_SRC" /var/lib/kubelet/pods
+  fi
 fi
 
 # The suite's own API server runs without it (upstream test/e2e_node/services/apiserver.go), so no
 # spec expects a kube-api-access-* volume in its pods; the Summary API spec fails on one.
 API_ARGS=(--disable-admission-plugins=ServiceAccount)
+# Nor does it run any pod of its own, which the isolated specs count on ("no pods running on this
+# node"); CoreDNS could not start here anyway without a mounted token.
+case "$TIER" in ""|default|slow|features|zones|disruptive|iscsi|all|serial|phase2) ;; *) API_ARGS+=(--no-coredns) ;; esac
 
 SRV=""
 # Upstream's default CRI endpoint: the suite dials it to watch container removal.
 CRI_SOCKET=/run/containerd/containerd.sock
 RT_UNIT_FILE=/run/systemd/system/rustkube-agent-rt.service
 UNIT_FILE=/run/systemd/system/kubelet-rustkube.service
+CRI_UNIT_FILE=/run/systemd/system/rustkube-cri.service
 if [ "$USE_SYSTEMD" = 1 ]; then
   # Phase 2 (--systemd): separate the control plane (`rustkube server --disable-agent`),
   # the persistent container runtime (`rustkube-agent-rt.service`), and the kubelet
@@ -98,10 +130,11 @@ if [ "$USE_SYSTEMD" = 1 ]; then
 
   cleanup() {
     systemctl stop kubelet-rustkube 2>/dev/null || true
+    systemctl stop rustkube-cri 2>/dev/null || true
     systemctl stop rustkube-agent-rt 2>/dev/null || true
-    rm -f "$UNIT_FILE" "$RT_UNIT_FILE"
+    rm -f "$UNIT_FILE" "$CRI_UNIT_FILE" "$RT_UNIT_FILE"
     systemctl daemon-reload 2>/dev/null || true
-    systemctl reset-failed kubelet-rustkube rustkube-agent-rt 2>/dev/null || true
+    systemctl reset-failed kubelet-rustkube rustkube-cri rustkube-agent-rt 2>/dev/null || true
     if [ -n "$SRV" ]; then
       kill -TERM "$SRV" 2>/dev/null || true
       wait "$SRV" 2>/dev/null || true
@@ -156,9 +189,29 @@ if [ "$USE_SYSTEMD" = 1 ]; then
     echo "StandardOutput=append:$OUT/rt.stdout"
     echo "StandardError=append:$OUT/rt.log"
     echo "ExecStartPre=/bin/mkdir -p -m 0700 /run/rustkube"
-    echo "ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/rustkube /var/log/pods /var/lib/rustkube-agent/kubelet/pods"
-    printf 'ExecStart="%s" "__anchor" "--socket" "rustkube-agent-rt" "--" "%s" "__rt" "--anchor" "rustkube-agent-rt" "--run-dir" "/run/rustkube" "--launch" "%s" "--log-root" "/var/log/pods" "--volume-root" "/var/lib/rustkube-agent/kubelet/pods" "--cgroup-parent" "/sys/fs/cgroup/rustkube"\n' "$RK" "$RK" "$RK"
+    echo "ExecStartPre=/bin/mkdir -p $CGROUP /var/log/pods /var/lib/rustkube-agent/kubelet/pods"
+    printf 'ExecStart="%s" "__anchor" "--socket" "rustkube-agent-rt" "--" "%s" "__rt" "--anchor" "rustkube-agent-rt" "--run-dir" "/run/rustkube" "--launch" "%s" "--log-root" "/var/log/pods" "--volume-root" "/var/lib/rustkube-agent/kubelet/pods" "--cgroup-parent" "%s"\n' "$RK" "$RK" "$RK" "$CGROUP"
   } > "$RT_UNIT_FILE"
+
+  if [ -n "$CRI_SERVICE" ]; then
+    CRI_ARGS=(agent cri-service --cri-socket "$CRI_SOCKET" --data-dir /var/lib/rustkube-agent
+      --runtime-socket /run/rustkube/rt.sock --cgroup-parent "$CGROUP")
+    if [ "$CRI_SERVICE" = rw ]; then CRI_ARGS+=(--cri-socket-rw); fi
+    {
+      echo "[Unit]"
+      echo "Description=RustKube node e2e CRI socket (rustkube agent cri-service)"
+      echo "PartOf=rustkube-agent-rt.service"
+      echo "After=rustkube-agent-rt.service"
+      echo "[Service]"
+      echo "Type=simple"
+      echo "ExecStartPre=/bin/mkdir -p ${CRI_SOCKET%/*}"
+      echo "StandardOutput=append:$OUT/cri.log"
+      echo "StandardError=append:$OUT/cri.log"
+      printf 'ExecStart="%s"' "$RK"
+      printf ' "%s"' "${CRI_ARGS[@]}"
+      printf '\n'
+    } > "$CRI_UNIT_FILE"
+  fi
 
   AGENT_ARGS=(
     agent
@@ -169,14 +222,23 @@ if [ "$USE_SYSTEMD" = 1 ]; then
     --node-ip "$NODE_IP"
     --data-dir /var/lib/rustkube-agent
     --runtime-socket /run/rustkube/rt.sock
-    --cgroup-parent /sys/fs/cgroup/rustkube
+    --cgroup-parent "$CGROUP"
     --kubelet-port 10250
     --healthz-port 10248
     --read-only-port 10255
     --log-root /var/log/pods
     --pod-manifest-path "$MANIFEST_DIR"
-    --expose-cri-socket "$CRI_SOCKET"
   )
+  if [ -z "$CRI_SERVICE" ]; then AGENT_ARGS+=(--expose-cri-socket "$CRI_SOCKET"); fi
+  if [ -n "$GATES" ]; then
+    AGENT_ARGS+=(--cri-stats-endpoint "$CRI_SOCKET")
+    EXTRA_SUITE_FLAGS+=(--feature-gates="$GATES")
+  fi
+  if [ "$CONFIG_RESTART" = 1 ]; then
+    # The suite rewrites this file, next to its own binary, before it restarts the kubelet.
+    printf '%s\n' 'apiVersion: kubelet.config.k8s.io/v1beta1' 'kind: KubeletConfiguration' > "$T/kubelet-config"
+    AGENT_ARGS+=(--kubelet-config "$T/kubelet-config")
+  fi
   {
     echo "[Unit]"
     echo "Description=RustKube node e2e kubelet (rustkube agent)"
@@ -204,6 +266,14 @@ if [ "$USE_SYSTEMD" = 1 ]; then
     sleep 0.25
   done
   [ -S /run/rustkube/rt.sock ] || { tail -50 "$OUT/rt.log"; echo "rustkube-agent-rt never created /run/rustkube/rt.sock"; exit 4; }
+  # The suite finds the runtime's unit through its PID (upstream: containerd.pid, no newline).
+  printf '%s' "$(systemctl show -p MainPID --value rustkube-agent-rt)" > "$W/runtime.pid"
+  EXTRA_SUITE_FLAGS+=(--container-runtime-pid-file="$W/runtime.pid")
+  if [ -n "$CRI_SERVICE" ]; then
+    systemctl start rustkube-cri
+    for _ in $(seq 1 80); do [ -S "$CRI_SOCKET" ] && break; sleep 0.25; done
+    [ -S "$CRI_SOCKET" ] || { tail -50 "$OUT/cri.log"; echo "rustkube-cri never created $CRI_SOCKET"; exit 4; }
+  fi
 
   systemctl start kubelet-rustkube
   for _ in $(seq 1 240); do
@@ -236,6 +306,13 @@ fi
 k -n kube-system create serviceaccount node-e2e >/dev/null
 k create clusterrolebinding node-e2e --clusterrole=cluster-admin --serviceaccount=kube-system:node-e2e >/dev/null
 TOKEN=$(k -n kube-system create token node-e2e --duration=6h)
+if needs_sriovdp_image; then
+  # Only a pod pulls an image without a writable CRI socket. It is gone before the suite starts.
+  k run sriovdp-image --image="$SRIOVDP_IMAGE" --restart=Never --command -- /bin/true >/dev/null
+  k wait pod/sriovdp-image --for=jsonpath='{.status.phase}'=Succeeded --timeout=300s >/dev/null \
+    || { k describe pod sriovdp-image; echo "cannot pull $SRIOVDP_IMAGE"; exit 4; }
+  k delete pod sriovdp-image --wait --timeout=120s >/dev/null
+fi
 # What the suite's SynchronizedBeforeSuite needs before any spec: /configz through the node proxy.
 configz_ok=0
 for _ in $(seq 1 120); do
@@ -250,7 +327,6 @@ CLUSTER_DOMAIN=""
 if [ -s "$OUT/configz.json" ]; then
   CLUSTER_DOMAIN=$(python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); print((d.get("kubeletconfig") or {}).get("clusterDomain") or "")' "$OUT/configz.json" 2>/dev/null || true)
 fi
-EXTRA_SUITE_FLAGS=()
 if [ -n "$CLUSTER_DOMAIN" ]; then
   EXTRA_SUITE_FLAGS+=(--dns-domain="$CLUSTER_DOMAIN")
 fi

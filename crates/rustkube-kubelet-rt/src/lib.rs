@@ -98,15 +98,19 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 pub mod composefs;
+mod device_nodes;
 mod home_env;
 #[cfg(test)]
 mod legacy_log_symlink_tests;
 mod pod_memory;
 #[cfg(test)]
 mod rro_tests;
+mod sandbox_labels;
 mod stops;
 pub mod sysctl;
 pub use composefs::RootfsBackend;
+pub use device_nodes::device_specs;
+use device_nodes::{MADE_DEVICES_DIR, open_device_nodes};
 
 /// File inside `<state_dir>/containers/<id>/` recording the owning pod UID.
 pub const ROOTFS_POD_MARKER: &str = "pod-uid";
@@ -2185,79 +2189,6 @@ fn legacy_staging_pass(
     }
 }
 
-/// F-300: the rt device mappings of `cfg.devices`, in order, each with no
-/// node named: rt resolves the kind and numbers from the `O_PATH` fd of its
-/// `host_path` ([`open_device_nodes`]), passed after the mount source fds.
-/// At most [`rustkube_rt::api::MAX_DEVICES`], each with a non-empty `rwm`
-/// subset (rt checks the paths and duplicates again).
-///
-/// # Errors
-/// [`ErrorKind::Invalid`] for too many devices, a relative container path or
-/// bad permissions.
-pub fn device_specs(cfg: &ContainerConfig) -> Result<Vec<rustkube_rt::api::DeviceSpec>> {
-    if cfg.devices.len() > rustkube_rt::api::MAX_DEVICES {
-        return Err(err(
-            ErrorKind::Invalid,
-            "devices",
-            &format!(
-                "{} device nodes, at most {}",
-                cfg.devices.len(),
-                rustkube_rt::api::MAX_DEVICES
-            ),
-        ));
-    }
-    cfg.devices
-        .iter()
-        .map(|d| {
-            let access = rustkube_rt::api::device_access_of(&d.permissions).ok_or_else(|| {
-                err(
-                    ErrorKind::Invalid,
-                    "devices",
-                    &format!("{}: permissions {:?}", d.container_path, d.permissions),
-                )
-            })?;
-            if !d.container_path.starts_with('/') {
-                return Err(err(
-                    ErrorKind::Invalid,
-                    "devices",
-                    &format!("container path {:?} is not absolute", d.container_path),
-                ));
-            }
-            Ok(rustkube_rt::api::DeviceSpec {
-                container_path: d.container_path.clone(),
-                access,
-                ..rustkube_rt::api::DeviceSpec::default()
-            })
-        })
-        .collect()
-}
-
-/// F-300: an `O_PATH` fd of each device's `host_path`, opened at create and
-/// passed at once (nothing holds them afterwards; rt keeps its own until
-/// start). rt refuses a fd that is not a device node.
-///
-/// # Errors
-/// [`ErrorKind::Runtime`] when a node cannot be opened.
-fn open_device_nodes(devices: &[DeviceMapping]) -> Result<Vec<OwnedFd>> {
-    devices
-        .iter()
-        .map(|d| {
-            rustix::fs::open(
-                d.host_path.as_str(),
-                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|e| {
-                err(
-                    ErrorKind::Runtime,
-                    "open device node",
-                    &format!("{}: {e}", d.host_path),
-                )
-            })
-        })
-        .collect()
-}
-
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
 /// (`rootfs` is filled in once the overlay is mounted).
 ///
@@ -2362,6 +2293,8 @@ fn container_spec_inner(cfg: &ContainerConfig, open_mounts: bool) -> Result<Cont
         apparmor_profile,
         devices: device_specs(cfg)?,
         stop_signal: rustkube_rt::api::canonical_stop_signal(cfg.stop_signal).map(i32::from),
+        single_process_oom_kill: cfg.single_process_oom_kill,
+        cpuset_cpus: cfg.cpuset_cpus.clone(),
         oom_score_adj: rustkube_rt::api::canonical_oom_score_adj(cfg.oom_score_adj),
     })
 }
@@ -2983,13 +2916,20 @@ impl Inner {
         info
     }
 
-    /// Runs `f` on a pooled connection with receive timeout `timeout`.
+    /// Runs `f` on a pooled connection with receive timeout `timeout`. `f`
+    /// may not run twice, so a connection the runtime dropped while it was
+    /// idle is replaced before it is used.
     fn call<T>(
         &self,
         timeout: Duration,
         f: impl FnOnce(&mut Client) -> io::Result<T>,
     ) -> io::Result<T> {
-        let pooled = lock(&self.pool).pop();
+        let pooled = {
+            let mut pool = lock(&self.pool);
+            // All of them died with one runtime.
+            pool.retain(Client::is_idle_and_open);
+            pool.pop()
+        };
         let mut client = match pooled {
             Some(c) => c,
             None => connect(&self.cfg.socket)?,
@@ -3730,8 +3670,11 @@ impl Inner {
         }
         spec.mounts = mount_specs;
         // F-300: one node fd per device, after the mount source fds.
-        let device_fds = open_device_nodes(devices)?;
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
+        let made = self.container_dir(&id).join(MADE_DEVICES_DIR);
+        let device_fds = open_device_nodes(devices, &made).inspect_err(|_e| {
+            self.release_rootfs(&id).ok();
+        })?;
         home_env::apply_default_home(&mut spec);
         let borrowed: Vec<BorrowedFd<'_>> = mount_fds
             .iter()
@@ -4369,6 +4312,7 @@ impl PodRuntime for RtPodRuntime {
         // dispatch is actually implemented in `rustkube-rt`.
         let spec = sandbox_spec(cfg)?;
         let handler = cfg.runtime_handler.clone();
+        let labels = cfg.labels.clone();
         let sysctls = sysctl::plan(&cfg.sysctls, cfg.host_network, cfg.host_ipc)?;
         let user_namespace = spec.user_ns.is_some();
         let modes = namespace_modes(&spec);
@@ -4379,6 +4323,7 @@ impl PodRuntime for RtPodRuntime {
             } else {
                 i.write_sandbox_pod_network(&uid)?;
             }
+            i.write_sandbox_labels(&uid, &labels)?;
             if !sysctls.is_empty() {
                 i.write_sandbox_sysctls_pending(&uid)?;
             }
@@ -4555,6 +4500,17 @@ impl PodRuntime for RtPodRuntime {
             .await
             .map(Some)
             .map_err(|e| rt_err("pod sandbox meta", &io::Error::other(e)))
+    }
+
+    async fn sandbox_labels(
+        &self,
+        pod: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        let uid = pod_uid(pod).ok()?;
+        self.blocking(move |i| Ok(i.read_sandbox_labels(&uid)))
+            .await
+            .ok()
+            .flatten()
     }
 
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
@@ -4747,6 +4703,26 @@ impl PodRuntime for RtPodRuntime {
                 )
             })
             .map_err(|e| rt_err("update container resources", &e))
+        })
+        .await
+    }
+
+    async fn cpuset_support(&self) -> Option<bool> {
+        self.blocking(|i| {
+            Ok(connect(&i.cfg.socket)
+                .and_then(|mut c| c.cpuset_support())
+                .ok())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn set_container_cpuset(&self, id: &str, cpus: &str) -> Result<()> {
+        let (id, cpus) = (cid(id)?, cpus.to_owned());
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| c.set_container_cpuset(id, &cpus))
+                .map_err(|e| rt_err("set container cpuset", &e))
         })
         .await
     }
@@ -5431,6 +5407,7 @@ mod tests {
             host_path: "/dev/null".to_owned(),
             container_path: c.to_owned(),
             permissions: p.to_owned(),
+            node: None,
         };
         let mut cfg = container_cfg();
         assert!(container_spec(&cfg).expect("spec").devices.is_empty());
@@ -5483,12 +5460,18 @@ mod tests {
             );
         }
         // One fd per node, opened O_PATH at create; a missing node fails.
-        let fds = open_device_nodes(&[dev("/dev/a", "r"), dev("/dev/b", "r")]).expect("open");
+        let fds = open_device_nodes(
+            &[dev("/dev/a", "r"), dev("/dev/b", "r")],
+            &std::env::temp_dir(),
+        )
+        .expect("open");
         assert_eq!(fds.len(), 2);
         let mut missing = dev("/dev/a", "r");
         missing.host_path = "/nonexistent/rk-device".to_owned();
         assert_eq!(
-            open_device_nodes(&[missing]).expect_err("missing").kind(),
+            open_device_nodes(&[missing], &std::env::temp_dir())
+                .expect_err("missing")
+                .kind(),
             ErrorKind::Runtime
         );
     }

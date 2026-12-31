@@ -19,6 +19,7 @@ sys.path.insert(0, HERE)
 
 import classify  # noqa: E402
 import plan  # noqa: E402
+import require_pass  # noqa: E402
 
 LIST = os.path.join(HERE, "node-conformance-v1.38.0.tsv")
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-node.yml")
@@ -132,6 +133,59 @@ class ListTest(unittest.TestCase):
         # Specs that write over CRI while the kubelet is down stay out.
         self.assertFalse(any({"cri", "kubelet-restart"} <= set(needs_by_name[x]) for x in p2_names))
 
+    def test_isolated_cases(self):
+        rows = plan.read_list(LIST)
+        covered = {n for tier in ("all", "serial", "phase2")
+                   for s in plan.build_plan(rows, tier, 5)["shards"] for n in s["names"]}
+        gaps = set(dict(rows)) - covered
+        self.assertEqual(len(gaps), 30)
+        for tier, count in (("config", 3), ("restart", 3), ("oom", 5), ("tls", 2), ("noswap", 5),
+                            ("cri-write", 6), ("cpu", 2), ("sriov", 1), ("cri-metrics", 1),
+                            ("registry", 1), ("runtime-outage", 1)):
+            shards = plan.build_plan(rows, tier, 1)["shards"]
+            self.assertEqual(len(shards), count)
+            for shard in shards:
+                self.assertEqual(shard["count"], 1)
+                name, = shard["names"]
+                gaps.remove(name)
+                self.assertEqual([n for n, _ in rows if matches(shard["focus"], n)], [name])
+            with self.assertRaises(ValueError):
+                plan.build_plan(rows, tier, 1, registered=set())
+            with self.assertRaises(ValueError):
+                plan.build_plan(rows, tier, 1, limit=1)
+        # Together the tiers leave no [NodeConformance] case out.
+        self.assertEqual(gaps, set())
+
+    def test_only_the_sriov_case_loads_the_device_plugin_image(self):
+        rows = plan.read_list(LIST)
+        loads = []
+        for tier in ("cpu", "sriov"):
+            for shard in plan.build_plan(rows, tier, 1)["shards"]:
+                r = subprocess.run(["bash", "-c", '. "$1"; FOCUS=$2; needs_sriovdp_image', "sh",
+                                    os.path.join(HERE, "common.sh"), shard["focus"]], check=False)
+                loads.append((tier, r.returncode))
+        self.assertEqual(loads, [("cpu", 1), ("cpu", 1), ("sriov", 0)])
+
+    def test_require_pass_checks_each_side(self):
+        selection = {"selected": 1, "shards": [{"id": "s00", "names": ["case"]}]}
+        with tempfile.TemporaryDirectory() as d:
+            roots = [pathlib.Path(d) / side for side in ("rk", "up")]
+            for root in roots:
+                shard = root / "s00"
+                shard.mkdir(parents=True)
+                (shard / "ginkgo.log").write_text("EXIT=0\n")
+                junit = shard / "junit_01.xml"
+                for state in ("", "<skipped/>", "<failure/>", "<error/>"):
+                    if state:
+                        junit.write_text(f'<testsuite><testcase name="[It] case">{state}</testcase></testsuite>')
+                    with self.assertRaises(ValueError):
+                        require_pass.require_pass(selection, roots)
+                junit.write_text('<testsuite><testcase name="[It] case"/></testsuite>')
+            require_pass.require_pass(selection, roots)
+            (roots[0] / "s00" / "ginkgo.log").write_text("EXIT=1\n")
+            with self.assertRaises(ValueError):
+                require_pass.require_pass(selection, roots)
+
     def test_ordered_containers_stay_in_one_shard(self):
         d = plan.build_plan(plan.read_list(LIST), "default", 3)
         shards = {}
@@ -219,8 +273,13 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(pin, wf)
         with open(os.path.join(HERE, "common.sh")) as f:
             self.assertIn(pin, f.read())
-        self.assertIn("options: [default, slow, all, serial, phase2]", wf)
-        self.assertIn('if [ "$TIER" = "serial" ] || [ "$TIER" = "phase2" ]; then procs=1; fi', wf)
+        # Every tier can be dispatched, and the isolated ones are treated as such.
+        options, = re.findall(r"options: \[(default, .*)\]", wf)
+        self.assertEqual(set(options.split(", ")),
+                         {"default", "slow", "all", "serial", "phase2", *plan.ISOLATED})
+        self.assertIn("serial|phase2) procs=1 ;;", wf)
+        isolated, = re.findall(r"([a-z0-9|-]+)\) procs=1 isolated=true ;;", wf)
+        self.assertEqual(set(isolated.split("|")), set(plan.ISOLATED))
 
     def test_every_schedule_picks_a_tier_and_compares_with_upstream(self):
         with open(WORKFLOW) as f:
@@ -230,7 +289,7 @@ class WorkflowTest(unittest.TestCase):
         self.assertEqual(sorted(crons), sorted(tiers))
         self.assertEqual(sorted(tiers.values()), ["all", "phase2", "serial"])
         # `inputs` is empty in a scheduled run.
-        self.assertIn("(github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap)", wf)
+        self.assertIn("(github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap ||", wf)
         self.assertIn("(github.event_name == 'schedule' || inputs.fail_on_gap) && '--fail-on-gap'", wf)
         self.assertNotIn("inputs.tier ==", wf)
 
@@ -368,15 +427,18 @@ class WorkflowTest(unittest.TestCase):
             os.chmod(fake_sc, 0o755)
             unit_a = os.path.join(d, "rustkube-agent-rt.service")
             unit_b = os.path.join(d, "kubelet-rustkube.service")
+            unit_c = os.path.join(d, "rustkube-cri.service")
             script = (
                 "set -euo pipefail\n"
                 f'PATH="{fake_bin}:$PATH"\n'
                 'SRV=""\n'
                 f'RT_UNIT_FILE="{unit_a}"\n'
                 f'UNIT_FILE="{unit_b}"\n'
+                f'CRI_UNIT_FILE="{unit_c}"\n'
                 f"{m.group(1)}\n"
                 'echo "[Unit]" > "$RT_UNIT_FILE"\n'
                 'echo "[Unit]" > "$UNIT_FILE"\n'
+                'echo "[Unit]" > "$CRI_UNIT_FILE"\n'
                 "systemctl daemon-reload\n"
                 "systemctl start rustkube-agent-rt\n"
             )
@@ -384,6 +446,7 @@ class WorkflowTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, "failed start must abort under set -e")
             self.assertFalse(os.path.exists(unit_a), "RT_UNIT_FILE leaked after failure")
             self.assertFalse(os.path.exists(unit_b), "UNIT_FILE leaked after failure")
+            self.assertFalse(os.path.exists(unit_c), "CRI_UNIT_FILE leaked after failure")
             with open(log_file) as f:
                 calls = f.read().splitlines()
             self.assertIn("stop kubelet-rustkube", calls)

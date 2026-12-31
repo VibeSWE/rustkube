@@ -1271,6 +1271,29 @@ impl ImageStore {
         }))
     }
 
+    /// Every image recorded in the store, by reading only the manifest
+    /// records: blobs and layers are not verified ([`Self::load_image`] does
+    /// that before an image is used). Unreadable and pre-R8 records are
+    /// skipped, since they never load either.
+    ///
+    /// # Errors
+    /// The manifests directory cannot be read.
+    pub fn list_records(&self) -> Result<Vec<StoredManifestRecord>> {
+        let dir = self.root.join("manifests");
+        let entries = fs::read_dir(&dir)
+            .map_err(|err| Error::io(format!("read manifests dir {}", dir.display()), err))?;
+        let mut out: Vec<StoredManifestRecord> = entries
+            .filter_map(std::result::Result::ok)
+            .map(|ent| ent.path())
+            .filter(|path| path.extension().is_some_and(|e| e == "json"))
+            .filter_map(|path| fs::read(path).ok())
+            .filter_map(|raw| serde_json::from_slice(&raw).ok())
+            .filter(|r: &StoredManifestRecord| r.record_version >= MANIFEST_RECORD_VERSION)
+            .collect();
+        out.sort_by(|a, b| a.reference.cmp(&b.reference));
+        Ok(out)
+    }
+
     /// Atomically writes a [`StoredManifestRecord`] to `manifests/<key-hash>.json`.
     pub fn write_manifest_record(
         &self,

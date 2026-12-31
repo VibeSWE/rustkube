@@ -1095,6 +1095,8 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
                 devices: t.devices,
                 stop_signal: t.stop_signal,
                 oom_score_adj: t.oom_score_adj,
+                single_process_oom_kill: t.single_process_oom_kill,
+                cpuset_cpus: t.cpuset_cpus,
                 ..api::SpecTail::default()
             }
         };
@@ -1206,6 +1208,8 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.devices = tail.devices;
             spec.stop_signal = tail.stop_signal;
             spec.oom_score_adj = tail.oom_score_adj;
+            spec.single_process_oom_kill = tail.single_process_oom_kill;
+            spec.cpuset_cpus = tail.cpuset_cpus;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -2863,6 +2867,8 @@ mod tests {
         vec![
             (|_: &mut ContainerSpec| {}) as fn(&mut ContainerSpec),
             |s| s.cpu_shares = 512,
+            |s| s.single_process_oom_kill = true,
+            |s| s.cpuset_cpus = "1-2".into(),
             |s| s.tty = true,
             |s| s.pid_target = Some(ContainerId::new("t").unwrap()),
             |s| s.apparmor_profile = Some("deny-write".into()),

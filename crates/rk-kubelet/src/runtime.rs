@@ -56,6 +56,11 @@ pub struct SandboxConfig {
     pub name: String,
     /// Pod namespace.
     pub namespace: String,
+    /// The pod's own labels when the sandbox was created (CRI
+    /// `PodSandboxConfig.labels`). A backend records them so CRI clients can
+    /// still select the sandbox while no kubelet runs
+    /// ([`PodRuntime::sandbox_labels`]).
+    pub labels: std::collections::BTreeMap<String, String>,
     /// UTS hostname.
     pub hostname: String,
     /// `spec.hostNetwork`: the sandbox joins the host network namespace.
@@ -380,6 +385,20 @@ pub struct DeviceMapping {
     pub container_path: String,
     /// Device-cgroup access, a non-empty subset of `rwm`.
     pub permissions: String,
+    /// The device itself, when known without `host_path` (a CDI device node
+    /// with `type`, `major` and `minor`): the host path need not exist.
+    pub node: Option<DeviceNode>,
+}
+
+/// A device by its numbers.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceNode {
+    /// Block (otherwise character) device.
+    pub block: bool,
+    /// Major number.
+    pub major: u32,
+    /// Minor number.
+    pub minor: u32,
 }
 
 /// One bind mount into a container.
@@ -2048,6 +2067,11 @@ pub struct ContainerConfig {
     pub stop_signal: Option<i32>,
     /// Linux `oom_score_adj` (`-1000..=1000`, upstream `qos.GetContainerOOMScoreAdjust`).
     pub oom_score_adj: Option<i32>,
+    /// Keep other processes alive on a cgroup OOM.
+    pub single_process_oom_kill: bool,
+    /// CPUs this container may run on, in the kernel's list format (`0,2-3`;
+    /// empty: every CPU). Set by the static CPU manager only.
+    pub cpuset_cpus: String,
 }
 
 /// `ExecSync` result.
@@ -2286,6 +2310,24 @@ pub trait PodRuntime: Send + Sync + 'static {
             "runtime does not support in-place resource updates",
         )))
     }
+    /// Whether [`ContainerConfig::cpuset_cpus`] and
+    /// [`Self::set_container_cpuset`] work right now (`None`: undecided).
+    fn cpuset_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        core::future::ready(Some(false))
+    }
+    /// Pins the **running** container `id` to `cpus` (kernel list format).
+    /// Idempotent; touches nothing but that container's own cgroup.
+    fn set_container_cpuset(
+        &self,
+        id: &str,
+        cpus: &str,
+    ) -> impl Future<Output = Result<()>> + Send {
+        let _ = (id, cpus);
+        core::future::ready(Err(err(
+            ErrorKind::Runtime,
+            "runtime does not support cpusets",
+        )))
+    }
     /// Rewrites the parent cgroup limits (`pod-<uid>`) of a pod sandbox for
     /// pod-level `spec.resources` (KEP-2837 / KEP-1287).
     fn update_pod_resources(
@@ -2496,6 +2538,15 @@ pub trait PodRuntime: Send + Sync + 'static {
     ) -> impl Future<Output = Result<Option<Vec<String>>>> + Send {
         core::future::ready(Ok(None))
     }
+    /// The pod labels recorded when `pod_uid`'s sandbox was created
+    /// ([`SandboxConfig::labels`]). `None` = none were recorded: an older
+    /// sandbox, or a backend that does not keep them.
+    fn sandbox_labels(
+        &self,
+        _pod_uid: &str,
+    ) -> impl Future<Output = Option<std::collections::BTreeMap<String, String>>> + Send {
+        core::future::ready(None)
+    }
     /// On-host network namespace mode of `pod_uid`'s sandbox, surviving a
     /// kubelet restart AND the runtime's death.
     ///
@@ -2571,6 +2622,33 @@ pub trait ImageService: Send + Sync + 'static {
         let _ = in_use;
         core::future::ready(Ok(0))
     }
+    /// Reclaims those of `images` ([`ListedImage::image`]) that `in_use` does
+    /// not name; every other image stays. Returns the number removed.
+    /// Default: no-op (`Ok(0)`).
+    fn reclaim_images(
+        &self,
+        images: &std::collections::HashSet<String>,
+        in_use: &std::collections::HashSet<String>,
+    ) -> impl Future<Output = Result<usize>> + Send {
+        let _ = (images, in_use);
+        core::future::ready(Ok(0))
+    }
+    /// Every image present locally. Default: unsupported.
+    fn list_images(&self) -> impl Future<Output = Result<Vec<ListedImage>>> + Send {
+        core::future::ready(Err(err(
+            ErrorKind::Unsupported,
+            "this image service cannot list its images",
+        )))
+    }
+}
+
+/// One locally present image ([`ImageService::list_images`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListedImage {
+    /// Canonical reference.
+    pub image: String,
+    /// `<repository>@<manifest digest>`, like [`ImageRef::image_id`].
+    pub image_id: String,
 }
 
 /// Pod IP assignment.

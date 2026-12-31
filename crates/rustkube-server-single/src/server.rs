@@ -358,7 +358,7 @@ fn build_rt_volume_manager_synced<S>(
     config: &ServerConfig,
     local: &LocalCsi,
     loopback: AuditingLoopback<S>,
-) -> Result<(HostVolumeManager, Option<rk_csi_node::DraPluginRegistry>), ServerError>
+) -> Result<(HostVolumeManager, Option<crate::csi::NodePlugins>), ServerError>
 where
     S: KvStore + 'static,
     S::Watch: 'static,
@@ -366,7 +366,7 @@ where
     let kcfg = build_kubelet_config(config, None, 0);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true)
         .with_volume_plugin_dir(&kcfg.volume_plugin_dir);
-    let (host, dra) = crate::csi::node_kubelet_csi_host_synced_with_dra(
+    let (host, dra) = crate::csi::node_kubelet_csi_host_synced_with_plugins(
         local,
         &kcfg.root_dir,
         &config.data_dir,
@@ -5470,10 +5470,9 @@ where
             })
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
     );
-    let (volumes, dra_plugins) =
-        build_rt_volume_manager_synced(config, local_csi, loopback.clone())?;
+    let (volumes, plugins) = build_rt_volume_manager_synced(config, local_csi, loopback.clone())?;
     let volumes = Arc::new(volumes);
-    kcfg.dra_plugins = dra_plugins;
+    crate::csi::install_plugins(plugins, &mut kcfg);
     // `--cni-conf-dir`, or the server-written default (`crate::default_cni`)
     // over the Node's claimed podCIDR. Offloaded via `spawn_blocking` because
     // default CNI writes `fsync` and `pod_masq`/`forward_accept` invoke
@@ -5927,10 +5926,10 @@ where
                     })
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
-            let (volumes, dra_plugins) =
+            let (volumes, plugins) =
                 build_rt_volume_manager_synced(config, local_csi, loopback.clone())?;
             let volumes = Arc::new(volumes);
-            kcfg.dra_plugins = dra_plugins;
+            crate::csi::install_plugins(plugins, &mut kcfg);
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
             let deps = Deps::<NodeKubeletEnv<S::RuntimeClient>> {
                 client: Arc::new(S::wrap_runtime_client(loopback)),

@@ -44,6 +44,8 @@ pub mod audit_policy;
 pub mod authz;
 pub mod bootstrap;
 mod cadvisor_collect;
+#[cfg(feature = "cri")]
+mod cadvisor_cri;
 pub mod cli;
 mod component_metrics;
 pub mod config;
@@ -137,6 +139,8 @@ pub use audit::{
     AuditAccessReview, AuditCompletion, AuditDecision, AuditRecord, AuditSink, AuditingAuthorizer,
     AuditingLoopback,
 };
+#[cfg(feature = "cri")]
+pub use cadvisor_cri::{CriMetricsFetch, cri_cadvisor_source, runtime_cadvisor_families};
 #[cfg(feature = "cri")]
 pub use config::DEFAULT_CRI_STAGING_ROOT;
 pub use config::{

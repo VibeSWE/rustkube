@@ -1242,10 +1242,9 @@ impl Rt {
         n
     }
 
-    /// Removes `pod-<uid>` cgroups directly under `--cgroup-parent` that the journal
-    /// has no sandbox for (whatever runs in them is untracked: `cgroup.kill`), so a
-    /// crash between removing a sandbox dir and its pod cgroup never leaks the pod
-    /// cgroup. Returns how many were found.
+    /// Removes pod cgroups directly under `--cgroup-parent` that the journal has no
+    /// sandbox for (whatever runs in them is untracked: `cgroup.kill`): a crash after
+    /// removing a sandbox dir never leaks its pod cgroup. Returns how many were found.
     fn sweep_orphan_pod_cgroups(&mut self) -> u32 {
         if self.cfg.isolation != Isolation::Full {
             return 0;
@@ -1253,12 +1252,13 @@ impl Rt {
         let Ok(rd) = std::fs::read_dir(&self.cfg.cgroup_parent) else {
             return 0;
         };
+        let prefix = crate::ids::pod_prefix(&self.cfg.cgroup_parent);
         let orphans: Vec<(PodUid, PathBuf)> = rd
             .flatten()
             .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
             .filter_map(|e| {
                 let name = e.file_name();
-                let pod = PodUid::new(name.to_str()?.strip_prefix("pod-")?)?;
+                let pod = PodUid::new(name.to_str()?.strip_prefix(prefix)?)?;
                 let path = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, &pod).ok()?;
                 (path == e.path()).then_some((pod, path))
             })

@@ -399,6 +399,8 @@ pub fn launch_spec(
         sandbox: sandbox.filter(|_| full),
         cgroup: leaf.filter(|_| full),
         limits: LeafLimits {
+            single_process_oom_kill: spec.single_process_oom_kill,
+            cpuset_cpus: (!spec.cpuset_cpus.is_empty()).then(|| spec.cpuset_cpus.clone()),
             memory_max: spec.memory_max,
             pids_max: spec.pids_max,
             cpu_quota_us: spec.cpu_quota_us,

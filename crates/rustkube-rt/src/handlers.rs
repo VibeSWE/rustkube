@@ -888,14 +888,18 @@ impl Rt {
             } => {
                 let limits = crate::cgroup::LeafLimits {
                     memory_max,
-                    pids_max: 0,
                     cpu_quota_us,
                     cpu_period_us,
                     cpu_shares,
+                    ..Default::default()
                 };
                 let r = self
                     .update_container_resources(&id, &limits)
                     .map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            Request::SetContainerCpuset { id, cpus } => {
+                let r = self.set_container_cpuset(&id, &cpus).map(|()| Response::Ok);
                 self.reply_result(i, req_id, r);
             }
             Request::UpdatePodResources {
@@ -907,10 +911,10 @@ impl Rt {
             } => {
                 let limits = crate::cgroup::LeafLimits {
                     memory_max,
-                    pids_max: 0,
                     cpu_quota_us,
                     cpu_period_us,
                     cpu_shares,
+                    ..Default::default()
                 };
                 let r = self
                     .update_pod_resources(&pod_uid, &limits)
@@ -1457,24 +1461,7 @@ impl Rt {
         id: &ContainerId,
         limits: &crate::cgroup::LeafLimits,
     ) -> Result<(), ApiErr> {
-        let Some(rec) = self.journal.state().containers.get(id) else {
-            return Err(api_err(ErrorCode::NotFound, "no such container"));
-        };
-        let live = self
-            .live(id)
-            .filter(|l| l.phase != crate::supervise::Phase::Done);
-        let (ContainerState::Running, Some(live)) = (rec.state, live) else {
-            return Err(api_err(
-                ErrorCode::FailedPrecondition,
-                "container is not running",
-            ));
-        };
-        let Some(leaf) = live.leaf.clone() else {
-            return Err(api_err(
-                ErrorCode::Unsupported,
-                "container has no cgroup leaf (isolation none)",
-            ));
-        };
+        let leaf = self.running_leaf(id)?;
         // `cpu_shares == 0` (no CPU request) is the container leaf's best-effort
         // `MinShares` floor; any explicit shares fail closed without `+cpu`.
         let unset = crate::cgroup::UnsetShares::BestEffortFloor;
@@ -1493,6 +1480,45 @@ impl Rt {
             limits.cpu_period_us,
             limits.cpu_shares
         );
+        Ok(())
+    }
+
+    /// The recorded cgroup leaf of a container that is running and supervised
+    /// by this rt.
+    fn running_leaf(&self, id: &ContainerId) -> Result<std::path::PathBuf, ApiErr> {
+        let Some(rec) = self.journal.state().containers.get(id) else {
+            return Err(api_err(ErrorCode::NotFound, "no such container"));
+        };
+        let live = self
+            .live(id)
+            .filter(|l| l.phase != crate::supervise::Phase::Done);
+        let (ContainerState::Running, Some(live)) = (rec.state, live) else {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "container is not running",
+            ));
+        };
+        live.leaf.clone().ok_or_else(|| {
+            api_err(
+                ErrorCode::Unsupported,
+                "container has no cgroup leaf (isolation none)",
+            )
+        })
+    }
+
+    /// `SetContainerCpuset`: rewrites `cpuset.cpus` of a running container's
+    /// own leaf, with the same rules as [`Self::update_container_resources`].
+    fn set_container_cpuset(&self, id: &ContainerId, cpus: &str) -> Result<(), ApiErr> {
+        let leaf = self.running_leaf(id)?;
+        crate::cgroup::update_cpuset(&leaf, cpus).map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::InvalidInput => ErrorCode::InvalidArgument,
+                std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
+                _ => ErrorCode::Internal,
+            };
+            api_err(code, format!("set container cpuset: {e}"))
+        })?;
+        emit!("RK rt cpuset_updated id={id} cpus={cpus}");
         Ok(())
     }
 
@@ -1552,6 +1578,12 @@ impl Rt {
                 .is_ok()
         {
             bits |= api::CAP_DEVICE_MAPPINGS;
+        }
+        if self.cfg.isolation == Isolation::Full
+            && crate::cgroup::subtree_controllers(&self.cfg.cgroup_parent)
+                .is_ok_and(|c| crate::cgroup::has_controller(&c, "cpuset"))
+        {
+            bits |= api::CAP_CPUSET;
         }
         bits
     }

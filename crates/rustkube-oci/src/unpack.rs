@@ -71,8 +71,10 @@ const MAX_META_PAYLOAD_BYTES: u64 = 1024 * 1024;
 const MAX_GLOBAL_PAX_BYTES: usize = 1024 * 1024;
 /// Default maximum number of deferred directory metadata records per layer.
 pub const DEFAULT_MAX_DEFERRED_DIRS: usize = 65_536;
-/// Default maximum uncompressed layer bytes (4 GiB) to defend against zip/gzip bombs.
-pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Default maximum uncompressed layer bytes to defend against zip/gzip bombs:
+/// one layer may use the whole image's budget. ML images have layers over
+/// 4 GiB (`e2e-test-images/node-perf/pytorch-wide-deep`).
+pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = DEFAULT_MAX_IMAGE_UNPACKED_BYTES;
 /// Default maximum total uncompressed bytes summed across all layers of a single image (16 GiB).
 pub const DEFAULT_MAX_IMAGE_UNPACKED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Largest zstd window (back-reference buffer) a layer frame may declare: 100 MiB.
