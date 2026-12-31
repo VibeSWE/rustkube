@@ -1045,6 +1045,63 @@ class ReplicationTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 latency.summary(invalid)
 
+    def test_peer_disks_reserve_holes_without_mutating_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = pathlib.Path(tmp, "source")
+            with src.open("wb") as f:
+                f.seek(4 * 1024 * 1024 - 4)
+                f.write(b"data")
+            cmd = ["bash", os.path.join(HERE, "ceph-peer-disks.sh"), src, src]
+            subprocess.run(cmd, cwd=tmp, check=True)
+            for name in ("osd.raw", "mon.raw"):
+                image = pathlib.Path(tmp, name)
+                self.assertGreaterEqual(image.stat().st_blocks * 512, src.stat().st_size)
+                self.assertEqual(image.read_bytes(), src.read_bytes())
+                self.assertFalse(image.samefile(src))
+            self.assertNotEqual(subprocess.run(cmd, cwd=tmp).returncode, 0)
+
+    def test_peer_raw_allocation_flushes_and_defaults_to_sparse(self):
+        script = os.path.join(HERE, "ceph-peer-disks.sh")
+        for mode, expected in (("", "sparse,fsync"), ("initialized", "fsync"),
+                               ("sparse", "sparse,fsync"), ("typo", None)):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = pathlib.Path(tmp)
+                (root / "source").write_bytes(b"metadata")
+                for name, body in (("debugfs", "printf block"),
+                                   ("dd", 'cat >/dev/null; echo "$*" > calls; truncate -s 5G data.raw.partial')):
+                    fake = root / name
+                    fake.write_text("#!/bin/sh\n" + body + "\n")
+                    fake.chmod(0o700)
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"],
+                           RK_CEPH_LAB_ALLOCATION=mode)
+                result = subprocess.run(["bash", script, "--raw", "source", "source"],
+                                        cwd=tmp, env=env)
+                if expected is None:
+                    self.assertEqual(result.returncode, 2)
+                    self.assertFalse(list(root.glob("*.raw*")))
+                    continue
+                self.assertEqual(result.returncode, 0)
+                self.assertIn("conv=" + expected, (root / "calls").read_text().split())
+
+    def test_peer_raw_export_refuses_short_or_preexisting_data(self):
+        script = os.path.join(HERE, "ceph-peer-disks.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "source").write_bytes(b"metadata")
+            debugfs = root / "debugfs"
+            debugfs.write_text("#!/bin/sh\nprintf short")
+            debugfs.chmod(0o700)
+            env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"])
+            cmd = ["bash", script, "--raw", "source", "source"]
+            self.assertNotEqual(subprocess.run(cmd, cwd=tmp, env=env).returncode, 0)
+            self.assertFalse((root / "osd.raw").exists())
+            self.assertFalse((root / "data.raw").exists())
+            for partial in root.glob("*.partial"):
+                partial.unlink()
+            (root / "data.raw").symlink_to("source")
+            self.assertNotEqual(subprocess.run(cmd, cwd=tmp, env=env).returncode, 0)
+            self.assertEqual((root / "source").read_bytes(), b"metadata")
+
     def test_rejoin_mount_uses_only_the_returning_worker(self):
         script = os.path.join(HERE, "ceph-mount.sh")
         with tempfile.TemporaryDirectory() as tmp:
@@ -1079,11 +1136,75 @@ esac
                          ["--restore", "rkA"]):
                 self.assertEqual(subprocess.run(["bash", script, *args], env=env).returncode, 2)
 
+    def test_native_peer_console_and_machine(self):
+        script = os.path.join(HERE, "ceph-peer-run.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for f in ("osd.raw", "mon.raw", "kernel", "peer.gz"):
+                (root / f).write_bytes(b"fixture")
+            uname = root / "uname"
+            uname.write_text('#!/bin/sh\ncase "$1" in -s) echo "$TEST_OS";; -m) echo "$TEST_ARCH";; esac\n')
+            uname.chmod(0o700)
+            with (root / "data.raw").open("xb") as f:
+                f.truncate(5 * 1024**3)
+            for system, arch, console in (("Linux", "aarch64", "ttyAMA0"),
+                                          ("Linux", "x86_64", "ttyS0"),
+                                          ("Darwin", "arm64", "ttyAMA0")):
+                env = dict(os.environ, TEST_ARCH=arch, TEST_OS=system, PATH=tmp + os.pathsep + os.environ["PATH"],
+                           QEMU="/bin/echo", PEER_ID="0")
+                args = subprocess.check_output(["bash", script], cwd=tmp, env=env, text=True)
+                self.assertIn("console=" + console, args)
+                self.assertEqual("-machine virt,gic-version=3" in args, arch != "x86_64")
+                self.assertIn("-accel hvf" if system == "Darwin" else "-accel kvm", args)
+                backend = "threads" if system == "Darwin" else "native"
+                self.assertEqual(args.count("cache=directsync,aio=" + backend), 3)
+
+    def test_three_peer_disk_options(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(HERE, "ceph-peer-run.sh")
+            for f in ("osd.raw", "mon.raw", "kernel", "peer.gz"):
+                pathlib.Path(tmp, f).write_bytes(b"test")
+            for i in range(3):
+                env = dict(os.environ, PEER_ID=str(i), QEMU="/bin/echo")
+                args = subprocess.check_output(["bash", script], cwd=tmp, env=env, text=True)
+                self.assertEqual(args.count("cache=directsync,aio=native"), 2)
+                self.assertIn("-smp 3 ", args)
+                single = subprocess.check_output(["bash", script], cwd=tmp,
+                            env=dict(env, PEER_CPUS="1"), text=True)
+                self.assertIn("-smp 1 ", single)
+                self.assertEqual(single.count("cache=directsync,aio=native"), 2)
+                for invalid in ("0", "1,sockets=2"):
+                    self.assertEqual(subprocess.run(["bash", script], cwd=tmp,
+                                     env=dict(env, PEER_CPUS=invalid)).returncode, 2)
+                self.assertNotIn("no-flush", args)
+                for mode in ("unsafe", "writeback", "none,cache.no-flush=on"):
+                    self.assertNotEqual(subprocess.run(["bash", script], cwd=tmp,
+                                        env=dict(env, PEER_CACHE=mode)).returncode, 0)
+                baseline = subprocess.check_output(["bash", script], cwd=tmp,
+                            env=dict(env, PEER_CACHE="none"), text=True)
+                self.assertEqual(baseline.count("cache=none,aio=native"), 2)
+                self.assertIn("iothread=data,serial=rk-osd-" + str(i), args)
+                self.assertIn("iothread=monitor,serial=rk-mon-" + str(i), args)
+                self.assertIn("mac=52:54:00:de:ad:0" + str(i), args)
+            env["PEER_ID"] = "3"
+            self.assertNotEqual(subprocess.run(["bash", script], cwd=tmp, env=env).returncode, 0)
+            env["PEER_ID"] = "2"
+            data = pathlib.Path(tmp, "data.raw")
+            data.touch()
+            self.assertNotEqual(subprocess.run(["bash", script], cwd=tmp, env=env).returncode, 0)
+            with data.open("wb") as f:
+                f.truncate(5368709120)
+            args = subprocess.check_output(["bash", script], cwd=tmp, env=env, text=True)
+            self.assertEqual(args.count("cache=directsync,aio=native"), 3)
+            self.assertIn("drive=blue,iothread=blue,serial=rk-data-2", args)
+            self.assertLess(args.index("drive=mon,"), args.index("drive=blue,"))
+
     def test_lab_script_syntax(self):
-        for script in ["compute-guest.sh", "compute-rejoin.sh", "compute-pack.sh",
+        for script in ["compute-guest.sh", "compute-rejoin.sh", "compute-pack.sh", "physical-tunnel.sh",
                        "ceph-lab.sh", "ceph-mount.sh", "ceph-pods.sh", "ceph-reattach.sh",
-                       "ceph-recovery.sh", "ceph-restore-init.sh",
-                       "ceph-shared-dir.sh"]:
+                       "ceph-recovery.sh", "ceph-restore-init.sh", "ceph-peer-init.sh",
+                       "ceph-peer-disks.sh", "ceph-peer-links.sh", "ceph-peer-pack.sh",
+                       "ceph-peer-run.sh", "ceph-shared-dir.sh"]:
             subprocess.run(["bash", "-n", os.path.join(HERE, script)], check=True)
 
 
@@ -1267,6 +1388,69 @@ class WorkloadFailoverTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.workload.resources("rk2n-12345678-cp", workers_only=True)
 
+    def test_peer_boot_clock_uses_fastest_offset_and_handles_legacy_server(self):
+        init = pathlib.Path(HERE, "ceph-peer-init.sh").read_text()
+        snippet = init[init.index("sample=0"):init.index("osd_dir=")]
+        snippet = snippet.replace("/usr/bin/date", "guest_date").replace("/run/clock", "clock")
+        stub = """
+        set -eu
+        net=10.77.0 id=1
+        guest_date() {
+            if [ "$1" = -s ]; then echo "$2"; return; fi
+            head -1 times
+            sed -i '1d' times
+        }
+        nc() {
+            head -1 replies
+            sed -i '1d' replies
+        }
+        """
+        for replies, times, expected in (
+            ("200.1 3\n201.01 3\n202.1 3\n", "100\n101\n101\n101.02\n102\n103\n104\n", 204),
+            ("200.5\n", "100\n101\n102\n", 202),
+            ("200.5 99\n", "100\n101\n102\n", None),
+            ("invalid\n", "100\n101\n102\n", None),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                pathlib.Path(tmp, "times").write_text(times)
+                pathlib.Path(tmp, "replies").write_text(replies)
+                result = subprocess.run(["sh", "-c", stub + snippet], cwd=tmp, capture_output=True, text=True)
+                if expected is None:
+                    self.assertNotEqual(result.returncode, 0)
+                else:
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertAlmostEqual(float(result.stdout.removeprefix("@")), expected)
+
+    def test_peer_latency_uses_qdev_and_keeps_tail_counts_separate(self):
+        from unittest.mock import Mock
+        latency = load(os.path.join(HERE, "ceph-peer-latency.py"), "peer_latency")
+        drives = [{"device": name, "qdev": "/" + name} for name in ("osd", "mon", "blue")]
+        call = Mock(side_effect=[{}, {"name": "other"}])
+        with self.assertRaisesRegex(ValueError, "identity"):
+            latency.measure(call, True)
+        self.assertEqual(call.call_count, 2)
+        call = Mock(side_effect=[{}, {"name": "rkpeer"}, drives, {}, {}, {}])
+        latency.measure(call, True)
+        call.assert_called_with("block-latency-histogram-set", id="/blue", boundaries=latency.LIMITS_NS)
+        rows = []
+        for drive in drives:
+            stats = {}
+            for op in ("rd", "wr", "flush"):
+                bins = [0] * (len(latency.LIMITS_MS) + 1)
+                if drive["device"] == "blue" and op == "wr":
+                    bins[0], bins[latency.LIMITS_MS.index(1000) + 1], bins[-1] = 100, 2, 1
+                stats[op + "_latency_histogram"] = {"bins": bins, "boundaries": latency.LIMITS_NS}
+            rows.append(dict(drive, stats=stats))
+        result = latency.report(rows)
+        self.assertEqual(result["blue"]["wr"]["count"], 103)
+        self.assertEqual(result["blue"]["wr"]["at_least_ms"][1000], 3)
+        self.assertEqual(result["blue"]["wr"]["at_least_ms"][2000], 1)
+        self.assertEqual(result["blue"]["flush"]["count"], 0)
+        self.assertEqual(result["mon"]["wr"]["count"], 0)
+        rows[0]["stats"].clear()
+        with self.assertRaisesRegex(ValueError, "histogram"):
+            latency.report(rows)
+
     def test_stop_checks_guest_before_quit(self):
         import socket
         script = os.path.join(HERE, "guest-stop.py")
@@ -1292,6 +1476,94 @@ class WorkloadFailoverTests(unittest.TestCase):
                             self.assertEqual(json.loads(stream.readline())["execute"], "quit")
                             conn.sendall(b'{"return":{}}\n')
                             self.assertEqual(proc.wait(timeout=5), 0)
+
+    def test_isolated_tunnel(self):
+        script = os.path.join(HERE, "physical-tunnel.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "ssh").symlink_to("/bin/echo")
+            env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"])
+            for guest, port in [("0", 47990), ("1", 47991), ("2", 47992),
+                                ("rkB", 47993), ("rkC", 47994)]:
+                args = subprocess.check_output(["bash", script, guest, "user@host", "true"],
+                                               env=env, text=True)
+                self.assertIn(f"127.0.0.1:{port}:127.0.0.1:{port}", args)
+                self.assertIn("ProxyCommand=socat STDIO TCP4:%h:%p,maxseg=900,nodelay", args)
+                self.assertIn("ExitOnForwardFailure=yes", args)
+                changed = subprocess.check_output(["bash", script, guest, "user@host", "true"],
+                            env=dict(env, RK_DRIVER_PORT="27990"), text=True)
+                self.assertIn(f"127.0.0.1:{port}:127.0.0.1:27990", changed)
+            for bad in ("0", "65536", "80", "9000:host:80"):
+                self.assertEqual(subprocess.run(["bash", script, "0", "user@host", "true"],
+                                 env=dict(env, RK_DRIVER_PORT=bad)).returncode, 2)
+            for guest in ("rkA", "3", "rkB;"):
+                self.assertNotEqual(subprocess.run(["bash", script, guest, "user@host", "true"],
+                                                    env=env).returncode, 0)
+
+    def test_driver_overlay_is_private_and_has_an_independent_queue(self):
+        cmd = ["bash", os.path.join(HERE, "ceph-peer-links.sh"), "/bin/echo"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "disk.qcow2").touch()
+            (root / "link.qcow2").symlink_to("disk.qcow2")
+            env = dict(os.environ, RK_DRIVER_OVERLAY="disk.qcow2")
+            args = subprocess.check_output(cmd, cwd=tmp, env=env, text=True)
+            self.assertIn("-object iothread,id=driverio", args)
+            self.assertIn("drive=osdisk,iothread=driverio,bootindex=1", args)
+            self.assertNotIn("no-flush", args)
+            self.assertEqual(args.count("-netdev stream,"), 3)
+            for path in ("missing.qcow2", "../disk.qcow2", "link.qcow2", "disk,cache=unsafe.qcow2"):
+                self.assertEqual(subprocess.run(cmd, cwd=tmp, env=dict(env, RK_DRIVER_OVERLAY=path)).returncode, 2)
+
+    def test_ceph_driver_links_keep_peer_order_and_refuse_existing_paths(self):
+        cmd = ["bash", os.path.join(HERE, "ceph-peer-links.sh"), "/bin/echo", "-name", "lab"]
+        with tempfile.TemporaryDirectory() as tmp:
+            args = subprocess.check_output(cmd, cwd=tmp, text=True).split()
+            self.assertEqual(args[:2], ["-name", "lab"])
+            args = args[2:]
+            for i in range(3):
+                self.assertEqual(args[4*i+1], f"stream,id=l{i},server=on,addr.type=unix,addr.path={tmp}/l{i}.sock")
+                self.assertIn(f"netdev=l{i},mac=52:54:00:de:da:0{i}", args[4*i+3])
+            pathlib.Path(tmp).chmod(0o755)
+            self.assertEqual(subprocess.run(cmd, cwd=tmp).returncode, 2)
+            pathlib.Path(tmp).chmod(0o700)
+            pathlib.Path(tmp, "l2.sock").symlink_to("missing")
+            self.assertEqual(subprocess.run(cmd, cwd=tmp).returncode, 2)
+
+    def test_ceph_stream_forwarding_and_peer_endpoint(self):
+        import socket
+        tunnel = os.path.join(HERE, "physical-tunnel.sh")
+        peer = os.path.join(HERE, "ceph-peer-run.sh")
+        with tempfile.TemporaryDirectory() as tmp, socket.socket(socket.AF_UNIX) as listener:
+            root = pathlib.Path(tmp)
+            path = str(root / "driver.sock")
+            listener.bind(path)
+            (root / "ssh").symlink_to("/bin/echo")
+            for name in ("osd.raw", "mon.raw", "kernel", "peer.gz"):
+                (root / name).write_bytes(b"test")
+            env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"],
+                       RK_DRIVER_SOCKET=path, QEMU="/bin/echo", PEER_ID="1")
+            cmd = ["bash", tunnel, "1", "user@host", "true"]
+            # Some sshd versions bind Unix forwards as root. Retain the
+            # loopback option on that end without changing the driver.
+            self.assertIn("127.0.0.1:47991:" + path,
+                          subprocess.check_output(cmd, env=env, text=True))
+            remote = dict(env, RK_PEER_SOCKET="/private/new.sock")
+            self.assertIn("/private/new.sock:" + path,
+                          subprocess.check_output(cmd, env=remote, text=True))
+            args = subprocess.check_output(["bash", peer], cwd=tmp, text=True,
+                                           env=dict(env, PEER_SOCKET=path))
+            self.assertIn("stream,id=lan,server=off,addr.type=unix,addr.path=" + path, args)
+            self.assertNotIn("connect=127.", args)
+            (root / "link").symlink_to(path)
+            for bad in ("", "relative", str(root / "link"), str(root / "kernel"),
+                        "/tmp/a,server=on", "/tmp/a:22"):
+                self.assertEqual(subprocess.run(cmd, env=dict(env, RK_DRIVER_SOCKET=bad)).returncode, 2)
+                self.assertEqual(subprocess.run(["bash", peer], cwd=tmp,
+                                 env=dict(env, PEER_SOCKET=bad)).returncode, 2)
+            self.assertEqual(subprocess.run(cmd, env=dict(env, RK_DRIVER_PORT="27991")).returncode, 2)
+            self.assertEqual(subprocess.run(cmd, env=dict(env, RK_PEER_SOCKET="/x:22")).returncode, 2)
+            self.assertEqual(subprocess.run(["bash", peer], cwd=tmp,
+                             env=dict(env, PEER_SOCKET=path, PEER_PORT="47991")).returncode, 2)
 
     def test_guest_uses_dedicated_root_and_socket(self):
         script = os.path.join(HERE, "compute-guest.sh")
