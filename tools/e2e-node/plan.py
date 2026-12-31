@@ -24,8 +24,8 @@ Tiers:
   default  phase 1 non-[Slow] specs (parallel, no kubelet restart/reconfig/CRI/podresources)
   slow     phase 1 [Slow] specs
   all      default + slow
-  serial   pure [Serial] specs (no kubelet restart/reconfig/CRI/podresources, no [Feature:*],
-           no [Disruptive]/[Flaky]/[Alpha]); must run with --procs 1
+  serial   [Serial] specs including the default NoSwap checks on cgroup v2 (no kubelet
+           restart/reconfig/CRI/podresources, no [Disruptive]/[Flaky]/[Alpha]); --procs 1
 
 Ginkgo matches --focus against "<suite description> <spec text>", so a spec is selected exactly by
 `(?:^|\\s)<escaped name>$`. `--verify-e2e <e2e_node.test>` dry-runs every shard and fails unless ginkgo
@@ -99,6 +99,10 @@ def exclusion_reason(name, needs=(), registered=None, *, include_serial=False):
         if t in tg:
             return t
     for t in tg:
+        # The NodeConformance swap cases read memory.swap.max with the default
+        # kubelet policy. They do not require swap space or LimitedSwap.
+        if include_serial and "Serial" in tg and "NodeConformance" in tg and t == "Feature:NodeSwap":
+            continue
         if t.startswith("Feature:"):
             return t
     for n in PHASE2_NEEDS:

@@ -109,12 +109,16 @@ class ListTest(unittest.TestCase):
         ser = plan.build_plan(rows, "serial", 1)
         self.assertEqual(d["selected"], 446)
         self.assertEqual(d["selected"] + s["selected"], a["selected"])
-        self.assertEqual(ser["selected"], 9)
+        self.assertEqual(ser["selected"], 14)
         names = {x for sh in d["shards"] for x in sh["names"]}
         self.assertFalse(any("[Slow]" in x or "[Serial]" in x for x in names))
         ser_names = [x for sh in ser["shards"] for x in sh["names"]]
         self.assertTrue(all("[Serial]" in x and "[NodeConformance]" in x for x in ser_names))
-        self.assertFalse(any("[Disruptive]" in x or "[Flaky]" in x or "[Alpha]" in x or "[Feature:" in x for x in ser_names))
+        self.assertFalse(any("[Disruptive]" in x or "[Flaky]" in x or "[Alpha]" in x or
+                             "[Feature:" in x.replace("[Feature:NodeSwap]", "") for x in ser_names))
+        self.assertEqual(sum("[Feature:NodeSwap]" in x for x in ser_names), 5)
+        self.assertFalse(plan.is_pure_serial("[Serial] [Feature:NodeSwap]"))
+        self.assertFalse(plan.is_pure_serial("[Serial] [NodeConformance] [Feature:NodeSwap]", ("kubelet-config",)))
         self.assertEqual(sum(1 for x in ser_names if "KubeletPSI" in x), 3)
         self.assertTrue(any("/configz" in x for x in ser_names))
         self.assertTrue(any("MirrorPod" in x for x in ser_names))
