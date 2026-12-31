@@ -149,7 +149,10 @@ if [ "$SSH" = 1 ]; then
   for n in $(kind get nodes --name "$NAME"); do
     docker exec -i "$n" sh -ec 'export DEBIAN_FRONTEND=noninteractive
       { apt-get update -q && apt-get install -y -q --no-install-recommends openssh-server sudo; } >/dev/null
-      install -d -m 0700 /root/.ssh; cat > /root/.ssh/authorized_keys; systemctl start ssh' < "$W/node-key.pub" \
+      install -d -m 0700 /root/.ssh
+      install -m 0600 /dev/null /root/.ssh/authorized_keys
+      cat > /root/.ssh/authorized_keys
+      systemctl start ssh' < "$W/node-key.pub" \
       || { echo "no SSH server on $n"; kind delete cluster --name "$NAME" >/dev/null 2>&1 || true; exit 4; }
   done
   export KUBE_SSH_USER=root KUBE_SSH_KEY_PATH=$W/node-key

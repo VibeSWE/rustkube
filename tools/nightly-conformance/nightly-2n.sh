@@ -316,6 +316,9 @@ teardown() {
   say "teardown run $RID"
   "$H/run.sh" teardown --server-host "$SN" --agent-host "$AN" ${XARGS[@]+"${XARGS[@]}"} --run-id "$RID" > "$OUT/cluster-teardown.log" 2>&1
   TD_RC=$?
+  if [ -n "$E2E_SSH" ]; then
+    sen "sudo -n python3 -I - $RID" < "$T/ssh_hosts.py" || { say "failed to remove SSH node names on $EN"; TD_RC=1; }
+  fi
   say "teardown rc=$TD_RC $(grep -E 'teardown (server|agent):' "$OUT/cluster-teardown.log" | tr '\n' ' ')"
   RID=""
 }
@@ -630,6 +633,12 @@ if [ ${#CLIENT[@]} != 0 ]; then
     && sen "sudo -n $C/upstream/bin/kubectl --kubeconfig $EKC get --raw /readyz >/dev/null" \
     || { say "$EN cannot reach the cluster"; finish setup-failed 4; }
   say "ginkgo runs on $EN, outside the cluster"
+fi
+# NodeExec asks the bastion on the Ginkgo client (sometimes a third node)
+# to resolve Kubernetes node names, which differ from the nspawn hostnames.
+if [ -n "$E2E_SSH" ]; then
+  sen "sudo -n python3 -I - $RID $C/upstream/bin/kubectl $EKC ${#NODES[@]}" < "$T/ssh_hosts.py" \
+    || { say "cannot install SSH node names on $EN"; finish setup-failed 4; }
 fi
 say "cluster $RID up: $(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; CoreDNS ready"
 guard; tripped && finish stopped 20

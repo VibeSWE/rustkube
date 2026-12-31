@@ -571,6 +571,22 @@ class PinsTest(unittest.TestCase):
         for part in ("'rkA rkB rkC' || 'rkA rkB'", "'3' || '2'", "${SSH:+--ssh}", "RK_2N_E2E_SSH: ", 'RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH"'):
             self.assertIn(part, wf)
 
+    def test_kind_ssh_key_is_private_even_under_permissive_umask(self):
+        import subprocess
+        from pathlib import Path
+        script = (Path(HERE) / "run-upstream-kind.sh").read_text()
+        start = script.index("install -d -m 0700 /root/.ssh")
+        setup = script[start:script.index("systemctl start ssh", start)]
+        with tempfile.TemporaryDirectory() as d:
+            key = Path(d) / ".ssh" / "authorized_keys"
+            for data in ("first key", "replacement key"):
+                if key.exists():
+                    key.chmod(0o666)
+                subprocess.run(["sh", "-ec", "umask 000; " + setup.replace("/root/.ssh", "./.ssh")],
+                               cwd=d, input=data, text=True, check=True)
+                self.assertEqual(key.read_text(), data)
+                self.assertEqual(key.stat().st_mode & 0o777, 0o600)
+
     def test_features_tier_can_pass_upstream(self):
         # Without these, nine of its specs failed on both sides, so the diff said nothing about RustKube.
         with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
