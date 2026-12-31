@@ -270,6 +270,12 @@ debug_capture() { # read-only snapshot of both nodes while the cluster is still 
     ssh "${SSHO[@]}" "$node" "command -v conntrack >/dev/null && sudo -n conntrack -L 2>&1 || cat /proc/net/nf_conntrack 2>&1 || echo 'no conntrack tool or proc file'" > "$dd/$role-conntrack.txt" 2>&1
     ssh "${SSHO[@]}" "$node" "ip -d addr; ip route; ip rule; sysctl net.ipv4.ip_forward net.ipv4.conf.all.route_localnet net.bridge.bridge-nf-call-iptables 2>&1" > "$dd/$role-net.txt" 2>&1
   done
+  # A failed up has already torn down the API. Its pre-teardown pod
+  # diagnostics are in the failed check, not in a live cluster.
+  if [ -z "$KC" ]; then
+    grep -F '[two-node-cluster] FAIL' "$OUT/cluster-up.log" | head -c 8192 > "$dd/cluster.txt"
+    return 0
+  fi
   k="sudo -n $C/upstream/bin/kubectl --kubeconfig $KC"
   ssn "$k get nodes,svc,endpointslices,endpoints,pods -A -o wide; echo; $k get svc,endpointslices -A -o yaml; echo; $k get events -A --sort-by=.lastTimestamp | tail -n 300" > "$dd/cluster.txt" 2>&1
 }
