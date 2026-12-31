@@ -758,7 +758,7 @@ mod tests {
         assert_eq!(build(&decoded), build(&plain.body));
         let mut replay = plain;
         let expected = replay.body.clone();
-        apply_metrics_encoding(&mut replay, "gzip", "text/plain");
+        apply_metrics_encoding(&mut replay, "gzip, identity;q=0", "text/plain");
         assert_eq!(
             rk_apiserver::httpcache::gunzip(&replay.body, 4 * 1024 * 1024),
             expected
