@@ -277,6 +277,17 @@ jobs:
         # sudo -E is ignored on GitHub runners (env_reset), so pass the variables explicitly.
         run: sudo env RK_2N_IPV6_EGRESS="$RK_2N_IPV6_EGRESS" RK_2N_DUAL_STACK="$RK_2N_DUAL_STACK" RK_NSPAWN_NODES="$RK_NSPAWN_NODES" RK_NSPAWN_DNS="$RK_NSPAWN_DNS" RK_NSPAWN_LOOP="$RK_NSPAWN_LOOP" RK_NSPAWN_NFS="$RK_NSPAWN_NFS" RK_NSPAWN_XFS="$RK_NSPAWN_XFS" RK_NSPAWN_SECURITY="$RK_NSPAWN_SECURITY" RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH" bash tools/nightly-conformance/setup-nspawn.sh "$(id -un)"
 
+      - name: Mount an emulated localSSD filesystem per disposable guest
+        if: needs.resolve.outputs.tier != 'iscsi'
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          grep -qF 'gce-localssd-scsi-fs' "dl/e2e-ext-plan/$SHARD.txt" || exit 0
+          for node in $RK_NSPAWN_NODES; do
+            [[ $node != "$RK_2N_E2E_CLIENT" ]] || continue
+            ssh -o BatchMode=yes "$node" sudo -n bash -s -- --disposable-node < tools/e2e-extended/guest-local-volume.sh
+          done
+
       - name: Run the shard
         if: needs.resolve.outputs.tier != 'iscsi'
         env:
@@ -373,6 +384,7 @@ jobs:
           PROCS: ${{ needs.resolve.outputs.tier == 'disruptive' && '1' || inputs.procs || '4' }}
           RK_2N_DUAL_STACK: ${{ contains(fromJSON('["dualstack","ipv6-egress"]'), needs.resolve.outputs.tier) && '1' || '' }}
           RK_2N_IPV6_EGRESS: ${{ needs.resolve.outputs.tier == 'ipv6-egress' && '1' || '' }}
+          RK_EMULATE_LOCAL_SSD: ${{ contains(fromJSON('["dualstack","ipv6-egress"]'), needs.resolve.outputs.tier) && '0' || '1' }}
           NODES: ${{ needs.resolve.outputs.tier == 'zones' && '6' || needs.resolve.outputs.tier == 'disruptive' && '3' || '2' }}
           SSH: ${{ contains(fromJSON('["disruptive","features"]'), needs.resolve.outputs.tier) && '1' || '' }}
           FEATURES: ${{ needs.resolve.outputs.tier == 'features' && '1' || '' }}

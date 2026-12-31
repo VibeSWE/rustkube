@@ -11,7 +11,7 @@ tools/e2e-extended/compare.py's buckets and report, with two storage-specific st
 Usage:
   compare.py --plan plan.json --rk <dir> [--up <dir>] [--baseline-driver hostpath.csi.k8s.io]
              [--note TEXT] [--fail-on-gap] --out <dir>
-Writes summary.txt, results.tsv, counts.json, rk-pass.txt (as e2e-extended) and failures.tsv.
+Writes summary.txt, results.tsv, counts.json, rk-pass.txt (as e2e-extended) plus failures.tsv, skip-reasons.tsv and storage-coverage.tsv.
 """
 import argparse
 import importlib.util
@@ -19,7 +19,6 @@ import json
 import os
 import re
 import sys
-import xml.etree.ElementTree as ET
 
 
 
@@ -40,37 +39,18 @@ _LOC = re.compile(r"In \[(\w+)\] at: (\S+)")
 def mapper(baseline_driver, driver):
     if not baseline_driver or baseline_driver == driver:
         return lambda n: n
-    a, b = f"[Driver: {baseline_driver}]", f"[Driver: {driver}]"
-    return lambda n: n.replace(a, b, 1)
+    prefix = f"External Storage [Driver: {baseline_driver}] "
+    target = f"External Storage [Driver: {driver}] "
 
+    def normalize(name):
+        if name.startswith(prefix):
+            return target + name[len(prefix):]
+        # A RustKube JUnit copied into the baseline directory is not a reference run.
+        if name.startswith(target):
+            return None
+        return name
 
-def load_side(root, owners, rename=lambda n: n):
-    """{spec: state} (worst result wins) and {spec: first failure line} for planned specs."""
-    rank = {"fail": 3, "pass": 2, "skip": 1}
-    states, reasons = {}, {}
-    for path in ext.junit_files(root) if root and os.path.isdir(root) else []:
-        try:
-            tree = ET.parse(path)
-        except ET.ParseError as e:
-            print(f"warning: {path}: {e}", file=sys.stderr)
-            continue
-        shard = ext.shard_of(path, root, owners)
-        for tc in tree.getroot().iter("testcase"):
-            n = ext.spec_name(tc.get("name") or "")
-            n = rename(n) if n is not None else None
-            if n is None or n not in owners:
-                continue
-            s = ext.tc_state(tc)
-            if ext.not_selected(s, shard, owners[n]):
-                continue
-            if n not in states or rank[s] > rank[states[n]]:
-                states[n] = s
-            if s == "fail":
-                el = tc.find("failure")
-                el = el if el is not None else tc.find("error")
-                text = "" if el is None else (el.get("message") or "") + "\n" + (el.text or "")
-                reasons[n] = first_failure(text)
-    return states, reasons
+    return normalize
 
 
 def first_failure(text):
@@ -87,7 +67,7 @@ def main(argv=None):
     ap.add_argument("--rk", required=True)
     ap.add_argument("--up")
     ap.add_argument("--fail-on-gap", action="store_true")
-    ap.add_argument("--baseline-driver", default="hostpath.csi.k8s.io")
+    ap.add_argument("--baseline-driver")
     ap.add_argument("--note", default="")
     ap.add_argument("--out", required=True)
     a = ap.parse_args(argv)
@@ -96,13 +76,19 @@ def main(argv=None):
     planned = [n for s in plan["shards"] for n in s["names"]]
     owners = ext.shard_owners(plan)
     suites = plan.get("suites", {})
-    rk, reasons = load_side(a.rk, owners)
-    have_up = bool(a.up and os.path.isdir(a.up) and ext.junit_files(a.up))
-    up = load_side(a.up, owners, mapper(a.baseline_driver, plan.get("driver", "")))[0] if have_up else {}
-    rename = mapper(a.baseline_driver, plan.get("driver", ""))
+    baseline = a.baseline_driver or plan.get("baseline_driver") or "hostpath.csi.k8s.io"
+    if plan.get("baseline_driver") and plan["baseline_driver"] != baseline:
+        ap.error("--baseline-driver conflicts with plan")
+    reasons = {}
+    rk, rk_skips = ext.load_side(a.rk, owners, failures=reasons)
+    rename = mapper(baseline, plan.get("driver", ""))
+    up, up_skips = ext.load_side(a.up, owners, rename)
+    have_up = bool(up)
     stray = sorted(set(ext.unmatched(a.rk, owners)) | set(ext.unmatched(a.up, owners, rename)))
     rows, counts, regressions = ext.compare(planned, rk, up)
     os.makedirs(a.out, exist_ok=True)
+    ext.write_skips(a.out, rows, rk_skips, up_skips)
+    ext.write_storage_coverage(a.out, rows, rk_skips, up_skips, baseline)
     meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note}
     text = ext.render(rows, counts, regressions, meta, have_up, False, stray)
     text = text.replace("## Extended e2e: RustKube vs upstream v1.38.0",
@@ -124,7 +110,7 @@ def main(argv=None):
         f.write("bucket\tsuite\tspec\tfirst failure\n")
         for n, u, r, b in sorted(rows, key=lambda x: (x[3], x[0])):
             if r == "fail":
-                f.write(f"{b}\t{suites.get(n, '?')}\t{n}\t{reasons.get(n, '')}\n")
+                f.write(f"{b}\t{suites.get(n, '?')}\t{n}\t{first_failure(reasons.get(n, ''))}\n")
     with open(os.path.join(a.out, "rk-pass.txt"), "w", encoding="utf-8") as f:
         f.write("".join(n + "\n" for n in planned if rk.get(n) == "pass"))
     with open(os.path.join(a.out, "counts.json"), "w", encoding="utf-8") as f:

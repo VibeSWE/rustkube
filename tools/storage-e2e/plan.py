@@ -93,7 +93,8 @@ def intree_specs(names, wanted):
 
 def to_baseline(name, driver, baseline_driver):
     """`name` as the baseline driver's instance of the same external spec (in-tree names unchanged)."""
-    return name.replace(f"[Driver: {driver}]", f"[Driver: {baseline_driver}]", 1)
+    prefix = external_prefix(driver)
+    return external_prefix(baseline_driver) + name[len(prefix):] if name.startswith(prefix) else name
 
 
 def build(names, driver, suite, intree_names, shards, limit=0, baseline_driver=None):

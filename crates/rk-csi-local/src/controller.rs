@@ -89,6 +89,9 @@ fn check_caps(caps: &[VolumeCapability]) -> Result<(), Status> {
     if caps.is_empty() {
         return Err(error::invalid("volume_capabilities are required"));
     }
+    if caps.iter().any(VolumeCapability::is_block) && !caps.iter().all(VolumeCapability::is_block) {
+        return Err(error::invalid("mixed volume capabilities"));
+    }
     match caps.iter().find_map(capability_error) {
         Some(why) => Err(error::invalid(why)),
         None => Ok(()),
@@ -563,14 +566,6 @@ impl LocalDriver {
             .volume_capabilities
             .iter()
             .any(VolumeCapability::is_block);
-        if raw_block
-            && !req
-                .volume_capabilities
-                .iter()
-                .all(VolumeCapability::is_block)
-        {
-            return Err(error::invalid("mixed volume capabilities"));
-        }
         let capacity = capacity_of(req.capacity_range.as_ref())?;
         if let Some(reqs) = &req.accessibility_requirements {
             if !reqs.requisite.is_empty() && !reqs.requisite.iter().any(|t| self.topology_ok(t)) {
@@ -1477,10 +1472,8 @@ impl LocalDriver {
     /// # Errors
     /// `statvfs` failures.
     pub fn get_capacity(&self, req: &GetCapacityRequest) -> Result<GetCapacityResponse, Status> {
-        let unsupported = req
-            .volume_capabilities
-            .iter()
-            .any(|c| capability_error(c).is_some());
+        let unsupported =
+            !req.volume_capabilities.is_empty() && check_caps(&req.volume_capabilities).is_err();
         let foreign = req
             .accessible_topology
             .as_ref()
@@ -1523,7 +1516,7 @@ impl LocalDriver {
         }
         let want = capacity_of(Some(range))?;
         let _g = self.inner.begin(&[format!("vol:{}", req.volume_id)])?;
-        let rec = self.expand_locked(&req.volume_id, want)?;
+        let rec = self.expand_locked(&req.volume_id, want, req.volume_capability.as_ref())?;
         Ok(ControllerExpandVolumeResponse {
             capacity_bytes: i64_of(rec.capacity_bytes),
             node_expansion_required: false,
@@ -1541,11 +1534,19 @@ impl LocalDriver {
     /// limit is applied through `/proc/<pid>/fd/<n>` of that same fd while
     /// it is held: a replacement or abnormal subvolume at the recorded
     /// path never receives the limit.
-    pub(crate) fn expand_locked(&self, id: &str, want: u64) -> Result<VolumeRecord, Status> {
+    pub(crate) fn expand_locked(
+        &self,
+        id: &str,
+        want: u64,
+        capability: Option<&VolumeCapability>,
+    ) -> Result<VolumeRecord, Status> {
         let mut rec = self
             .volume(id)
             .filter(|r| r.phase == Phase::Ready)
             .ok_or_else(|| error::not_found(format!("volume {id} does not exist")))?;
+        if capability.is_some_and(|cap| cap.is_block() != rec.raw_block) {
+            return Err(error::invalid("volume mode mismatch"));
+        }
         if want == 0 || (rec.capacity_bytes != 0 && want <= rec.capacity_bytes) {
             return Ok(rec);
         }
