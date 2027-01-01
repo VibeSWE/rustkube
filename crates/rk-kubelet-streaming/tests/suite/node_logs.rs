@@ -104,6 +104,9 @@ async fn services_are_read_from_the_journal() {
             "--utc\n--no-pager\n--output=short-precise\n--pager-end\n--lines=3\n--unit=kubelet\n--grep=a b;$(id)\n--boot=0\nhome=\n"
         )
     );
+    let (status, body) = r.get("/logs/?query=kubelet&pattern=%5B").await;
+    assert_eq!(status, 406);
+    assert!(body.contains("pattern: Invalid value"), "{body}");
     for (suffix, args) in [
         ("", "--unit=kubelet"),
         ("&boot=0", "--unit=kubelet\n--boot=0"),

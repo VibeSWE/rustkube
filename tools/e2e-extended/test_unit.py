@@ -171,6 +171,20 @@ class PlanTest(unittest.TestCase):
         for feat in plan.FEATURE_PROBES:
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in f), f"missing probe Feature:{feat}")
 
+    def test_linux_node_log_queries_include_ssh_probes(self):
+        probes = [n for n in self.names if "[Feature:NodeLogQuery]" in n]
+        selected = [n for n in probes if plan.in_features_tier(n)]
+        self.assertEqual(len(selected), 6)
+        self.assertFalse(any("Microsoft-Windows" in n for n in selected))
+        ssh = [n for n in selected if "[Provider:" in n]
+        self.assertEqual(len(ssh), 2)
+        self.assertTrue(any("last three lines" in n for n in ssh))
+        self.assertTrue(any("pattern container" in n for n in ssh))
+        for n in ssh:
+            self.assertFalse(plan.in_features_tier(n.replace("gce,aws,local,azure", "gce")))
+            self.assertFalse(plan.in_features_tier(n + " [Alpha]"))
+            self.assertFalse(plan.in_disruptive_tier(n))
+
     def test_every_linux_feature_runs_or_says_what_it_lacks(self):
         outside = [n for n in self.names if plan._base_exclusion(plan.tags(n)) is None
                    and not any(plan.in_tier(n, t) for t in plan.TIERS)]
@@ -207,7 +221,7 @@ class PlanTest(unittest.TestCase):
     def test_linux_feature_rechecks_stay_visible(self):
         features = [name for name in self.names if plan.in_tier(name, "features")]
         self.assertEqual(sum("with v1beta2 API" in n for n in features), 2)
-        self.assertEqual(sum("Feature:NodeLogQuery" in n and "Windows" not in n for n in features), 4)
+        self.assertEqual(sum("Feature:NodeLogQuery" in n and "Windows" not in n for n in features), 6)
         for part in ("change the type and ports of a UDP service", "load balancer cleanup finalizer",
                      "only allow access from service loadbalancer source ranges"):
             self.assertEqual(sum(part in n for n in features), 1)
@@ -291,6 +305,24 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(rows[0][3], "by-design" if want else "gap")
                 text = compare.render(rows, counts, [], {}, True, False, (), why)
                 self.assertEqual("### Deliberate differences (1;" in text, want)
+
+    def test_known_storage_failure_cannot_mask_another_failure(self):
+        name = next(n for n in self.names if "subPath should remount stale subpath bind mount" in n)
+        owners = {name: "s00"}
+        known = ("failure", "subPath bind-mount target must exist")
+        for other in [("failure", "mount timed out"), ("error", "interrupted")]:
+            for attempts in [(known, other), (other, known)]:
+                with tempfile.TemporaryDirectory() as d:
+                    for i, (kind, message) in enumerate(attempts):
+                        directory = os.path.join(d, "s00", str(i))
+                        os.makedirs(directory)
+                        case = ET.Element("testcase", name="[It] " + name, status="failed")
+                        ET.SubElement(case, kind, message=message)
+                        ET.ElementTree(case).write(os.path.join(directory, "junit_01.xml"))
+                    states, _ = compare.load_side(d, owners)
+                    _, counts, _ = compare.compare([name], states, {name: "pass"},
+                                                   deliberate=compare.by_design(d, owners))
+                    self.assertEqual(counts, {"gap": 1})
 
     def test_only_picks_matching_specs_of_the_tier(self):
         p = plan.build_plan(self.names, "default", 1, only=r"AppArmor load")
@@ -599,6 +631,22 @@ class PinsTest(unittest.TestCase):
         self.assertEqual(wf.count("== 'disruptive' && '1' || inputs.procs"), 2)
         for part in ("'rkA rkB rkC' || 'rkA rkB'", "'3' || '2'", "${SSH:+--ssh}", "RK_2N_E2E_SSH: ", 'RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH"'):
             self.assertIn(part, wf)
+
+    def test_kind_ssh_key_is_private_even_under_permissive_umask(self):
+        import subprocess
+        from pathlib import Path
+        script = (Path(HERE) / "run-upstream-kind.sh").read_text()
+        start = script.index("install -d -m 0700 /root/.ssh")
+        setup = script[start:script.index("systemctl start ssh", start)]
+        with tempfile.TemporaryDirectory() as d:
+            key = Path(d) / ".ssh" / "authorized_keys"
+            for data in ("first key", "replacement key"):
+                if key.exists():
+                    key.chmod(0o666)
+                subprocess.run(["sh", "-ec", "umask 000; " + setup.replace("/root/.ssh", "./.ssh")],
+                               cwd=d, input=data, text=True, check=True)
+                self.assertEqual(key.read_text(), data)
+                self.assertEqual(key.stat().st_mode & 0o777, 0o600)
 
     def test_features_tier_configures_both_venues(self):
         # Without these, nine of its specs failed on both sides, so the diff said nothing about RustKube.

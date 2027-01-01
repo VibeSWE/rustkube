@@ -325,12 +325,11 @@ teardown() {
     RID=""; return 0
   fi
   say "teardown run $RID"
-  if [ -n "$LOGQ" ]; then
-    sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n sed -i '/ # rk-journal-$RID\$/d' /etc/hosts" \
-      || say "could not remove journal aliases on $EN"
-  fi
   "$H/run.sh" teardown --server-host "$SN" --agent-host "$AN" ${XARGS[@]+"${XARGS[@]}"} --run-id "$RID" > "$OUT/cluster-teardown.log" 2>&1
   TD_RC=$?
+  if [ -n "$E2E_SSH" ]; then
+    sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n python3 -I - $RID" < "$T/ssh_hosts.py" || { say "failed to remove SSH node names on $EN"; TD_RC=1; }
+  fi
   say "teardown rc=$TD_RC $(grep -E 'teardown (server|agent):' "$OUT/cluster-teardown.log" | tr '\n' ' ')"
   RID=""
 }
@@ -659,8 +658,16 @@ if plan.run_id != sys.argv[3]:
     raise SystemExit("mismatched journal run")
 print(plan.journal_hosts(), end="")
 PYHOSTS
-  sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n tee -a /etc/hosts >/dev/null" < "$OUT/journal.hosts" \
-    || { say "journal aliases require a disposable nspawn client"; finish setup-failed 4; }
+fi
+if [ -n "$E2E_SSH" ]; then
+  # The feature tier runs Ginkgo on a third guest. Check its node list against
+  # the validated cluster plan before installing aliases on that bastion.
+  expected=""
+  if [ -n "$LOGQ" ]; then
+    expected=$(awk '{print $2 "=" $1}' "$OUT/journal.hosts" | paste -sd, -) || finish setup-failed 4
+  fi
+  sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n python3 -I - $RID $C/upstream/bin/kubectl $EKC ${#NODES[@]} '$expected'" < "$T/ssh_hosts.py" \
+    || { say "cannot install SSH node names on disposable client $EN"; finish setup-failed 4; }
 fi
 say "cluster $RID up: $(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; CoreDNS ready"
 guard; tripped && finish stopped 20

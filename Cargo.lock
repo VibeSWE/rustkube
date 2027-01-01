@@ -2285,6 +2285,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "regex-syntax",
  "rk-authn",
  "rk-authz",
  "rk-client-api",

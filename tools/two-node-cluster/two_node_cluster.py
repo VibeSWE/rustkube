@@ -1454,6 +1454,7 @@ def unit_file_text(
     kill_mode: str,
     argv0: str | None = None,
     restart: bool = False,
+    journal_worker: bool = False,
 ) -> str:
     """A persistent unit equivalent to systemd_run_argv's transient one, with KillMode `kill_mode`.
     A transient unit whose stop leaves processes behind (KillMode=process) stays loaded and cannot be
@@ -1478,7 +1479,9 @@ def unit_file_text(
     else:
         exec_tokens = argv
     return "".join([
-        "[Unit]\n", f"Description={description}\n", "\n[Service]\n", "Type=simple\n",
+        "[Unit]\n", f"Description={description}\n",
+        *(["PartOf=kubelet.service\n"] if journal_worker else []),
+        "\n[Service]\n", "Type=simple\n",
         f"ExecStart={' '.join(exec_tokens)}\n", f"KillMode={kill_mode}\n", "TimeoutStopSec=60\n",
         *(["Restart=always\n", "RestartSec=1\n"] if restart else []),
         f"WorkingDirectory={workdir}\n", f"StandardOutput=append:{log_path}\n", f"StandardError=append:{log_path}\n",
@@ -1500,7 +1503,7 @@ def _start_unit(
     env: dict[str, str] | None = None,
     argv0: str | None = None,
     alias: str | None = None,
-    restart: bool = False,
+    journal_worker: bool = False,
 ) -> None:
     """Start `unit`: a transient systemd-run unit (KillMode=control-group), except a server whose
     stop detaches its managed runtime (server_kill_mode == process), a unit needing a custom
@@ -1514,7 +1517,9 @@ def _start_unit(
         tmp = path + ".tmp"
         if os.path.lexists(tmp):
             os.unlink(tmp)
-        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0, restart=restart or alias is not None), 0o644)
+        text = unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0,
+                              restart=alias is not None or journal_worker, journal_worker=journal_worker)
+        write_private(tmp, text, 0o644)
         os.replace(tmp, path)
         if alias is not None:
             link = os.path.join(UNIT_FILE_DIR, alias)
@@ -1534,20 +1539,29 @@ def _kubelet_journal_head(run_id: str) -> str:
     return f"[Unit]\nDescription=kubelet log of rk two-node {run_id}\n"
 
 
-def kubelet_journal_unit(run_id: str, log_path: str) -> str:
-    """Copy the node agent's lines from the run's log into kubelet.service."""
+def kubelet_journal_unit(run_id: str, log_path: str, worker_unit: str | None = None) -> str:
+    """Mirror the node agent file into the unit read by journalctl -u kubelet.
+    Only the server log also contains control plane output. On workers, Wants
+    and the agent's PartOf keep systemctl start/stop kubelet controlling the agent."""
     expect(re.fullmatch(r"[A-Za-z0-9_./-]+", log_path) is not None, f"refusing log path {log_path!r}")
-    return (
-        _kubelet_journal_head(run_id) + "\n[Service]\nType=simple\nSyslogIdentifier=kubelet\n"
-        f"ExecStart=/bin/sh -c 'tail -n +1 -F {log_path}"
-        " | grep --line-buffered -E \"kubelet|component=(agent|cni|csi|node-network) \"'\n"
-    )
+    head = _kubelet_journal_head(run_id)
+    if worker_unit:
+        expect(re.fullmatch(r"[A-Za-z0-9_-]+\.service", worker_unit) is not None, "bad worker unit")
+        head += f"Wants={worker_unit}\n"
+        command = f"ExecStart=/usr/bin/tail -n +1 -F {log_path}\n"
+    else:
+        command = (
+            f"ExecStart=/bin/sh -c 'tail -n +1 -F {log_path}"
+            " | grep --line-buffered -E \"kubelet|component=(agent|cni|csi|node-network) \"'\n"
+        )
+    return head + "\n[Service]\nType=simple\nSyslogIdentifier=kubelet\nStandardOutput=journal\n" + command
 
 
 def _start_kubelet_journal(plan: Plan, role: str) -> None:
     path = os.path.join(UNIT_FILE_DIR, KUBELET_ALIAS)
     expect(not os.path.lexists(path), f"{path} already exists")
-    write_private(path, kubelet_journal_unit(plan.run_id, plan.paths(role)["log"]), 0o644)
+    worker = None if role == "server" else plan.unit(role, "agent")
+    write_private(path, kubelet_journal_unit(plan.run_id, plan.paths(role)["log"], worker), 0o644)
     for argv in (["systemctl", "daemon-reload"], ["systemctl", "start", KUBELET_ALIAS]):
         rc, out, err = sh(argv, timeout=60)
         expect(rc == 0, f"{' '.join(argv)} failed: {(out + err).strip()[-400:]}")
@@ -1695,10 +1709,8 @@ def start_agent_units(plan: Plan, role: str) -> dict:
         paths["workdir"],
         f"rk two-node {plan.run_id} agent",
         argv0=kubelet_argv0,
-        # Only the disruptive tier uses the alias to restart the agent. In the
-        # log-query tier the journal reader owns the canonical unit name.
         alias=KUBELET_ALIAS if plan.kubelet_service and not plan.node_log_query else None,
-        restart=plan.kubelet_service,
+        journal_worker=plan.node_log_query,
     )
     if plan.node_log_query:
         _start_kubelet_journal(plan, role)

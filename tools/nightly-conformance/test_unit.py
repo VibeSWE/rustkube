@@ -110,6 +110,38 @@ class PrivacyTest(unittest.TestCase):
             self.assertEqual([p for p in root.rglob("*") if p.suffix.lower() in (".md", ".markdown")], [])
 
 
+class BastionHostsTest(unittest.TestCase):
+    def test_node_names_are_scoped_to_the_run(self):
+        import runpy
+        helper = runpy.run_path(str(HERE / "ssh_hosts.py"))
+        resolve, update = helper["node_addresses"], helper["update_hosts"]
+        rid = "abcd1234"
+        nodes = [
+            {"metadata": {"name": f"rk2n-{rid}-{role}"}, "status": {"addresses": [
+                {"type": "ExternalIP", "address": "192.0.2.99"},
+                {"type": "InternalIP", "address": "2001:db8::1"},
+                {"type": "InternalIP", "address": f"192.0.2.{i}"}]}}
+            for i, role in enumerate(("cp", "wk", "wk2"), 1)
+        ]
+        addresses = resolve(nodes, rid, 3)
+        with tempfile.TemporaryDirectory() as d:
+            path = pathlib.Path(d) / "hosts"
+            original = b"127.0.0.1 localhost\n192.0.2.4 other # rk-e2e-ssh-1234abcd"
+            path.write_bytes(original)
+            update(path, rid, addresses)
+            update(path, rid, addresses)
+            for i, role in enumerate(("cp", "wk", "wk2"), 1):
+                self.assertEqual(path.read_text().count(f"192.0.2.{i} rk2n-{rid}-{role} "), 1)
+            update(path, rid, {})
+            self.assertEqual(path.read_bytes(), original)
+        for bad in (nodes[:2], nodes + nodes, nodes + [{"metadata": {"name": "foreign"}}]):
+            with self.assertRaises(ValueError):
+                resolve(bad, rid, 3)
+        nodes[0]["status"]["addresses"].pop()
+        with self.assertRaisesRegex(ValueError, "missing IPv4"):
+            resolve(nodes, rid, 3)
+
+
 class ShellEntryPointsTest(unittest.TestCase):
     def test_lab_disk_refuses_replacement_and_bad_sizes(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -956,6 +988,8 @@ fi
                 hosts = lambda part: {re.match(r"(?:ssh |scp .* )(venue-\w)", c).group(1)  # noqa: E731
                                       for c in calls if part in c and re.match(r"(?:ssh |scp .* )venue-", c)}
                 self.assertEqual(hosts("setsid"), {where})
+                self.assertEqual(hosts("sudo -n python3 -I - "), {where})
+                self.assertEqual(sum("sudo -n python3 -I - " in c for c in calls), 2)  # install and remove
                 self.assertEqual(hosts("tar czf"), {where})
                 self.assertEqual(hosts("rk-setup-node.sh"), {"venue-a", "venue-b", where})
                 self.assertEqual(hosts("cd /opt/rk-2n-"), {"venue-a", "venue-b"})  # no RustKube on the client

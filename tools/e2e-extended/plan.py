@@ -128,7 +128,11 @@ _RAN = re.compile(r"Ran (\d+) of (\d+) Specs")
 
 
 def tags(name):
-    return _TAG.findall(name)
+    tg = _TAG.findall(name)
+    # v1.38 tags the Windows event log probes as sig-node without a Windows tag.
+    if "Feature:NodeLogQuery" in tg and "Microsoft-Windows-Security-SPP" in name:
+        tg.append("sig-windows")
+    return tg
 
 
 def _base_exclusion(tg):
@@ -161,6 +165,9 @@ def exclusion_reason(name):
 def in_features_tier(name):
     """True when a spec belongs to the opt-in FEATURE_PROBES tier (disjoint from default/slow)."""
     tg = tags(name)
+    if "Feature:NodeLogQuery" in tg:
+        # Both feature runners provide SSH with --provider=local.
+        tg = [t for t in tg if t != _SSH_TAG]
     if _base_exclusion(tg) is not None or _ISCSI in tg:
         return False
     feats = [t[len("Feature:"):] for t in tg if t.startswith("Feature:")]
