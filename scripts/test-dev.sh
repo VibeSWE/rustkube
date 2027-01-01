@@ -6,11 +6,15 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 bin=$work/bin
 pybin=$work/pybin
-home=$work/cache/rustkube/forge/fork/v0.3.0-rk1/x86_64-unknown-linux-gnu
+home=$work/cache/rustkube/forge/fork/v0.3.0-rk2/x86_64-unknown-linux-gnu
 up_home=$work/cache/rustkube/forge/upstream/v0.3.0/x86_64-unknown-linux-gnu
 plugin=librustc_codegen_forge.so
 mkdir -p "$bin" "$pybin" "$home/bin" "$home/backend/1.99.1" "$up_home/bin" "$up_home/backend/1.99.1"
 
+cat > "$bin/uname" <<'EOF'
+#!/bin/sh
+if [ "$*" = "-sm" ]; then echo "${TEST_PLATFORM:-Linux x86_64}"; else exec /usr/bin/uname "$@"; fi
+EOF
 cat > "$bin/rustc" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
@@ -68,14 +72,14 @@ EOF
 cat > "$pybin/python3" <<'EOF'
 #!/usr/bin/env bash
 if [[ $2 == */forge_pgo.py ]]; then
-    [[ $RUSTKUBE_FORGE_VERSION == "${EXPECT_FORGE_VERSION:-v0.3.0-rk1}" ]] || exit 10
+    [[ $RUSTKUBE_FORGE_VERSION == "${EXPECT_FORGE_VERSION:-v0.3.0-rk2}" ]] || exit 10
 fi
 echo "python3 $*"
 if [[ $2 == */trace_idle.py && $3 == --out ]]; then echo traced > "$4"; exit "${TRACE_EXIT:-0}"; fi
 EOF
 touch "$home/backend/$plugin" "$home/backend/1.99.1/$plugin" "$up_home/backend/$plugin" "$up_home/backend/1.99.1/$plugin"
 cp "$home/bin/forge" "$up_home/bin/forge"
-echo v0.3.0-rk1 > "$home/.rustkube-forge"
+echo v0.3.0-rk2 > "$home/.rustkube-forge"
 echo v0.3.0 > "$up_home/.rustkube-forge"
 chmod +x "$bin"/* "$pybin/python3" "$home/bin/forge" "$up_home/bin/forge"
 invoke() {
@@ -120,15 +124,20 @@ other=$work/preinstalled
 mkdir -p "$other/bin" "$other/backend/1.99.1"
 cp "$home/bin/forge" "$other/bin/"
 touch "$other/backend/1.99.1/$plugin"
-echo '{"name": "forge", "version": "v0.3.0-rk1"}' > "$other/manifest.json"
+echo '{"name": "forge", "version": "v0.3.0-rk2"}' > "$other/manifest.json"
 expect 'forge check' EXPECT_BACKEND="$other/backend/1.99.1/$plugin" FORGE_HOME="$other" RUSTUP_TOOLCHAIN=1.99.1 ./dev check
 refuse 'no backend for Rust 1.100.1' FORGE_HOME="$other" ./dev check
 echo '{"name": "forge", "version": "v0.2.2"}' > "$other/manifest.json"
 expect 'forge check' FORGE_HOME="$other" ./dev check
-refuse 'is not a Forge v0.3.0-rk1 installation' RUSTKUBE_FORGE_HOME="$other" ./dev check
+refuse 'is not a Forge v0.3.0-rk2 installation' RUSTKUBE_FORGE_HOME="$other" ./dev check
 # Source toggle selects fork by default and upstream when requested.
 expect 'fork' ./dev --print-forge-source
-expect 'v0.3.0-rk1' ./dev --print-forge-version
+expect 'v0.3.0-rk2' ./dev --print-forge-version
+expect 'v0.3.0-rk1' TEST_PLATFORM='Linux aarch64' ./dev --print-forge-version
+expect 'v0.3.0-rk1' TEST_PLATFORM='Darwin arm64' ./kubectl/dev --print-forge-version
+expect 'v0.3.0-rk2' ./kubectl/dev --print-forge-version
+refuse 'has no pinned build' ./scripts/install-forge.sh v0.3.0-rk2 aarch64-unknown-linux-gnu fork
+refuse 'has no pinned build' ./scripts/install-forge.sh v0.3.0-rk2 aarch64-apple-darwin fork
 expect 'upstream' FORGE_SOURCE=upstream ./dev --print-forge-source
 expect 'v0.3.0' RUSTKUBE_FORGE_SOURCE=upstream ./dev --print-forge-version
 expect 'forge check' FORGE_SOURCE=upstream ./dev check
@@ -179,7 +188,7 @@ done
 # A Cargo subcommand can be present without a separate executable.
 mv "$work/.cargo/bin/cargo-nextest" "$work/nextest"
 # A system-wide plugin must not leak into the missing-executable fixtures.
-for cmd in bash dirname git date grep sed uname; do
+for cmd in bash dirname git date grep sed; do
     ln -s "$(command -v "$cmd")" "$bin/$cmd"
 done
 scoped_failure 42 PATH="$bin" RUSTKUBE_DEV_TOOL=cargo PROBE_EXIT=0 NEXTEST_EXIT=42 ./scripts/verify-crate.sh rk-wire
@@ -348,7 +357,7 @@ expect "$load --help" PATH="$load_path" tools/load-test/run.sh --help
 if invoke RK_LOAD_TEST_BUILD=llvm tools/load-test/run.sh >/dev/null 2>&1; then exit 1; fi
 
 # No silent fallback: unsupported toolchains and a missing Forge stop the build.
-refuse 'has no Forge v0.3.0-rk1 backend' VERSION=1.87.0 ./dev build
+refuse 'has no Forge v0.3.0-rk2 backend' VERSION=1.87.0 ./dev build
 refuse 'not RUSTUP_TOOLCHAIN=1.87.0' RUSTUP_TOOLCHAIN=1.87.0 ./dev check
 refuse 'rustup toolchain install 1.100.1' INSTALLED= ./dev check
 refuse 'RUSTKUBE_DEV_TOOL must be' RUSTKUBE_DEV_TOOL=llvm ./dev check
