@@ -8,11 +8,11 @@ use std::sync::Arc;
 use rk_api_core::{ContainerState, ContainerStateRunning, ContainerStatus, Pod};
 use rk_api_meta::Time;
 use rk_kubelet::runtime::PodRuntime as _;
+#[cfg(feature = "cri")]
+use rk_kubelet_streaming::cadvisor::render;
 use rk_kubelet_streaming::cadvisor::{
     CadvisorSnapshot, CadvisorStatsSource, MetricDescription, MetricFamily, families, pod_catalog,
 };
-#[cfg(feature = "cri")]
-use rk_kubelet_streaming::cadvisor::render;
 
 use crate::cadvisor_collect::KubeletCadvisorStats;
 use crate::kubelet_env::NodePodRuntime;
