@@ -127,12 +127,14 @@ jobs:
             sudo apt-get install -y --no-install-recommends clang lld
           fi
 
+      # A different Forge backend invalidates compiled units even on the same
+      # rustc. Only matching compiler builds qualify for the warm-cache budget.
       - name: Cache lint dependencies
         if: matrix.part == 'lint'
         id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: tier1-lld-${{ matrix.part }}-${{ matrix.shard }}
+          key: tier1-lld-${{ matrix.part }}-${{ env.FORGE_SOURCE }}-${{ env.FORGE_VERSION }}-${{ matrix.shard }}
 
       # Dependency-only hits still rebuilt 54-158 workspace targets in
       # run 49110952916. Keep the integration binaries and fingerprints
@@ -150,10 +152,10 @@ jobs:
             ~/.cargo/git/db
             target/debug
             ${{ runner.temp }}/tier1-inputs
-          key: tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
+          key: tier1-lld-${{ matrix.part }}-${{ env.FORGE_SOURCE }}-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
           restore-keys: |
-            tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-
-            tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+            tier1-lld-${{ matrix.part }}-${{ env.FORGE_SOURCE }}-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-
+            tier1-lld-${{ matrix.part }}-${{ env.FORGE_SOURCE }}-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Restore timestamps of identical Cargo inputs
         if: matrix.part == 'test'
