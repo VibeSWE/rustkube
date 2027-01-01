@@ -25,6 +25,8 @@ def check_public_files(root: Path, prefix: str) -> None:
     """Never publish incidental files such as cluster dumps alongside the proof."""
     candidate = {"ledger.toml", "BUILDINFO.txt", "seed-label.txt", "seed-results.tsv",
                  f"{prefix}.tar.gz", f"{prefix}.cdx.json", *FILES.values()}
+    if "idle_layout_sha256" in c.read_build(root / "candidate"):  # proof.py checks the digest
+        candidate.add(c.IDLE_ORDER)
     report = {"agent.sha256", "server.sha256", "provenance.json", "SHA256SUMS",
               "evidence/cluster-plan.json", "evidence/coredns.json", "evidence/sonobuoy-results-e2e.txt",
               *((SUB / f).as_posix() for f in c.SUBMISSION_FILES)}

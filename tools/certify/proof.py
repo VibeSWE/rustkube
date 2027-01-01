@@ -79,6 +79,11 @@ def candidate_info(candidate: Path, commit: str):
     prefix = f"rustkube-{manifest['rc_id']}"
     require(pkg["tarball_sha256"] == build["tarball_sha256"] == sq.sha256_file(candidate / f"{prefix}.tar.gz"),
             "tarball digest mismatch")
+    # The README tells readers to rebuild with this list, so it must be the one that was used.
+    order, digest = candidate / c.IDLE_ORDER, build.get("idle_layout_sha256")
+    named = f"RUSTKUBE_IDLE_LAYOUT={c.IDLE_ORDER}" in build["command"].split()
+    require(order.is_file() == named == (digest is not None), "idle layout list and build record disagree")
+    require(digest is None or digest == sq.sha256_file(order), "idle layout list digest mismatch")
     if tag := build.get("release_tag"):
         require(tag == "v" + build["product_version"] and manifest["branch"] == f"refs/tags/{tag}"
                 and manifest["rc_id"] == f"{tag.lower()}-x86_64-unknown-linux-gnu", "wrong tagged candidate")

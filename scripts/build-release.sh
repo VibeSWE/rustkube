@@ -121,7 +121,7 @@ build=("$repo_root/dev" build --locked --workspace
 #
 # RUSTKUBE_IDLE_LAYOUT: 1 (default) as above, 0 off, or the path of a list saved by an
 # earlier build of the same revision and toolchain, to repeat that build. The list used is
-# left in <target dir>/idle-layout/<target>.order; releases keep it as a workflow artifact.
+# left in <target dir>/idle-layout/<target>.order; releases ship it in the conformance bundle.
 layout=${RUSTKUBE_IDLE_LAYOUT:-1}
 layout_dir=$(realpath -m "$CARGO_TARGET_DIR")/idle-layout
 new_order=$layout_dir/new.order

@@ -348,6 +348,89 @@ class ProofTests(unittest.TestCase):
             report_path.unlink()
             check()
 
+    def freeze(self, order=None):
+        """Replace the candidate with the real freeze.sh output for the same package."""
+        stubs, target, out = (self.root / name for name in ("stubs", "target", "frozen"))
+        stubs.mkdir()
+        for tool in ("rustc", "cargo"):
+            (stubs / tool).write_text(f"#!/bin/sh\necho {tool} 1.0\n")
+            (stubs / tool).chmod(0o755)
+        (target / "idle-layout").mkdir(parents=True)
+        if order is not None:
+            (target / "idle-layout" / c.IDLE_ORDER).write_bytes(order)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RUSTKUBE_")}
+        env.update(PATH=f"{stubs}:{env['PATH']}", CARGO_TARGET_DIR=str(target))
+        subprocess.run(["bash", HERE / "freeze.sh", self.cand / "manifest.json", self.cand, TAG[1:], out, TAG],
+                       cwd=REPO, env=env, check=True, capture_output=True)
+        # freeze.sh records this checkout's commit. The fixture package has its own.
+        info = out / "BUILDINFO.txt"
+        head, rest = info.read_text().split("\n", 1)
+        self.assertRegex(head, "^commit=[0-9a-f]{40}$")
+        info.write_text(f"commit={COMMIT}\n{rest}")
+        for name in ("seed-label.txt", "seed-results.tsv", "ledger.toml"):
+            shutil.copyfile(self.cand / name, out / name)
+        for path in (self.cand, self.first, self.second):
+            shutil.rmtree(path)
+        out.rename(self.cand)
+        for number in (1, 2):
+            report(self.root, number)
+
+    def build_from_readme(self):
+        """Run the README's build commands from a source checkout with a stub build script."""
+        readme = (self.second / p.SUB / "README.md").read_text()
+        block = readme.split("    git clone ", 1)[1].split("\n", 1)[1].split("\n\n", 1)[0]
+        src = Path(tempfile.mkdtemp(dir=self.root))
+        (src / "scripts").mkdir()
+        script = src / "scripts/build-release.sh"
+        script.write_text('#!/bin/sh\ncase $RUSTKUBE_IDLE_LAYOUT in [01]) ;; *) cat "$RUSTKUBE_IDLE_LAYOUT" ;; esac\n')
+        script.chmod(0o755)
+        return subprocess.run(["bash", "-euc", textwrap.dedent(block)], cwd=src, text=True, capture_output=True,
+                              env=dict(os.environ, CANDIDATE=str(self.cand)))
+
+    def test_idle_layout_list_ships_with_its_build_instructions(self):
+        self.freeze(b"first\nsecond\n")
+        prefix = f"rustkube-{TAG}-{release.AMD64}"
+        order = self.cand / c.IDLE_ORDER
+        self.assertEqual(c.read_build(self.cand)["idle_layout_sha256"], sq.sha256_file(order))
+        self.cli("pair")
+        release.check_public_files(self.root, prefix)
+        built = self.build_from_readme()
+        self.assertEqual((built.returncode, built.stdout), (0, f"{c.IDLE_ORDER}: OK\nfirst\nsecond\n"), built.stderr)
+        # A changed or missing list breaks the instructions. Every check must refuse it.
+        order.write_bytes(b"other\n")
+        self.cli("verify", "idle layout list digest mismatch")
+        self.assertNotEqual(self.build_from_readme().returncode, 0)
+        order.unlink()
+        self.cli("verify", "idle layout list and build record disagree")
+        with self.assertRaisesRegex(c.CertifyError, "public proof layout"):
+            release.check_public_files(self.root, prefix)
+
+    def test_build_without_idle_layout_list(self):
+        self.freeze()
+        self.assertNotIn("idle_layout_sha256", c.read_build(self.cand))
+        self.cli("pair")
+        release.check_public_files(self.root, f"rustkube-{TAG}-{release.AMD64}")
+        self.assertNotIn(c.IDLE_ORDER, (self.second / p.SUB / "README.md").read_text())
+        self.assertEqual(self.build_from_readme().returncode, 0)
+        # An unrecorded list must not reach the public bundle.
+        (self.cand / c.IDLE_ORDER).write_text("first\n")
+        self.cli("verify", "idle layout list and build record disagree")
+        with self.assertRaisesRegex(c.CertifyError, "public proof layout"):
+            release.check_public_files(self.root, f"rustkube-{TAG}-{release.AMD64}")
+
+    def test_readme_matches_the_proven_venue(self):
+        readme = (self.second / p.SUB / "README.md").read_text()
+        setup = f'sudo env RK_NSPAWN_DNS="{c.NSPAWN_DNS}" '
+        self.assertIn(setup + "tools/nightly-conformance/setup-nspawn.sh", readme)
+        self.assertIn(setup, (REPO / ".github/actions/serial-conformance/action.yml").read_text())
+        # The README names one kubectl version for the nodes and the harness.
+        kubectl = sq.kubectl_pin(sq.load_json(sq.VERSIONS_FILE), sq.load_json(sq.SKEW_VERSIONS), "linux/amd64")
+        upstream = sq.load_json(REPO / "tools/kubectl-test-cmd/pins.json")["binaries"]["kubectl"]
+        self.assertEqual((kubectl.version, kubectl.url, kubectl.sha256),
+                         (c.K8S_VERSION, upstream["url"], upstream["sha256"]))
+        self.assertIn(f"{kubectl.url} {kubectl.sha256} ",
+                      (REPO / "tools/nightly-conformance/setup-node.sh").read_text())
+
     def test_incomplete_baseline_and_missing_confirmation(self):
         shutil.rmtree(self.second)
         self.cli("pair", "second")
