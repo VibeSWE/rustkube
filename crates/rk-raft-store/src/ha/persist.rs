@@ -992,7 +992,7 @@ impl<S: BlockStore> WalWriter<S> {
     }
 
     /// Opens `rk-wal` at `floor` (the restored snapshot's WAL floor) and replays the HA
-    /// log above the snapshot `base.at = (index, term)`.
+    /// log above the snapshot `base.at = (index, term)` in a single WAL scan pass.
     pub fn open(
         store: S,
         floor: u64,
@@ -1009,23 +1009,6 @@ impl<S: BlockStore> WalWriter<S> {
             chain_break,
             compacted_index: floor,
         };
-        let mut format_err: Option<Error> = None;
-        let wal = WalEngine::open_checked(store, opts, |rec| match check_ha_entry_format(rec) {
-            Ok(()) => ControlFlow::Continue(()),
-            Err(e) => {
-                format_err = Some(e);
-                ControlFlow::Break(())
-            }
-        })
-        .map_err(|e| wal_err("open HA WAL", e))?;
-        let Some(mut wal) = wal else {
-            return Err(format_err.unwrap_or_else(|| {
-                err(
-                    ErrorKind::UnsupportedFormat,
-                    "unsupported HA WAL entry format",
-                )
-            }));
-        };
         let mut st = ReplayState {
             log: RaftLog::new(base.0, base.1),
             hs: HardState::default(),
@@ -1035,21 +1018,42 @@ impl<S: BlockStore> WalWriter<S> {
             runs: LogRuns::new(base.0),
             wal_spans: VecDeque::new(),
             failure: None,
-            last_wal: wal.durable_index(),
+            last_wal: 0,
             saw_hard_state: false,
             saw_ha_only: false,
         };
-        let from = wal.first_index().max(floor + 1);
-        if from <= wal.durable_index() {
-            wal.replay(from, u64::MAX, |rec| match st.record(rec) {
+        let mut format_err: Option<Error> = None;
+        let wal = WalEngine::open_checked_and_replay(store, opts, |rec, live| {
+            if !live || rec.index <= floor || st.failure.is_some() {
+                return match check_ha_entry_format(rec) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(e) => {
+                        format_err = Some(e);
+                        ControlFlow::Break(())
+                    }
+                };
+            }
+            match st.record(rec) {
                 Ok(()) => ControlFlow::Continue(()),
-                Err(e) => {
-                    st.failure = Some(e);
+                Err(e) if e.kind() == ErrorKind::UnsupportedFormat => {
+                    format_err = Some(e);
                     ControlFlow::Break(())
                 }
-            })
-            .map_err(|e| wal_err("replay HA WAL", e))?;
-        }
+                Err(e) => {
+                    st.failure = Some(e);
+                    ControlFlow::Continue(())
+                }
+            }
+        })
+        .map_err(|e| wal_err("open HA WAL", e))?;
+        let Some(wal) = wal else {
+            return Err(format_err.unwrap_or_else(|| {
+                err(
+                    ErrorKind::UnsupportedFormat,
+                    "unsupported HA WAL entry format",
+                )
+            }));
+        };
         if let Some(e) = st.failure {
             return Err(e);
         }

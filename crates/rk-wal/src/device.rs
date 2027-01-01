@@ -1046,6 +1046,8 @@ pub struct LinuxDirectStore {
     inodes: Vec<Option<(u64, u64)>>,
     read_fds: Vec<Option<File>>,
     files: Vec<DurableFile>,
+    /// Slots freshly created (preallocated all-zero) by this open and never written since.
+    fresh_zero: Vec<bool>,
     report: StoreReport,
 }
 
@@ -1110,6 +1112,7 @@ impl LinuxDirectStore {
             inodes,
             read_fds,
             files: Vec::new(),
+            fresh_zero: Vec::new(),
         })
     }
 
@@ -1203,6 +1206,9 @@ impl BlockStore for LinuxDirectStore {
 
     fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> Result<()> {
         let s = Self::slot_index(slot)?;
+        if let Some(f) = self.fresh_zero.get_mut(s) {
+            *f = false;
+        }
         self.files
             .get(s)
             .ok_or_else(|| {
@@ -1216,6 +1222,9 @@ impl BlockStore for LinuxDirectStore {
 
     fn write_staged(&mut self, slot: u32, offset: u64, data: &[u8]) -> Result<()> {
         let s = Self::slot_index(slot)?;
+        if let Some(f) = self.fresh_zero.get_mut(s) {
+            *f = false;
+        }
         self.files
             .get(s)
             .ok_or_else(|| {
@@ -1225,6 +1234,14 @@ impl BlockStore for LinuxDirectStore {
                 )
             })?
             .write_staged(data, offset)
+    }
+
+    fn is_slot_freshly_zero(&self, slot: u32) -> bool {
+        usize::try_from(slot)
+            .ok()
+            .and_then(|s| self.fresh_zero.get(s))
+            .copied()
+            .unwrap_or(false)
     }
 
     fn sync_slot(&mut self, slot: u32) -> Result<()> {
@@ -1270,13 +1287,20 @@ impl BlockStore for LinuxDirectStore {
         let (len, nocow) = (geo.segment_len, self.cfg.nocow);
         let mut new_ids = create_segments_atomically(dir, &missing, len, nocow)?.into_iter();
         let mut ids = Vec::with_capacity(self.inodes.len());
+        let mut fresh_zero = Vec::with_capacity(self.inodes.len());
         for &id in &self.inodes {
-            ids.push(match id {
-                Some(id) => id,
-                None => new_ids
-                    .next()
-                    .ok_or_else(|| err(WalErrorKind::Io, "segment creation returned no inode"))?,
-            });
+            match id {
+                Some(id) => {
+                    ids.push(id);
+                    fresh_zero.push(false);
+                }
+                None => {
+                    ids.push(new_ids.next().ok_or_else(|| {
+                        err(WalErrorKind::Io, "segment creation returned no inode")
+                    })?);
+                    fresh_zero.push(true);
+                }
+            }
         }
         let created = u32::try_from(missing.len()).unwrap_or(u32::MAX);
         // Unconditional: closes the crash-after-rename-before-dir-fsync window of earlier runs.
@@ -1292,6 +1316,7 @@ impl BlockStore for LinuxDirectStore {
         self.files = files;
         self.read_fds.clear();
         self.inodes = ids.into_iter().map(Some).collect();
+        self.fresh_zero = fresh_zero;
         self.report.segments_nocow = agg;
         self.report.mode = Some(mode);
         self.report.created_slots = created;

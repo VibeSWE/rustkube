@@ -902,7 +902,10 @@ impl MvccCacherBuilder {
                 "restore: revision outside fixed width",
             ));
         }
-        let mut tree = Tree::default();
+        let mut index = self.index.map(|(specs, ex)| SecondaryIndex::new(specs, ex));
+        let mut scratch = Vec::new();
+        let mut bulk = Some(btree::BulkBuilder::new());
+        let mut fallback_tree: Option<Tree> = None;
         for e in entries {
             let ok = e.create_rev.get() > INITIAL_REVISION
                 && e.create_rev <= e.mod_rev
@@ -913,18 +916,39 @@ impl MvccCacherBuilder {
                     "restore: entry impossible at revision",
                 ));
             }
-            if tree.upsert(Arc::new(e)).is_some() {
-                return Err(StoreError::Transient("restore: duplicate key"));
+            let arc = Arc::new(e);
+            if let Some(ix) = index.as_mut() {
+                ix.restore_entry(&arc.key, &arc, &mut scratch);
+            }
+            if let Some(b) = bulk.as_mut() {
+                match b.last_key().map(|prev| arc.key.as_ref().cmp(prev)) {
+                    None | Some(std::cmp::Ordering::Greater) => {
+                        b.push_sorted(arc);
+                    }
+                    Some(std::cmp::Ordering::Equal) => {
+                        return Err(StoreError::Transient("restore: duplicate key"));
+                    }
+                    Some(std::cmp::Ordering::Less) => {
+                        let mut tree = bulk
+                            .take()
+                            .map_or_else(Tree::default, btree::BulkBuilder::finish);
+                        if tree.upsert(arc).is_some() {
+                            return Err(StoreError::Transient("restore: duplicate key"));
+                        }
+                        fallback_tree = Some(tree);
+                    }
+                }
+            } else if let Some(tree) = fallback_tree.as_mut() {
+                if tree.upsert(arc).is_some() {
+                    return Err(StoreError::Transient("restore: duplicate key"));
+                }
             }
         }
-        let mut index = self.index.map(|(specs, ex)| SecondaryIndex::new(specs, ex));
-        if let Some(ix) = index.as_mut() {
-            let mut scratch = Vec::new();
-            for e in tree.range_from(Bound::Unbounded) {
-                let entry: &KvEntry = e;
-                ix.restore_entry(&entry.key, entry, &mut scratch);
-            }
-        }
+        let tree = match (bulk, fallback_tree) {
+            (Some(b), _) => b.finish(),
+            (None, Some(t)) => t,
+            (None, None) => Tree::default(),
+        };
         let builder = MvccCacherBuilder {
             cfg: self.cfg,
             clock: self.clock,

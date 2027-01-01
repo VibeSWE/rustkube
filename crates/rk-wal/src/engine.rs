@@ -134,6 +134,21 @@ const _: () = assert!(core::mem::size_of::<WalEngine<crate::io::MemStore>>() <= 
 
 const _: () = assert!(core::mem::size_of::<Prep>() <= 24);
 
+/// Fast word-wise all-zero check (zero inner bounds checks, auto-vectorizes to AVX2).
+#[inline]
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for c in chunks {
+        if let Ok(arr) = <[u8; 8]>::try_from(c) {
+            if u64::from_ne_bytes(arr) != 0 {
+                return false;
+            }
+        }
+    }
+    rem.iter().all(|&b| b == 0)
+}
+
 /// Preparation of the slot the next activation takes ([`WalEngine::prepare_step`]): its old
 /// header is already durably zero (the slot is [`SlotState::Unused`]) and its data region is
 /// cleared up to `next`; the slot is **ready** once `next >= segment_len`.
@@ -144,6 +159,9 @@ struct Prep {
     /// The slot's contents are unknown (unused at open, or left by a cut mid-preparation):
     /// read each chunk and write zeros only where it is not already zero.
     verify: bool,
+    /// At least one chunk in this slot has been staged with `write_staged` and awaits the
+    /// final `sync_slot` barrier when `next >= segment_len`.
+    dirty: bool,
 }
 
 /// Largest preparation write ([`WalEngine::prepare_step`]): bounds how long one background
@@ -229,7 +247,8 @@ impl<S: BlockStore> WalEngine<S> {
 
     /// Like [`Self::open`], but streams every surviving record in the recovered chain (and
     /// every independently readable record in orphan segments) to `validate` **before**
-    /// [`BlockStore::prepare_for_writes`] or any slot scrub. If `validate` returns
+    /// [`BlockStore::prepare_for_writes`] or any slot scrub — during the single recovery
+    /// scan pass so segments are never read or CRC-checked twice. If `validate` returns
     /// [`ControlFlow::Break`], open stops immediately with zero bytes written and returns
     /// `Ok(None)`.
     pub fn open_checked(
@@ -237,35 +256,50 @@ impl<S: BlockStore> WalEngine<S> {
         opts: EngineOptions,
         mut validate: impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
     ) -> Result<Option<Self>> {
-        let mut eng = Self::recovered(store, opts.chain_break, Some(opts.compacted_index))?;
+        let mut cb = |rec: RecordRef<'_>, _live: bool| validate(rec);
+        Self::open_with_scan(store, opts, &mut cb)
+    }
+
+    /// Single-pass open + format validation + live-record replay: streams every record of
+    /// every live segment (`live == true`, in ascending log order `first_index..=durable_index`)
+    /// and every independently readable record of every orphan segment (`live == false`) to
+    /// `on_record` **during** the single recovery scan pass, before
+    /// [`BlockStore::prepare_for_writes`] or any slot scrub.
+    ///
+    /// If `on_record` returns [`ControlFlow::Break`], recovery finishes its read-only header,
+    /// chain-break, interior-damage, and compaction-floor checks (preserving exact error
+    /// precedence) and then returns `Ok(None)` with zero bytes written.
+    pub fn open_checked_and_replay(
+        store: S,
+        opts: EngineOptions,
+        mut on_record: impl FnMut(RecordRef<'_>, bool) -> ControlFlow<()>,
+    ) -> Result<Option<Self>> {
+        Self::open_with_scan(store, opts, &mut on_record)
+    }
+
+    fn open_with_scan(
+        store: S,
+        opts: EngineOptions,
+        on_record: &mut dyn FnMut(RecordRef<'_>, bool) -> ControlFlow<()>,
+    ) -> Result<Option<Self>> {
+        let mut aborted = false;
+        let mut sink = |rec: RecordRef<'_>, live: bool| {
+            if !aborted && on_record(rec, live).is_break() {
+                aborted = true;
+            }
+        };
+        let mut eng = Self::recovered_with(
+            store,
+            opts.chain_break,
+            Some(opts.compacted_index),
+            &mut sink,
+        )?;
         eng.check_interior_damage(opts.chain_break, opts.compacted_index)?;
         let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
+        if aborted {
+            return Ok(None);
+        }
         eng.compacted_index = opts.compacted_index;
-        let from = eng.first_index();
-        let to = eng.durable_index();
-        if from <= to {
-            let mut aborted = false;
-            eng.replay(from, to, |rec| {
-                if validate(rec).is_break() {
-                    aborted = true;
-                    ControlFlow::Break(())
-                } else {
-                    ControlFlow::Continue(())
-                }
-            })?;
-            if aborted {
-                return Ok(None);
-            }
-        }
-        let slots = eng.geo.slots;
-        for slot in 0..slots {
-            let SlotState::Orphan(h) = eng.slot_state(slot) else {
-                continue;
-            };
-            if eng.scan_orphan_records(&h, &mut validate)? {
-                return Ok(None);
-            }
-        }
         eng.store.prepare_for_writes()?;
         eng.clear_transition_headers()?;
         eng.scrub_slots(reset_to.is_some())?;
@@ -302,6 +336,16 @@ impl<S: BlockStore> WalEngine<S> {
     /// floor (`None` when unknown: a read-only open), used only to recognise an interrupted
     /// slot transition.
     fn recovered(store: S, chain_break: ChainBreakPolicy, floor: Option<u64>) -> Result<Self> {
+        let mut noop = |_: RecordRef<'_>, _: bool| {};
+        Self::recovered_with(store, chain_break, floor, &mut noop)
+    }
+
+    fn recovered_with(
+        store: S,
+        chain_break: ChainBreakPolicy,
+        floor: Option<u64>,
+        on_record: &mut dyn FnMut(RecordRef<'_>, bool),
+    ) -> Result<Self> {
         let geo = store.geometry().validate()?;
         let slots = usize::try_from(geo.slots)
             .map_err(|_e| err(WalErrorKind::InvalidConfig, "slots over usize"))?;
@@ -332,7 +376,7 @@ impl<S: BlockStore> WalEngine<S> {
             prep: Prep::default(),
             prep_buf: AlignedBuf::zeroed(BLOCK),
         };
-        eng.recover(floor)?;
+        eng.recover(floor, on_record)?;
         if eng.report.chain_break() && chain_break == ChainBreakPolicy::Refuse {
             return Err(err(
                 WalErrorKind::Corrupt,
@@ -381,7 +425,11 @@ impl<S: BlockStore> WalEngine<S> {
     }
 
     /// Read-only recovery (steps 1–4 of [`crate::recovery`]).
-    fn recover(&mut self, floor: Option<u64>) -> Result<()> {
+    fn recover(
+        &mut self,
+        floor: Option<u64>,
+        on_record: &mut dyn FnMut(RecordRef<'_>, bool),
+    ) -> Result<()> {
         // (epoch, slot, header, (minor, large-frame segment)).
         let mut candidates: Vec<(u64, u32, SegmentHeader, (u8, bool))> =
             Vec::with_capacity(self.slots.len());
@@ -411,12 +459,14 @@ impl<S: BlockStore> WalEngine<S> {
         };
         let mut prev: Option<SegmentInfo> = None;
         let mut newest: Option<(SegmentHeader, (u8, bool))> = None;
+        let mut newest_win = Window::default();
         for &(_, slot, h, kind) in &candidates {
             let continues = prev.is_none_or(|p| {
                 h.epoch > p.epoch && h.base_seq == p.next_seq && h.base_index == p.next_index
             });
             if !continues || rep.orphan_segments > 0 {
-                let (_, stop, _) = self.scan_segment(&h)?;
+                let (_, stop, _, _) = self.scan_segment(&h, false, on_record)?;
+                newest_win = Window::default();
                 if let StopReason::Frame(FrameError::UnknownRecordKind(_)) = stop {
                     return Err(unsupported_format(None));
                 }
@@ -424,7 +474,7 @@ impl<S: BlockStore> WalEngine<S> {
                 self.set_slot(slot, SlotState::Orphan(h));
                 continue;
             }
-            let (info, stop, frames) = self.scan_segment(&h)?;
+            let (info, stop, frames, win) = self.scan_segment(&h, true, on_record)?;
             if let StopReason::Frame(FrameError::UnknownRecordKind(_)) = stop {
                 return Err(unsupported_format(None));
             }
@@ -441,20 +491,22 @@ impl<S: BlockStore> WalEngine<S> {
             self.chain.push_back(slot);
             prev = Some(info);
             newest = Some((h, kind));
+            newest_win = win;
         }
         // The recovered chain's index range (its first index, its next index).
         let span = prev.map(|p| (rep.first_index, p.next_index));
         for slot in 0..self.geo.slots {
-            if matches!(self.slot_state(slot), SlotState::Corrupt)
-                && self.interrupted_transition(slot, span, rep.max_epoch, floor)?
-            {
-                self.set_slot(slot, SlotState::Unused);
-                rep.corrupt_headers = rep.corrupt_headers.saturating_sub(1);
+            if matches!(self.slot_state(slot), SlotState::Corrupt) {
+                newest_win = Window::default();
+                if self.interrupted_transition(slot, span, rep.max_epoch, floor)? {
+                    self.set_slot(slot, SlotState::Unused);
+                    rep.corrupt_headers = rep.corrupt_headers.saturating_sub(1);
+                }
             }
         }
         rep.interior_damage = match (prev, newest, rep.tail_stop) {
             (Some(p), Some((h, kind)), Some(StopReason::Frame(e))) => {
-                self.scan_tail(&h, kind, &p, e)?
+                self.scan_tail(&h, kind, &p, e, newest_win)?
             }
             _ => None,
         };
@@ -514,11 +566,7 @@ impl<S: BlockStore> WalEngine<S> {
         let mut off = BLOCK_U64;
         while seg_len.saturating_sub(off) >= BLOCK_U64 {
             self.fill(&mut win, slot, off, BLOCK)?;
-            if win
-                .view(self.buf.as_slice(), off, BLOCK)
-                .iter()
-                .any(|&b| b != 0)
-            {
+            if !is_all_zero(win.view(self.buf.as_slice(), off, BLOCK)) {
                 break;
             }
             off = off.saturating_add(BLOCK_U64);
@@ -579,18 +627,35 @@ impl<S: BlockStore> WalEngine<S> {
             .unwrap_or(SlotState::Corrupt)
     }
 
-    /// Scans one segment from block 1 to its first invalid frame.
-    fn scan_segment(&mut self, h: &SegmentHeader) -> Result<(SegmentInfo, StopReason, u64)> {
+    /// Scans one segment from block 1 to its first invalid frame, delivering every
+    /// validated record to `on_record` directly from the in-memory read window.
+    fn scan_segment(
+        &mut self,
+        h: &SegmentHeader,
+        live: bool,
+        on_record: &mut dyn FnMut(RecordRef<'_>, bool),
+    ) -> Result<(SegmentInfo, StopReason, u64, Window)> {
         let mut info = SegmentInfo::activated(h);
         let mut win = Window::default();
         let mut frames = 0u64;
         loop {
-            match self.read_frame(&mut win, info.slot, info.end_offset, &info)? {
+            let off = info.end_offset;
+            match self.read_frame(&mut win, info.slot, off, &info)? {
                 Step::Frame(fh) => {
                     info.advance(&fh);
                     frames = frames.saturating_add(1);
+                    let plen = usize::try_from(fh.payload_len).unwrap_or(0);
+                    let frame = win.view(
+                        self.buf.as_slice(),
+                        off,
+                        FRAME_HEADER_LEN.saturating_add(plen),
+                    );
+                    let payload = frame.get(FRAME_HEADER_LEN..).unwrap_or_default();
+                    for rec in Records::new(payload, fh.first_index) {
+                        on_record(rec, live);
+                    }
                 }
-                Step::Stop(stop) => return Ok((info, stop, frames)),
+                Step::Stop(stop) => return Ok((info, stop, frames, win)),
             }
         }
     }
@@ -632,6 +697,7 @@ impl<S: BlockStore> WalEngine<S> {
         (minor, large): (u8, bool),
         at: &SegmentInfo,
         stop: FrameError,
+        mut win: Window,
     ) -> Result<Option<InteriorDamage>> {
         let off = at.end_offset;
         let cap = self.frame_cap(large);
@@ -644,7 +710,6 @@ impl<S: BlockStore> WalEngine<S> {
             })
         };
         if minor < MINOR_ZEROED {
-            let mut win = Window::default();
             self.fill(&mut win, at.slot, off, BLOCK)?;
             let first = win.view(self.buf.as_slice(), off, BLOCK);
             let announced = peek_frame_header(first).filter(|fh| {
@@ -655,29 +720,41 @@ impl<S: BlockStore> WalEngine<S> {
                     && u64::from(fh.frame_len) <= cap.min(avail)
             });
             let credible = match announced {
-                Some(fh) => self.torn_extent(at.slot, off, &fh)?.then_some(fh),
+                Some(fh) => {
+                    let ok = self.torn_extent(at.slot, off, &fh)?;
+                    win = Window::default();
+                    ok.then_some(fh)
+                }
                 None => None,
             };
             let from = credible.map_or(off.saturating_add(cap), |fh| {
                 off.saturating_add(u64::from(fh.frame_len))
             });
-            return Ok(self.evidence_after(h, at, from, false)?.and_then(damage));
+            return Ok(self
+                .evidence_after(h, at, from, false, win)?
+                .and_then(damage));
         }
-        let from = match self.inflight(at, cap.min(avail))? {
+        let from = match self.inflight(&mut win, at, cap.min(avail))? {
             InflightExtent::Unknown => off.saturating_add(cap),
             InflightExtent::Frame(flen) => off.saturating_add(u64::from(flen)),
             InflightExtent::Contradicts => return Ok(damage(u64::MAX)),
         };
-        Ok(self.evidence_after(h, at, from, true)?.and_then(damage))
+        Ok(self
+            .evidence_after(h, at, from, true, win)?
+            .and_then(damage))
     }
 
     /// [`inflight_extent`] of the stop of a zero-initialised newest segment: judged on its
     /// first block, then on the whole frame once its length is known (at most `max_len`).
-    fn inflight(&mut self, at: &SegmentInfo, max_len: u64) -> Result<InflightExtent> {
+    fn inflight(
+        &mut self,
+        win: &mut Window,
+        at: &SegmentInfo,
+        max_len: u64,
+    ) -> Result<InflightExtent> {
         let off = at.end_offset;
         let max = usize::try_from(max_len).unwrap_or(usize::MAX);
-        let mut win = Window::default();
-        self.fill(&mut win, at.slot, off, BLOCK)?;
+        self.fill(win, at.slot, off, BLOCK)?;
         let first = inflight_extent(win.view(self.buf.as_slice(), off, BLOCK), at.expect(), max);
         let flen = match first {
             InflightExtent::Frame(flen) if flen as usize > BLOCK => flen as usize,
@@ -685,9 +762,9 @@ impl<S: BlockStore> WalEngine<S> {
         };
         if flen > self.buf.len() {
             self.buf.ensure(flen)?;
+            *win = Window::default();
         }
-        let mut win = Window::default();
-        self.fill(&mut win, at.slot, off, flen)?;
+        self.fill(win, at.slot, off, flen)?;
         let bytes = win.view(self.buf.as_slice(), off, flen);
         Ok(inflight_extent(bytes, at.expect(), max))
     }
@@ -730,16 +807,16 @@ impl<S: BlockStore> WalEngine<S> {
         at: &SegmentInfo,
         from: u64,
         strict: bool,
+        mut win: Window,
     ) -> Result<Option<u64>> {
         let seg_len = self.geo.segment_len;
-        let mut win = Window::default();
         let mut off = from;
         let mut last_hidden: Option<u64> = None;
         while seg_len.saturating_sub(off) >= BLOCK_U64 {
             self.fill(&mut win, at.slot, off, BLOCK)?;
             let block = win.view(self.buf.as_slice(), off, BLOCK);
             let mut step = BLOCK_U64;
-            if block.iter().any(|&b| b != 0) {
+            if !is_all_zero(block) {
                 let avail = seg_len.saturating_sub(off);
                 let mut proven = None;
                 if let Some(fh) = peek_frame_header(block).filter(|fh| {
@@ -820,39 +897,9 @@ impl<S: BlockStore> WalEngine<S> {
         Ok(false)
     }
 
-    /// Streams every independently readable record of orphan segment `h` to `f` without
-    /// modifying engine state or media. Returns `true` if `f` requested an early stop.
-    fn scan_orphan_records(
-        &mut self,
-        h: &SegmentHeader,
-        f: &mut impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
-    ) -> Result<bool> {
-        let mut at = SegmentInfo::activated(h);
-        let mut win = Window::default();
-        loop {
-            let off = at.end_offset;
-            match self.read_frame(&mut win, at.slot, off, &at)? {
-                Step::Frame(fh) => {
-                    at.advance(&fh);
-                    let plen = usize::try_from(fh.payload_len).unwrap_or(0);
-                    let frame = win.view(
-                        self.buf.as_slice(),
-                        off,
-                        FRAME_HEADER_LEN.saturating_add(plen),
-                    );
-                    let payload = frame.get(FRAME_HEADER_LEN..).unwrap_or_default();
-                    for rec in Records::new(payload, fh.first_index) {
-                        if f(rec).is_break() {
-                            return Ok(true);
-                        }
-                    }
-                }
-                Step::Stop(_) => return Ok(false),
-            }
-        }
-    }
-
-    /// Makes the window hold `need` bytes at `off` of `slot` (reads up to one buffer).
+    /// Makes the window hold `need` bytes at `off` of `slot` (reads up to one buffer,
+    /// shifting any unread suffix already buffered to avoid re-reading overlapping bytes
+    /// across window boundaries).
     fn fill(&mut self, win: &mut Window, slot: u32, off: u64, need: usize) -> Result<()> {
         if win.covers(slot, off, need) {
             return Ok(());
@@ -865,8 +912,24 @@ impl<S: BlockStore> WalEngine<S> {
                 "read window smaller than frame",
             ));
         }
-        let dst = self.buf.as_mut_slice().get_mut(..want).unwrap_or_default();
-        self.store.read_at(slot, off, dst)?;
+        let buf = self.buf.as_mut_slice();
+        // Reuse any unread suffix already in `buf` (an invalid `Window` has `len == 0`,
+        // `!win.covers` with `want >= need` guarantees `keep < want`, and all offsets/sizes
+        // are `BLOCK`-aligned).
+        let keep = if win.slot == slot {
+            off.checked_sub(win.start)
+                .and_then(|d| usize::try_from(d).ok())
+                .filter(|&rel| buf.get(rel..win.len).is_some())
+                .map_or(0, |rel| {
+                    buf.copy_within(rel..win.len, 0);
+                    win.len.saturating_sub(rel)
+                })
+        } else {
+            0
+        };
+        let dst = buf.get_mut(keep..want).unwrap_or_default();
+        self.store
+            .read_at(slot, off.saturating_add(keep as u64), dst)?;
         *win = Window {
             slot,
             start: off,
@@ -989,23 +1052,30 @@ impl<S: BlockStore> WalEngine<S> {
     }
 
     /// Durably zeroes `slot`'s data region **head-first**: block 1 (the first frame's header)
-    /// in a write of its own, then `block 2 ..` in ascending buffer-sized chunks. The first
-    /// write alone empties the segment for every later scan, even if a power cut tears a later
-    /// multi-block write (see [`Self::scrub_slots`]).
+    /// in a durable write of its own, then `block 2 ..` staged in ascending buffer-sized
+    /// chunks followed by a single [`BlockStore::sync_slot`]. The first write alone empties
+    /// the segment for every later scan, even if a power cut tears or reorders later writes,
+    /// and the trailing `sync_slot` makes the whole data region durable before Phase 2 clears
+    /// block 0 (see [`Self::scrub_slots`]).
     fn zero_data_blocks(&mut self, slot: u32) -> Result<()> {
         let chunk = (self.buf.len() as u64).max(BLOCK_U64);
         self.buf.as_mut_slice().fill(0);
         let end = self.geo.segment_len;
-        let mut start = BLOCK_U64;
-        let mut step = BLOCK_U64;
-        // PERF-ALLOW(durable-write-in-loop): crash-consistency head-first zeroing protocol (block 1 must land durably before tail chunks; bounded by scratch `self.buf`).
+        if let Some(block1) = self.buf.as_slice().get(..BLOCK) {
+            self.store.write_durable(slot, BLOCK_U64, block1)?;
+        }
+        let mut start = BLOCK_U64.saturating_add(BLOCK_U64);
+        let mut staged = false;
         while start < end {
-            let stop = start.saturating_add(step).min(end);
+            let stop = start.saturating_add(chunk).min(end);
             let len = usize::try_from(stop - start).unwrap_or(0);
             let zeros = self.buf.as_slice().get(..len).unwrap_or_default();
-            self.store.write_durable(slot, start, zeros)?;
+            self.store.write_staged(slot, start, zeros)?;
+            staged = true;
             start = stop;
-            step = chunk;
+        }
+        if staged {
+            self.store.sync_slot(slot)?;
         }
         Ok(())
     }
@@ -1022,6 +1092,7 @@ impl<S: BlockStore> WalEngine<S> {
     fn clear_transition_headers(&mut self) -> Result<()> {
         for slot in 0..self.geo.slots {
             if matches!(self.slot_state(slot), SlotState::Unused)
+                && !self.store.is_slot_freshly_zero(slot)
                 && self.read_header(slot)? != HeaderState::Unused
             {
                 self.zero_header(slot)?;
@@ -1039,11 +1110,7 @@ impl<S: BlockStore> WalEngine<S> {
             self.poisoned = true;
             return Err(e);
         }
-        let zero = self
-            .buf
-            .as_slice()
-            .get(..BLOCK)
-            .is_some_and(|b| b.iter().all(|&x| x == 0));
+        let zero = self.buf.as_slice().get(..BLOCK).is_some_and(is_all_zero);
         if zero {
             return Ok(());
         }
@@ -1607,10 +1674,16 @@ impl<S: BlockStore> WalEngine<S> {
             }
             SlotState::Orphan(_) | SlotState::Corrupt => return Ok(None),
         };
+        let next = if verify && self.store.is_slot_freshly_zero(slot) {
+            self.geo.segment_len
+        } else {
+            BLOCK_U64
+        };
         self.prep = Prep {
             slot: Some(slot),
-            next: BLOCK_U64,
+            next,
             verify,
+            dirty: false,
         };
         Ok(Some(slot))
     }
@@ -1647,18 +1720,26 @@ impl<S: BlockStore> WalEngine<S> {
                 bytes.fill(0);
                 return Err(e);
             }
-            bytes.iter().any(|&b| b != 0)
+            !is_all_zero(bytes)
         } else {
             true
         };
         if dirty {
             bytes.fill(0);
-            if let Err(e) = self.store.write_durable(slot, start, bytes) {
+            if let Err(e) = self.store.write_staged(slot, start, bytes) {
                 self.poisoned = true;
                 return Err(e);
             }
+            self.prep.dirty = true;
         }
         self.prep.next = stop;
+        if self.prep.next >= self.geo.segment_len && self.prep.dirty {
+            if let Err(e) = self.store.sync_slot(slot) {
+                self.poisoned = true;
+                return Err(e);
+            }
+            self.prep.dirty = false;
+        }
         Ok(())
     }
 

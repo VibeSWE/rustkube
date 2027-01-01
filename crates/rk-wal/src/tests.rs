@@ -2548,6 +2548,130 @@ fn multi_frame_batch_uses_staged_writes_and_single_sync_per_segment() {
 }
 
 #[test]
+fn single_pass_open_staged_prep_and_freshly_zero_skip() {
+    struct StatsStore {
+        inner: MemStore,
+        read_bytes: u64,
+        durable: usize,
+        staged: usize,
+        syncs: usize,
+        fresh_zero: Vec<bool>,
+    }
+    impl BlockStore for StatsStore {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+            self.read_bytes += buf.len() as u64;
+            self.inner.read_at(slot, offset, buf)
+        }
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+            if let Some(f) = self.fresh_zero.get_mut(slot as usize) {
+                *f = false;
+            }
+            self.durable += 1;
+            self.inner.write_durable(slot, offset, data)
+        }
+        fn write_staged(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+            if let Some(f) = self.fresh_zero.get_mut(slot as usize) {
+                *f = false;
+            }
+            self.staged += 1;
+            self.inner.write_durable(slot, offset, data)
+        }
+        fn sync_slot(&mut self, _slot: u32) -> crate::Result<()> {
+            self.syncs += 1;
+            Ok(())
+        }
+        fn is_slot_freshly_zero(&self, slot: u32) -> bool {
+            self.fresh_zero.get(slot as usize).copied().unwrap_or(false)
+        }
+    }
+
+    // 1) Freshly created zero slots skip redundant read verification during `open`.
+    let seg_len = 4 << 20;
+    let mut fresh = StatsStore {
+        inner: mem(seg_len, 3),
+        read_bytes: 0,
+        durable: 0,
+        staged: 0,
+        syncs: 0,
+        fresh_zero: vec![true; 3],
+    };
+    {
+        let mut eng = WalEngine::open(&mut fresh, EngineOptions::default()).unwrap();
+        // Write ~2.5 MiB into slot 0 so reopening has real payload to scan.
+        let payload = vec![0x5Au8; 256 * 1024];
+        drop(eng);
+        // Only the 3 × 4 KiB header reads happen during recovery; no 4 MiB verify scan.
+        assert_eq!(fresh.read_bytes, 3 * crate::frame::BLOCK_U64);
+        assert_eq!(fresh.durable, 0);
+        assert_eq!(fresh.staged, 0);
+        eng = WalEngine::open(&mut fresh, EngineOptions::default()).unwrap();
+        for _ in 0..10 {
+            let mut b = BatchBuf::new();
+            assert!(b.push(WalRecordKind::Entry, &payload));
+            eng.commit(&b).unwrap();
+        }
+    }
+    let payload_len = 256 * 1024;
+
+    // 2) `open_checked_and_replay` scans slot 0's payload ONCE (not 2x/3x), while
+    //    `prepare_all` on a retired multi-chunk segment stages all chunks + 1 `sync_slot`.
+    fresh.fresh_zero = vec![false; 3];
+    fresh.read_bytes = 0;
+    fresh.durable = 0;
+    fresh.staged = 0;
+    fresh.syncs = 0;
+    let mut seen_live = Vec::new();
+    {
+        let _eng = WalEngine::open_checked_and_replay(
+            &mut fresh,
+            EngineOptions {
+                chain_break: ChainBreakPolicy::Refuse,
+                compacted_index: 0,
+            },
+            |rec, live| {
+                assert!(live);
+                seen_live.push((rec.index, rec.data.len()));
+                ControlFlow::Continue(())
+            },
+        )
+        .unwrap()
+        .unwrap();
+    }
+    assert_eq!(seen_live.len(), 10);
+    assert_eq!(seen_live[0], (1, payload_len));
+    assert_eq!(seen_live[9], (10, payload_len));
+    // Single pass reads slot 0 (~4 MiB, with zero re-reads across 1 MiB window boundaries)
+    // plus verifies unused slot 1 (~4 MiB) and 4 KiB headers.
+    assert!(
+        fresh.read_bytes <= 2 * seg_len + 4 * crate::frame::BLOCK_U64,
+        "expected single-pass scan without window re-reads, read {} bytes",
+        fresh.read_bytes
+    );
+
+    // 3) Dirtying unused slot 1 so `prepare_all` must clear all 4 chunks of 1 MiB:
+    //    uses `write_staged` for the chunks + 1 `sync_slot` instead of 4 `write_durable`s.
+    {
+        let img = fresh.inner.image_mut(1).unwrap();
+        img[BLOCK] = 1;
+        img[BLOCK + (1 << 20)] = 2;
+        img[BLOCK + (2 << 20)] = 3;
+        img[BLOCK + (3 << 20)] = 4;
+    }
+    fresh.durable = 0;
+    fresh.staged = 0;
+    fresh.syncs = 0;
+    {
+        let _eng = WalEngine::open(&mut fresh, EngineOptions::default()).unwrap();
+    }
+    assert_eq!(fresh.durable, 0, "prep chunks must use write_staged");
+    assert_eq!(fresh.staged, 4, "all 4 dirty 1 MiB chunks staged");
+    assert_eq!(fresh.syncs, 1, "single sync_slot barrier for whole segment");
+}
+
+#[test]
 fn batch_buf_push_with_encodes_checks_limit_and_rolls_back() {
     let mut batch = BatchBuf::new();
     // Exact limit boundary (`data_len == max_record_len`) succeeds.
@@ -2609,4 +2733,67 @@ fn batch_buf_push_with_encodes_checks_limit_and_rolls_back() {
             (WalRecordKind::Entry, b"beta".to_vec()),
         ]
     );
+}
+
+#[test]
+fn is_all_zero_checks_aligned_chunks_and_trailing_remainder_bytes() {
+    use crate::engine::is_all_zero;
+
+    assert!(is_all_zero(&[]));
+    for len in [1usize, 3, 7, 8, 9, 11, 16, 19] {
+        let mut buf = vec![0u8; len];
+        assert!(is_all_zero(&buf), "all-zero len={len}");
+        for pos in 0..len {
+            buf[pos] = 1;
+            assert!(!is_all_zero(&buf), "non-zero at pos={pos} len={len}");
+            buf[pos] = 0;
+        }
+    }
+}
+
+#[test]
+fn activation_refuses_and_poisons_when_target_header_block_is_non_zero() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    struct DirtyHeaderStore {
+        inner: MemStore,
+        corrupt_slot0: Rc<Cell<bool>>,
+    }
+    impl BlockStore for DirtyHeaderStore {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+            self.inner.read_at(slot, offset, buf)?;
+            if self.corrupt_slot0.get() && slot == 0 && offset == 0 {
+                if let Some(first) = buf.first_mut() {
+                    *first = 0xAA;
+                }
+            }
+            Ok(())
+        }
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+            self.inner.write_durable(slot, offset, data)
+        }
+    }
+
+    let corrupt_slot0 = Rc::new(Cell::new(false));
+    let store = DirtyHeaderStore {
+        inner: mem(16 << 10, 3),
+        corrupt_slot0: Rc::clone(&corrupt_slot0),
+    };
+    let mut eng = WalEngine::open(store, EngineOptions::default()).unwrap();
+    let writes_before = eng.store().inner.writes();
+    corrupt_slot0.set(true);
+
+    let mut batch = BatchBuf::new();
+    assert!(batch.push(WalRecordKind::Entry, b"entry"));
+    let err = eng.commit(&batch).unwrap_err();
+    assert_eq!(err.kind(), WalErrorKind::Corrupt);
+    assert_eq!(eng.store().inner.writes(), writes_before);
+
+    // Engine must stay poisoned on subsequent commits.
+    let second = eng.commit(&batch).unwrap_err();
+    assert_eq!(second.kind(), WalErrorKind::Poisoned);
 }

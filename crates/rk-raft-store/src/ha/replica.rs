@@ -137,7 +137,7 @@ use rk_store_api::{
 };
 use rk_wal::{BlockStore, ChainBreakPolicy, RecoveryReport};
 
-use crate::checkpoint::{CheckpointStager, CheckpointStore, is_ambiguous_publish};
+use crate::checkpoint::{CheckpointStore, is_ambiguous_publish};
 use crate::codec::{BatchMutation, EntryKind};
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
 use crate::ha::conf::{ConfChange, Membership, NodeId};
@@ -154,10 +154,8 @@ use crate::ha::persist::{
 };
 use crate::ha::snapshot::{
     HaSnapMeta, RunOutcome, SnapshotBlob, SnapshotInfo, SnapshotLimits, SnapshotRun, SnapshotTask,
-    carries_local_membership_flags, decode_snapshot, decode_snapshot_meta,
-    encode_bounded_with_ttls, publish_blob, publish_blob_unlocked, rewrite_local_meta,
-    rewrite_min_replay_lsn, rewrite_wal_floor, scan_snapshots_streaming, wire_blob,
-    wire_blob_from_vec,
+    decode_snapshot_meta, encode_bounded_with_ttls, publish_blob, rewrite_local_meta,
+    rewrite_min_replay_lsn, scan_snapshots_streaming, wire_blob, wire_blob_from_vec,
 };
 use crate::raft::{
     Applied, Tentative, apply_entry, kv_of, next_instance_id, outcome_to_proposal_result,
@@ -422,226 +420,11 @@ pub enum Response {
     Transfer(core::result::Result<NodeId, StoreError>),
 }
 
-/// Off-loop task to load the newest local snapshot and convert it to wire form for
-/// streaming to a lagging peer.
-#[derive(Clone, Debug)]
-pub struct SnapshotLoadTask {
-    index: u64,
-    read_limit: u64,
-    max_wire_bytes: u64,
-    owner: u64,
-}
-
-/// Result of running a [`SnapshotLoadTask`].
-#[derive(Debug)]
-pub struct SnapshotLoadResult {
-    index: u64,
-    blob: Option<Arc<SnapshotBlob>>,
-}
-
-impl SnapshotLoadTask {
-    /// Reads the snapshot under `ckpts`, releases the mutex, and validates + converts it
-    /// to wire form outside the lock.
-    pub(crate) fn run<C: CheckpointStore>(self, ckpts: &std::sync::Mutex<C>) -> SnapshotLoadResult {
-        let raw = {
-            let mut store = ckpts.lock().unwrap_or_else(PoisonError::into_inner);
-            if store.bound_owner() != self.owner {
-                return SnapshotLoadResult {
-                    index: self.index,
-                    blob: None,
-                };
-            }
-            store.read(self.index, self.read_limit).ok()
-        };
-        let blob = raw
-            .and_then(|bytes| wire_blob_from_vec(bytes).ok())
-            .filter(|w| u64::try_from(w.bytes.len()).unwrap_or(u64::MAX) <= self.max_wire_bytes)
-            .map(Arc::new);
-        SnapshotLoadResult {
-            index: self.index,
-            blob,
-        }
-    }
-}
-
-/// Off-loop task to decode, restore into a fresh `MvccCacher`, re-seal and durably
-/// publish a snapshot received from the leader.
-#[derive(Debug)]
-pub struct SnapshotInstallTask {
-    index: u64,
-    term: u64,
-    data: Bytes,
-    cluster_id: u64,
-    own_lineage: u64,
-    may_adopt_lineage: bool,
-    max_snapshot_raw_bytes: u64,
-    max_snapshot_file_bytes: u64,
-    mvcc_cfg: MvccConfig,
-    secondary_index: Option<SecondaryIndexConfig>,
-    now_ms: u64,
-    floor: u64,
-    gate: Arc<AtomicU64>,
-    owner: u64,
-}
-
-pub(crate) enum SnapshotInstallOutcome {
-    Installed {
-        index: u64,
-        term: u64,
-        lineage_id: u64,
-        membership: Membership,
-        mvcc: MvccCacher,
-        ttls: TtlIndex,
-        compacted_rev: Revision,
-        floor: u64,
-        info: SnapshotInfo,
-    },
-    Rejected,
-    AmbiguousPublish,
-}
-
-/// Result of running a [`SnapshotInstallTask`].
-pub struct SnapshotInstallResult(pub(crate) SnapshotInstallOutcome);
-
-impl core::fmt::Debug for SnapshotInstallResult {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match &self.0 {
-            SnapshotInstallOutcome::Installed { index, term, .. } => f
-                .debug_struct("SnapshotInstallResult::Installed")
-                .field("index", index)
-                .field("term", term)
-                .finish(),
-            SnapshotInstallOutcome::Rejected => f.write_str("SnapshotInstallResult::Rejected"),
-            SnapshotInstallOutcome::AmbiguousPublish => {
-                f.write_str("SnapshotInstallResult::AmbiguousPublish")
-            }
-        }
-    }
-}
-
-struct PreparedInstall {
-    lineage_id: u64,
-    membership: Membership,
-    mvcc: MvccCacher,
-    ttls: TtlIndex,
-    compacted_rev: Revision,
-    blob: SnapshotBlob,
-    info: SnapshotInfo,
-}
-
-#[allow(clippy::too_many_arguments)]
-fn prepare_snapshot_install(
-    index: u64,
-    term: u64,
-    data: &Bytes,
-    cluster_id: u64,
-    own_lineage: u64,
-    may_adopt_lineage: bool,
-    max_snapshot_raw_bytes: u64,
-    max_snapshot_file_bytes: u64,
-    mvcc_cfg: MvccConfig,
-    secondary_index: Option<SecondaryIndexConfig>,
-    now_ms: u64,
-    floor: u64,
-) -> Option<PreparedInstall> {
-    let (meta, ck) = decode_snapshot(data, max_snapshot_raw_bytes)
-        .ok()
-        .filter(|(m, _)| {
-            // The wire form never carries a local-only membership bit: only this
-            // replica decides what it persists as authoritative. Every wire
-            // snapshot carries its (mandatory) lineage; one of another history never
-            // replaces ours, and only an unassigned joining learner takes one on.
-            m.cluster_id == cluster_id
-                && m.index == index
-                && m.term == term
-                && !m.membership.voters().is_empty()
-                && !carries_local_membership_flags(data)
-                && m.lineage_id != 0
-                && (m.lineage_id == own_lineage || (own_lineage == 0 && may_adopt_lineage))
-        })?;
-    let mut ttls = TtlIndex::new();
-    ttls.restore_from_checkpoint(&ck, now_ms);
-    let builder = MvccCacher::builder().config(mvcc_cfg);
-    let builder = match secondary_index {
-        Some(idx) => builder.index_config(idx),
-        None => builder,
-    };
-    let mvcc = builder.restore(ck.meta.current_rev, ck.entries).ok()?;
-    let lineage_id = meta.lineage_id;
-    let bytes = rewrite_wal_floor(data, floor, true, true, lineage_id).ok()?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_snapshot_file_bytes {
-        return None;
-    }
-    let blob = SnapshotBlob {
-        index,
-        term,
-        crc: rk_wal::crc32c(&bytes),
-        bytes,
-    };
-    let info = SnapshotInfo {
-        index,
-        term,
-        // Installed snapshot has `min_replay_lsn == 0`, so local and wire lengths match.
-        wire_len: u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX),
-        streamable: !meta.membership.voters().is_empty() && lineage_id != 0,
-    };
-    Some(PreparedInstall {
-        lineage_id,
-        membership: meta.membership,
-        mvcc,
-        ttls,
-        compacted_rev: ck.meta.compacted_rev,
-        blob,
-        info,
-    })
-}
-
-impl SnapshotInstallTask {
-    /// Decodes, restores the B+tree and secondary index, re-seals, and durably publishes
-    /// the snapshot completely off the event loop (and `.tmp` write + `sync_all()` outside
-    /// `ckpts`'s mutex when `stager` is available).
-    pub(crate) fn run<C: CheckpointStore>(
-        self,
-        ckpts: &std::sync::Mutex<C>,
-        stager: Option<&dyn CheckpointStager>,
-    ) -> SnapshotInstallResult {
-        let Some(prep) = prepare_snapshot_install(
-            self.index,
-            self.term,
-            &self.data,
-            self.cluster_id,
-            self.own_lineage,
-            self.may_adopt_lineage,
-            self.max_snapshot_raw_bytes,
-            self.max_snapshot_file_bytes,
-            self.mvcc_cfg,
-            self.secondary_index,
-            self.now_ms,
-            self.floor,
-        ) else {
-            return SnapshotInstallResult(SnapshotInstallOutcome::Rejected);
-        };
-        let outcome =
-            match publish_blob_unlocked(ckpts, stager, &self.gate, self.owner, &prep.blob, &[]) {
-                Ok(Some(())) => SnapshotInstallOutcome::Installed {
-                    index: self.index,
-                    term: self.term,
-                    lineage_id: prep.lineage_id,
-                    membership: prep.membership,
-                    mvcc: prep.mvcc,
-                    ttls: prep.ttls,
-                    compacted_rev: prep.compacted_rev,
-                    floor: self.floor,
-                    info: prep.info,
-                },
-                Err(e) if e.io().is_some_and(is_ambiguous_publish) => {
-                    SnapshotInstallOutcome::AmbiguousPublish
-                }
-                _ => SnapshotInstallOutcome::Rejected,
-            };
-        SnapshotInstallResult(outcome)
-    }
-}
+mod snap_io;
+use snap_io::{SnapshotInstallOutcome, prepare_snapshot_install};
+pub use snap_io::{
+    SnapshotInstallResult, SnapshotInstallTask, SnapshotLoadResult, SnapshotLoadTask,
+};
 
 /// Everything the driver must act on after [`Replica::advance`].
 #[derive(Debug, Default)]
@@ -1216,6 +999,7 @@ impl Replica {
     ) -> Result<()> {
         if !matches!(base.origin, BaseOrigin::NoSnapshot)
             || cfg.initial_voters.as_slice() == [cfg.node.id]
+            || base.sidecar.lineage_id != 0
         {
             return Ok(());
         }
@@ -1500,6 +1284,79 @@ impl Replica {
         Ok(())
     }
 
+    fn apply_single_node_upgrade_entries(
+        base: &mut Base,
+        rec: &Recovered,
+        target: u64,
+    ) -> Result<()> {
+        const MAX_UPGRADE_BATCH: usize = 256;
+        let flags = TxnReturnFlags {
+            return_prev: false,
+            return_current: false,
+        };
+        let div_err = || {
+            err(
+                ErrorKind::Replay,
+                "state-machine divergence during single-node upgrade",
+            )
+        };
+        let flush = |batch: &mut Vec<CommittedEntry>, mvcc: &MvccCacher| -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            mvcc.apply_committed_batch(core::mem::take(batch))
+                .map_err(|_diverged| div_err())?;
+            Ok(())
+        };
+        let mut batch: Vec<CommittedEntry> = Vec::new();
+        for idx in (base.at.0 + 1)..=target {
+            let e = rec.log.entry(idx).ok_or_else(|| {
+                err(
+                    ErrorKind::Replay,
+                    "missing log entry during single-node upgrade",
+                )
+            })?;
+            match e.payload().map_err(|ce| {
+                codec_err(
+                    ErrorKind::EntryCorrupt,
+                    "decode entry during single-node upgrade",
+                    ce,
+                )
+            })? {
+                HaPayload::Store(kind) => {
+                    if let Some(ce) = to_committed_entry(&kind, flags) {
+                        base.ttls.apply_kind(&kind, 0);
+                        batch.push(ce);
+                        if batch.len() >= MAX_UPGRADE_BATCH {
+                            flush(&mut batch, &base.mvcc)?;
+                        }
+                    } else {
+                        flush(&mut batch, &base.mvcc)?;
+                        if let Applied::Result(_) =
+                            apply_entry(&base.mvcc, &kind, flags).map_err(|_diverged| div_err())?
+                        {
+                            base.ttls.apply_kind(&kind, 0);
+                            if let EntryKind::Compact { compacted_rev } = kind {
+                                base.compacted_rev = base.compacted_rev.max(compacted_rev);
+                            }
+                        }
+                    }
+                }
+                HaPayload::Conf { change, membership } => {
+                    flush(&mut batch, &base.mvcc)?;
+                    if !membership.reflects(change) {
+                        return Err(err(
+                            ErrorKind::EntryCorrupt,
+                            "invalid membership entry during single-node upgrade",
+                        ));
+                    }
+                    base.membership = membership;
+                }
+            }
+        }
+        flush(&mut batch, &base.mvcc)
+    }
+
     /// Applies the recovered committed prefix on a single-node pre-HA upgrade and
     /// durably publishes an authoritative HA snapshot (`voters = {self.id}`,
     /// `authoritative_membership = true`) at that boundary BEFORE any hard-state sidecar
@@ -1511,51 +1368,7 @@ impl Replica {
         ckpts: &mut dyn CheckpointStore,
     ) -> Result<u64> {
         let target = rec.hard_state.commit.clamp(base.at.0, rec.log.last_index());
-        let flags = TxnReturnFlags {
-            return_prev: false,
-            return_current: false,
-        };
-        for idx in (base.at.0 + 1)..=target {
-            let Some(e) = rec.log.entry(idx) else {
-                return Err(err(
-                    ErrorKind::Replay,
-                    "missing log entry during single-node upgrade",
-                ));
-            };
-            match e.payload() {
-                Ok(HaPayload::Store(kind)) => match apply_entry(&base.mvcc, &kind, flags) {
-                    Ok(Applied::Result(_)) => {
-                        base.ttls.apply_kind(&kind, 0);
-                        if let EntryKind::Compact { compacted_rev } = kind {
-                            base.compacted_rev = base.compacted_rev.max(compacted_rev);
-                        }
-                    }
-                    Ok(Applied::Noop) => {}
-                    Err(_diverged) => {
-                        return Err(err(
-                            ErrorKind::Replay,
-                            "state-machine divergence during single-node upgrade",
-                        ));
-                    }
-                },
-                Ok(HaPayload::Conf { change, membership }) => {
-                    if !membership.reflects(change) {
-                        return Err(err(
-                            ErrorKind::EntryCorrupt,
-                            "invalid membership entry during single-node upgrade",
-                        ));
-                    }
-                    base.membership = membership;
-                }
-                Err(ce) => {
-                    return Err(codec_err(
-                        ErrorKind::EntryCorrupt,
-                        "decode entry during single-node upgrade",
-                        ce,
-                    ));
-                }
-            }
-        }
+        Self::apply_single_node_upgrade_entries(base, rec, target)?;
         let term = rec.log.term(target).unwrap_or(base.at.1);
         let wal_floor = wal_spans_floor(&rec.wal_spans, target).max(base.wal_floor);
         let min_replay_lsn = rec.runs.min_replay_lsn(target).max(base.min_replay_lsn);

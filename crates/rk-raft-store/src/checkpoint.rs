@@ -1465,13 +1465,25 @@ fn drain_trailing_crc(
     Ok(Ok((total, crc, u32::from_le_bytes(tail))))
 }
 
-/// Streaming equivalent of [`check_checkpoint_format`]: verifies the trailing CRC32C and
-/// header format (magic, version, flags) over `r` using a 256 KiB buffer without loading
-/// the file into memory.
-pub(crate) fn verify_checkpoint_format_reader(
+/// Result of [`verify_checkpoint_format_fast_reader`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FormatFastCheck {
+    /// Header carries [`CHECKPOINT_MAGIC`] and a supported `(version, flags)`; the rest
+    /// of the stream was skipped because a known-format older snapshot can never trigger
+    /// [`ErrorKind::UnsupportedFormat`].
+    SupportedHeader,
+}
+
+/// Fast-path streaming format check for older / stale checkpoints whose length was
+/// already bounded by `max_bytes`: reads the 8-byte header and returns
+/// [`FormatFastCheck::SupportedHeader`] immediately when `(magic, version, flags)` is a
+/// format this build understands. Only an unknown version or flag drains the full stream
+/// and verifies the trailing CRC32C to distinguish a genuine future-version file
+/// ([`ErrorKind::UnsupportedFormat`]) from bit rot ([`CodecError::BadCrc`]).
+pub(crate) fn verify_checkpoint_format_fast_reader(
     r: &mut dyn io::Read,
     max_bytes: u64,
-) -> io::Result<core::result::Result<u64, CodecError>> {
+) -> io::Result<core::result::Result<FormatFastCheck, CodecError>> {
     let mut hdr = [0u8; 8];
     let mut got = 0usize;
     while got < hdr.len() {
@@ -1485,14 +1497,6 @@ pub(crate) fn verify_checkpoint_format_reader(
             Err(e) => return Err(e),
         }
     }
-    let prefix = hdr.get(..got).unwrap_or_default();
-    let (total, crc, want_crc) = match drain_trailing_crc(r, prefix, max_bytes)? {
-        Ok(v) => v,
-        Err(e) => return Ok(Err(e)),
-    };
-    if crc != want_crc {
-        return Ok(Err(CodecError::BadCrc));
-    }
     if got < 8 {
         return Ok(Err(CodecError::Truncated));
     }
@@ -1501,14 +1505,24 @@ pub(crate) fn verify_checkpoint_format_reader(
         return Ok(Err(CodecError::BadMagic));
     }
     let version = u16::from_le_bytes([v0, v1]);
-    if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
-        return Ok(Err(CodecError::BadVersion(version)));
-    }
     let flags = u16::from_le_bytes([f0, f1]);
-    if let Err(e) = parse_checkpoint_flags(version, flags) {
-        return Ok(Err(e));
-    }
-    Ok(Ok(total))
+    let unsupported = if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
+        Some(CodecError::BadVersion(version))
+    } else {
+        parse_checkpoint_flags(version, flags).err()
+    };
+    let Some(format_err) = unsupported else {
+        return Ok(Ok(FormatFastCheck::SupportedHeader));
+    };
+    let (_, crc, want_crc) = match drain_trailing_crc(r, &hdr, max_bytes)? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(Err(if crc == want_crc {
+        format_err
+    } else {
+        CodecError::BadCrc
+    }))
 }
 
 struct StreamCrcReader<'a> {
@@ -1569,8 +1583,9 @@ impl<'a> StreamCrcReader<'a> {
         }
     }
 
-    /// Reads `len` bytes into `dst` (clearing it first), growing incrementally so a
-    /// corrupt length field on a short stream never triggers a huge upfront allocation.
+    /// Reads `len` bytes directly into `dst` (clearing it first), growing in bounded
+    /// 16 KiB steps so a corrupt length field on a short stream never triggers a huge
+    /// upfront allocation and short keys never zero-fill a 16 KiB stack scratch buffer.
     fn read_vec_hashed(
         &mut self,
         len: usize,
@@ -1582,25 +1597,34 @@ impl<'a> StreamCrcReader<'a> {
         }
         dst.clear();
         let mut rem = len;
-        let mut chunk = [0u8; 16 * 1024];
         while rem > 0 {
-            let want = rem.min(chunk.len());
-            let Some(slice) = chunk.get_mut(..want) else {
+            let want = rem.min(16 * 1024);
+            let base = dst.len();
+            dst.resize(base + want, 0);
+            let Some(slice) = dst.get_mut(base..base + want) else {
                 break;
             };
             match self.r.read(slice) {
-                Ok(0) => return Ok(Err(CodecError::Truncated)),
+                Ok(0) => {
+                    dst.truncate(base);
+                    return Ok(Err(CodecError::Truncated));
+                }
                 Ok(n) => {
-                    let got = slice.get(..n).unwrap_or_default();
+                    dst.truncate(base + n);
+                    let got = dst.get(base..base + n).unwrap_or_default();
                     self.crc = crc32c_append(self.crc, got);
                     self.read = self
                         .read
                         .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
-                    dst.extend_from_slice(got);
                     rem -= n;
                 }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    dst.truncate(base);
+                }
+                Err(e) => {
+                    dst.truncate(base);
+                    return Err(e);
+                }
             }
         }
         Ok(Ok(()))
@@ -2087,7 +2111,7 @@ pub fn load_latest(
             }
         };
         if out.retained_valid.len() >= keep {
-            match verify_checkpoint_format_reader(&mut reader, max_bytes)
+            match verify_checkpoint_format_fast_reader(&mut reader, max_bytes)
                 .map_err(|e| io_err("read checkpoint", e))?
             {
                 Err(CodecError::TooLarge) => {

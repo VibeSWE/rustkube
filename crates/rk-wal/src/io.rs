@@ -86,6 +86,12 @@ pub trait BlockStore {
     fn prepare_for_writes(&mut self) -> Result<()> {
         Ok(())
     }
+
+    /// `true` when `slot` was freshly preallocated as all-zero in this open and has not
+    /// been written since, so next-slot preparation can skip re-reading its data region.
+    fn is_slot_freshly_zero(&self, _slot: u32) -> bool {
+        false
+    }
 }
 
 /// A borrowed store is a store: tests and callers that must inspect the media after a refused
@@ -113,6 +119,10 @@ impl<S: BlockStore + ?Sized> BlockStore for &mut S {
 
     fn prepare_for_writes(&mut self) -> Result<()> {
         (**self).prepare_for_writes()
+    }
+
+    fn is_slot_freshly_zero(&self, slot: u32) -> bool {
+        (**self).is_slot_freshly_zero(slot)
     }
 }
 

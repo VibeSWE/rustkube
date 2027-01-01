@@ -310,6 +310,10 @@ struct PeerQueue {
     removed: AtomicBool,
     /// Generation of `addr` (read lock-free by the sender between batches).
     addr_gen: AtomicU64,
+    /// Monotonic counter bumped whenever an authenticated inbound mTLS connection from
+    /// this peer is accepted, letting a disconnected sender clear reconnect backoff
+    /// immediately once the peer comes back online.
+    inbound_gen: AtomicU64,
     /// The current dialed connection negotiated [`ALPN_RAFT_FWD_WAL3`] or
     /// [`ALPN_RAFT_FWD_WAL3_ZSTD`] (`false` while disconnected: an unknown peer is never
     /// assumed to read WAL v3).
@@ -486,6 +490,7 @@ impl TlsTransport {
             ready: Condvar::new(),
             removed: AtomicBool::new(false),
             addr_gen: AtomicU64::new(0),
+            inbound_gen: AtomicU64::new(0),
             wal_v3: AtomicBool::new(false),
             zstd: AtomicBool::new(false),
         });
@@ -1119,6 +1124,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let cfg = &inner.cfg;
     let mut conn: Option<Dialed> = None;
     let mut conn_gen = q.addr_gen.load(Ordering::Acquire);
+    let mut last_inbound_gen = q.inbound_gen.load(Ordering::Acquire);
     let mut backoff = cfg.backoff_min;
     let mut retry_at = Instant::now();
     let mut last_write = Instant::now();
@@ -1158,6 +1164,14 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             }
             backoff = cfg.backoff_min;
             retry_at = Instant::now();
+        }
+        let inbound_gen = q.inbound_gen.load(Ordering::Acquire);
+        if inbound_gen != last_inbound_gen {
+            last_inbound_gen = inbound_gen;
+            if conn.is_none() {
+                backoff = cfg.backoff_min;
+                retry_at = Instant::now();
+            }
         }
         if raw_batch.is_empty() {
             continue;
@@ -1551,6 +1565,10 @@ fn deliver_frames(
             None => {
                 verify_identity(peer_cert, m.from, &inner.cfg.dns_suffix)?;
                 *authed = Some(m.from);
+                if let Some(q) = lock(&inner.peers).get(&m.from).cloned() {
+                    q.inbound_gen.fetch_add(1, Ordering::Release);
+                    q.ready.notify_one();
+                }
             }
         }
         if !fwd && is_forwarding(&m.body) {
