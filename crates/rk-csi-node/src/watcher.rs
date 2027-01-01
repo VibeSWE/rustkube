@@ -1096,9 +1096,7 @@ impl PluginWatcher {
             socket.to_owned()
         } else {
             let raw = info.endpoint.trim_start_matches("unix://");
-            let (endpoint, _) = translate_registration_endpoint(&self.config.dir, raw)?;
-            verify_endpoint_on_disk_confinement(&self.config.dir, &endpoint)?;
-            endpoint
+            confined_device_endpoint(&self.config.dir, raw)?
         };
         devices.register(&info.name, socket, &endpoint).await?;
         Ok(info.name)
@@ -1115,7 +1113,7 @@ impl PluginWatcher {
             &self.config.dir,
             info.endpoint.trim_start_matches("unix://"),
         )?;
-        verify_endpoint_on_disk_confinement(&self.config.dir, &endpoint)?;
+        verify_endpoint_on_disk_confinement(&allowed_endpoint_roots(&self.config.dir), &endpoint)?;
         let client = DraPluginClient::new(endpoint.clone(), api_version, DEFAULT_DRA_RPC_TIMEOUT);
         Ok(RegisteredDraPlugin {
             name: info.name,
@@ -1139,7 +1137,7 @@ impl PluginWatcher {
                 &self.config.dir,
                 info.endpoint.trim_start_matches("unix://"),
             )?;
-            verify_endpoint_on_disk_confinement(&self.config.dir, &ep)?;
+            verify_endpoint_on_disk_confinement(&allowed_endpoint_roots(&self.config.dir), &ep)?;
             (ep, legacy)
         };
         let client = CsiNodeClient::new(endpoint.clone(), self.config.rpc_timeout);
@@ -1186,10 +1184,41 @@ impl PluginWatcher {
     }
 }
 
-fn allowed_endpoint_roots(plugins_dir: &Path) -> [PathBuf; 3] {
-    let kubelet_root = plugins_dir
+/// Upstream's kubelet root, which plugin manifests name whatever this node's is.
+const UPSTREAM_KUBELET_ROOT: &str = "/var/lib/kubelet";
+
+/// `<kubelet_root>` of a watched `<kubelet_root>/plugins_registry`.
+fn kubelet_root(plugins_dir: &Path) -> &Path {
+    plugins_dir
         .parent()
-        .unwrap_or_else(|| Path::new("/var/lib/kubelet"));
+        .unwrap_or_else(|| Path::new(UPSTREAM_KUBELET_ROOT))
+}
+
+/// Where device plugins put their sockets, besides [`allowed_endpoint_roots`]:
+/// `device-plugins` of this node's kubelet root and the upstream directory,
+/// which the kubelet serves `kubelet.sock` in by default. Unlike the CSI
+/// directories it is never remapped. No CSI or DRA endpoint may be there.
+fn device_endpoint_roots(plugins_dir: &Path) -> [PathBuf; 2] {
+    [kubelet_root(plugins_dir), Path::new(UPSTREAM_KUBELET_ROOT)]
+        .map(|root| root.join("device-plugins"))
+}
+
+/// The socket of a device plugin announced as `raw`, confined lexically and on
+/// disk to [`device_endpoint_roots`] or [`allowed_endpoint_roots`].
+fn confined_device_endpoint(plugins_dir: &Path, raw: &str) -> Result<PathBuf, Status> {
+    let path = plain_endpoint(raw)?;
+    let roots = device_endpoint_roots(plugins_dir);
+    if roots.iter().any(|root| is_strictly_beneath(path, root)) {
+        verify_endpoint_on_disk_confinement(&roots, path)?;
+        return Ok(path.to_owned());
+    }
+    let (endpoint, _) = translate_registration_endpoint(plugins_dir, raw)?;
+    verify_endpoint_on_disk_confinement(&allowed_endpoint_roots(plugins_dir), &endpoint)?;
+    Ok(endpoint)
+}
+
+fn allowed_endpoint_roots(plugins_dir: &Path) -> [PathBuf; 3] {
+    let kubelet_root = kubelet_root(plugins_dir);
     [
         plugins_dir.to_path_buf(),
         kubelet_root.join("plugins"),
@@ -1202,11 +1231,11 @@ fn is_strictly_beneath(path: &Path, root: &Path) -> bool {
         .is_ok_and(|rem| !rem.as_os_str().is_empty())
 }
 
-fn verify_endpoint_on_disk_confinement(plugins_dir: &Path, endpoint: &Path) -> Result<(), Status> {
+/// Refuses an existing `endpoint` that a symlink takes out of `roots`.
+fn verify_endpoint_on_disk_confinement(roots: &[PathBuf], endpoint: &Path) -> Result<(), Status> {
     let Ok(canon_ep) = std::fs::canonicalize(endpoint) else {
         return Ok(());
     };
-    let roots = allowed_endpoint_roots(plugins_dir);
     let confined = roots.iter().any(|root| {
         std::fs::canonicalize(root)
             .is_ok_and(|canon_root| is_strictly_beneath(&canon_ep, &canon_root))
@@ -1215,12 +1244,41 @@ fn verify_endpoint_on_disk_confinement(plugins_dir: &Path, endpoint: &Path) -> R
         return Err(Status::new(
             Code::InvalidArgument,
             format!(
-                "CSI registration endpoint {} resolves outside allowed kubelet plugin directories",
+                "registration endpoint {} resolves outside allowed kubelet plugin directories",
                 endpoint.display()
             ),
         ));
     }
     Ok(())
+}
+
+/// An announced endpoint as an absolute path without NUL bytes or `..`.
+fn plain_endpoint(raw: &str) -> Result<&Path, Status> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            "registration endpoint is empty or contains NUL",
+        ));
+    }
+    let path = Path::new(raw);
+    if !path.is_absolute() {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            format!("registration endpoint {raw:?} must be an absolute path"),
+        ));
+    }
+    if path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    }) {
+        return Err(Status::new(
+            Code::InvalidArgument,
+            format!("registration endpoint {raw:?} contains disallowed traversal segment"),
+        ));
+    }
+    Ok(path)
 }
 
 /// Maps and confines a driver's announced CSI endpoint into this node's actual
@@ -1239,34 +1297,9 @@ fn translate_registration_endpoint(
     plugins_dir: &Path,
     raw: &str,
 ) -> Result<(PathBuf, bool), Status> {
-    if raw.is_empty() || raw.contains('\0') {
-        return Err(Status::new(
-            Code::InvalidArgument,
-            "CSI registration endpoint is empty or contains NUL",
-        ));
-    }
-    let path = Path::new(raw);
-    if !path.is_absolute() {
-        return Err(Status::new(
-            Code::InvalidArgument,
-            format!("CSI registration endpoint {raw:?} must be an absolute path"),
-        ));
-    }
-    if path.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::CurDir
-        )
-    }) {
-        return Err(Status::new(
-            Code::InvalidArgument,
-            format!("CSI registration endpoint {raw:?} contains disallowed traversal segment"),
-        ));
-    }
-    let kubelet_root = plugins_dir
-        .parent()
-        .unwrap_or_else(|| Path::new("/var/lib/kubelet"));
-    let (mapped, legacy) = if let Ok(rest) = path.strip_prefix("/var/lib/kubelet") {
+    let path = plain_endpoint(raw)?;
+    let kubelet_root = kubelet_root(plugins_dir);
+    let (mapped, legacy) = if let Ok(rest) = path.strip_prefix(UPSTREAM_KUBELET_ROOT) {
         let first = rest
             .components()
             .next()
@@ -1393,5 +1426,64 @@ mod tests {
             let err = translate_registration_endpoint(reg, bad).expect_err(bad);
             assert_eq!(err.code(), Code::InvalidArgument, "bad endpoint {bad:?}");
         }
+    }
+
+    #[test]
+    fn device_plugin_endpoints_are_confined_to_their_own_directories() {
+        let reg = Path::new("/data/kubelet/plugins_registry");
+        for ok in [
+            "/var/lib/kubelet/device-plugins/gpu.sock",
+            "/data/kubelet/device-plugins/gpu.sock",
+            "/data/kubelet/plugins_registry/gpu.sock",
+        ] {
+            assert_eq!(
+                confined_device_endpoint(reg, ok).expect(ok),
+                Path::new(ok),
+                "never remapped"
+            );
+        }
+        for bad in [
+            "/var/lib/kubelet/device-plugins",
+            "/var/lib/kubelet/device-plugins/../pods/x.sock",
+            "/var/lib/kubelet/device-plugins-2/x.sock",
+            "/var/lib/kubelet/pods/uid/x.sock",
+            "/other/device-plugins/x.sock",
+            "device-plugins/x.sock",
+            "/var/lib/kubelet/device-plugins/a\0b.sock",
+            "/run/containerd/containerd.sock",
+        ] {
+            let err = confined_device_endpoint(reg, bad).expect_err(bad);
+            assert_eq!(err.code(), Code::InvalidArgument, "{bad:?}");
+        }
+        // The directory stays closed to CSI and DRA endpoints.
+        for csi in [
+            "/var/lib/kubelet/device-plugins/gpu.sock",
+            "/data/kubelet/device-plugins/gpu.sock",
+        ] {
+            assert!(translate_registration_endpoint(reg, csi).is_err(), "{csi}");
+        }
+    }
+
+    #[test]
+    fn a_device_plugin_symlink_cannot_leave_its_directory() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let reg = root.path().join("plugins_registry");
+        let plugins = root.path().join("device-plugins");
+        let outside = root.path().join("outside");
+        for dir in [&reg, &plugins, &outside] {
+            std::fs::create_dir(dir).expect("dir");
+        }
+        std::fs::write(plugins.join("real.sock"), "").expect("file");
+        std::fs::write(outside.join("evil.sock"), "").expect("file");
+        let link = |to: &Path, name: &str| {
+            let at = plugins.join(name);
+            std::os::unix::fs::symlink(to, &at).expect("link");
+            at
+        };
+        let check = |p: &Path| confined_device_endpoint(&reg, p.to_str().expect("utf-8"));
+        assert!(check(&link(&plugins.join("real.sock"), "alias.sock")).is_ok());
+        assert!(check(&link(&outside.join("evil.sock"), "evil.sock")).is_err());
+        let dir = link(&outside, "dir");
+        assert!(check(&dir.join("evil.sock")).is_err());
     }
 }

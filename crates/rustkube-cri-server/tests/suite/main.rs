@@ -310,6 +310,12 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
             attempt: 0,
         }),
         hostname: "demo-pod".to_owned(),
+        labels: [
+            ("app".to_owned(), "demo".to_owned()),
+            // Never in place of the sandbox's own identity.
+            ("io.kubernetes.pod.uid".to_owned(), "forged".to_owned()),
+        ]
+        .into(),
         ..cri::PodSandboxConfig::default()
     };
     let sb_id = client
@@ -317,6 +323,19 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
         .await
         .expect("RunPodSandbox RPC");
     assert_eq!(sb_id, "rw-pod-uid-1");
+    for (key, value, hits) in [
+        ("app", "demo", 1),
+        ("app", "other", 0),
+        ("io.kubernetes.pod.uid", "rw-pod-uid-1", 1),
+        ("io.kubernetes.pod.uid", "forged", 0),
+    ] {
+        let filter = cri::PodSandboxFilter {
+            label_selector: [(key.to_owned(), value.to_owned())].into(),
+            ..cri::PodSandboxFilter::default()
+        };
+        let found = client.list_pod_sandbox(Some(filter)).await.expect("list");
+        assert_eq!(found.len(), hits, "{key}={value}");
+    }
 
     // 4. Hardening: refuse privileged sandbox, hostNetwork, hostPID, hostIPC.
     let mut priv_sb = sb_cfg.clone();

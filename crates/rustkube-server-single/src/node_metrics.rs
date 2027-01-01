@@ -75,7 +75,7 @@ use rk_metrics_api::{
     BoxFuture, MetricsApi, MetricsConfig, MetricsSource, ResourceSample, ScrapePermit, TextSource,
 };
 use rk_store_api::KvStore;
-use rustkube_rt::ids::{ContainerId, PodUid, pod_cgroup, resolve_existing_leaf};
+use rustkube_rt::ids::{ContainerId, PodUid, resolve_existing_leaf, resolve_pod_cgroup};
 
 use crate::config::{DEFAULT_RT_CGROUP_PARENT, RuntimeMode, ServerConfig};
 
@@ -298,7 +298,7 @@ pub fn cgroup_inventory(root: &Path, pod_parent: &Path, pods: &[LocalPod]) -> Ve
     pods.iter()
         .filter_map(|p| {
             let uid = PodUid::new(&p.uid)?;
-            let pod_dir = pod_cgroup(pod_parent, &uid).ok()?;
+            let pod_dir = resolve_pod_cgroup(pod_parent, &uid).ok()?;
             let containers: Vec<ContainerCgroupEntry> = p
                 .containers
                 .iter()
@@ -692,7 +692,7 @@ pub fn summary_pods(
         };
         let pod_cgroup_rel = parent
             .zip(rt_uid.as_ref())
-            .and_then(|(parent, u)| pod_cgroup(parent, u).ok())
+            .and_then(|(parent, u)| resolve_pod_cgroup(parent, u).ok())
             .map(|d| rel_to(&layout.cgroup_root, &d));
         // Raw statuses, the deadline checked for EACH before any work on it
         // (spec lookup through a name map, never a scan per status).

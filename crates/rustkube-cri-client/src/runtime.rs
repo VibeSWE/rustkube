@@ -2770,6 +2770,12 @@ impl PodRuntime for CriPodRuntime {
         })
     }
 
+    /// A CRI runtime leaves `memory.oom.group` at the kernel's default, off:
+    /// what the setting asks for.
+    async fn single_process_oom_support(&self) -> Option<bool> {
+        Some(true)
+    }
+
     async fn cpuset_support(&self) -> Option<bool> {
         Some(!self.client.endpoint().is_windows_pipe())
     }

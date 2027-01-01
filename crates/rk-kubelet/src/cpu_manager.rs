@@ -598,6 +598,31 @@ mod tests {
         assert_eq!(m.cpus_of("other", "c"), set("0-7"));
     }
 
+    /// Upstream `updateCPUsToReuse` / `removeStaleState`: the app reuses what the
+    /// init container had, and the CPUs it has no use for stay the init
+    /// container's until the pod is gone. They are neither lent to the shared pool
+    /// nor counted twice.
+    #[test]
+    fn an_init_container_keeps_the_cpus_the_app_does_not_need() {
+        let m = manager(CheckpointDir::in_memory(), "0", &[]).unwrap();
+        let p = pod(
+            "u",
+            vec![container("init", "3", false)],
+            vec![container("app", "1", false)],
+        );
+        m.admit(&p).unwrap();
+        let [init, app] = ["init", "app"].map(|c| m.exclusive("u", c).unwrap());
+        assert_eq!((init.len(), app.len()), (3, 1));
+        assert!(init.contains_all(&app), "reused");
+        assert_eq!(m.cpus_of("other", "c"), set("0-7").minus(&init));
+        // Seven can be exclusive: four are left, not six.
+        let next = |uid, cpus| pod(uid, vec![], vec![container("c", cpus, false)]);
+        assert!(m.admit(&next("v", "5")).is_err());
+        m.admit(&next("v", "4")).unwrap();
+        assert!(m.release("u"));
+        assert_eq!(m.free(&lock(&m.assigned)), init, "all given back at once");
+    }
+
     #[test]
     fn only_whole_cpus_of_guaranteed_pods_are_exclusive() {
         let m = manager(CheckpointDir::in_memory(), "0", &[]).unwrap();

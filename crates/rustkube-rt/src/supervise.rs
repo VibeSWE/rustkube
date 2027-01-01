@@ -2380,7 +2380,8 @@ impl Rt {
     }
 
     pub(crate) fn pod_has_running(&self, pod: &PodUid) -> bool {
-        let pod_cg = crate::ids::pod_cgroup(&self.cfg.cgroup_parent, pod).ok();
+        let pod_cgs =
+            crate::ids::pod_cgroup_candidates(&self.cfg.cgroup_parent, pod).unwrap_or_default();
         self.slots.iter().flatten().any(|l| {
             l.pod.as_ref() == Some(pod) && (l.phase != Phase::Done || l.leaf_cleanup_pending)
         }) || self
@@ -2390,10 +2391,7 @@ impl Rt {
             .any(|leaf| {
                 // Astra R3 P1-4: a parked leaf of this pod (e.g. a container
                 // recovered without a live slot) that still holds workers.
-                pod_cg
-                    .as_deref()
-                    .is_some_and(|pc| leaf.parent() == Some(pc))
-                    && leaf_populated(leaf)
+                pod_cgs.iter().any(|pc| leaf.parent() == Some(pc)) && leaf_populated(leaf)
             })
     }
 

@@ -190,6 +190,10 @@ impl PodRuntime for NodePodRuntime {
         dispatch_rt_async!(self, r => r.cpuset_support())
     }
 
+    async fn single_process_oom_support(&self) -> Option<bool> {
+        dispatch_rt_async!(self, r => r.single_process_oom_support())
+    }
+
     async fn set_container_cpuset(&self, id: &str, cpus: &str) -> Result<()> {
         dispatch_rt_async!(self, r => r.set_container_cpuset(id, cpus))
     }
@@ -290,6 +294,10 @@ impl PodRuntime for NodePodRuntime {
         pod_uid: &str,
     ) -> Option<std::collections::BTreeMap<String, String>> {
         dispatch_rt_async!(self, r => r.sandbox_labels(pod_uid))
+    }
+
+    async fn container_image(&self, pod_uid: &str, name: &str) -> Option<String> {
+        dispatch_rt_async!(self, r => r.container_image(pod_uid, name))
     }
 
     async fn sandbox_ips(&self, pod_uid: &str) -> Result<Option<Vec<String>>> {

@@ -1238,6 +1238,14 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         Some(all)
     }
 
+    async fn single_process_oom_support(&self) -> Option<bool> {
+        let mut all = self.default.single_process_oom_support().await?;
+        for (_, a) in &self.alternates {
+            all &= a.single_process_oom_support().await?;
+        }
+        Some(all)
+    }
+
     async fn set_container_cpuset(&self, id: &str, cpus: &str) -> Result<()> {
         match self.owner_of_container(id).await? {
             Some(Backend::Default) => Box::pin(self.default.set_container_cpuset(id, cpus)).await,
@@ -1537,6 +1545,21 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                     Box::pin(self.alt(i).ok()?.sandbox_labels(pod_uid)).await
                 }
                 _ => Box::pin(self.default.sandbox_labels(pod_uid)).await,
+            }
+        }
+    }
+
+    fn container_image(
+        &self,
+        pod_uid: &str,
+        name: &str,
+    ) -> impl Future<Output = Option<String>> + Send {
+        async move {
+            match self.pod_backend(pod_uid) {
+                Some(Backend::Alternate(i)) => {
+                    Box::pin(self.alt(i).ok()?.container_image(pod_uid, name)).await
+                }
+                _ => Box::pin(self.default.container_image(pod_uid, name)).await,
             }
         }
     }

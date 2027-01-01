@@ -2315,6 +2315,11 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn cpuset_support(&self) -> impl Future<Output = Option<bool>> + Send {
         core::future::ready(Some(false))
     }
+    /// Whether [`ContainerConfig::single_process_oom_kill`] works (`None`:
+    /// undecided).
+    fn single_process_oom_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        core::future::ready(Some(false))
+    }
     /// Pins the **running** container `id` to `cpus` (kernel list format).
     /// Idempotent; touches nothing but that container's own cgroup.
     fn set_container_cpuset(
@@ -2545,6 +2550,15 @@ pub trait PodRuntime: Send + Sync + 'static {
         &self,
         _pod_uid: &str,
     ) -> impl Future<Output = Option<std::collections::BTreeMap<String, String>>> + Send {
+        core::future::ready(None)
+    }
+    /// The image the newest container called `name` of `pod_uid` was created
+    /// from ([`ImageRef::image`]). `None` = none was recorded.
+    fn container_image(
+        &self,
+        _pod_uid: &str,
+        _name: &str,
+    ) -> impl Future<Output = Option<String>> + Send {
         core::future::ready(None)
     }
     /// On-host network namespace mode of `pod_uid`'s sandbox, surviving a

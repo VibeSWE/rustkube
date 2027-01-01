@@ -391,7 +391,8 @@ pub struct ContainerSpec {
     pub stop_signal: Option<i32>,
     /// Optional Linux `oom_score_adj` (`-1000..=1000`).
     pub oom_score_adj: Option<i32>,
-    /// Keep other processes alive on a cgroup OOM.
+    /// Keep other processes alive on a cgroup OOM. Needs
+    /// [`CAP_SINGLE_PROCESS_OOM`].
     pub single_process_oom_kill: bool,
     /// `cpuset.cpus` of the leaf in the kernel's list format (`0,2-3`; empty:
     /// every CPU of the parent). [`CPUSET_WIRE_TAG`]; needs [`CAP_CPUSET`].
@@ -996,11 +997,13 @@ pub enum Response {
 }
 
 // [`Response::Capabilities`] bit table: mask values (single-bit powers of
-// two, one per feature, never reused); the next free one is 16.
+// two, one per feature, never reused); the next free one is 64.
 //   1 = CAP_APPARMOR_LOCALHOST (F-303)
 //   2 = CAP_DEVICE_CGROUP (F-301)
 //   4 = CAP_DEVICE_MAPPINGS (F-300)
 //   8 = CAP_SANDBOX_UNKNOWN (F-340)
+//  16 = CAP_CPUSET
+//  32 = CAP_SINGLE_PROCESS_OOM
 // A client treats an unknown bit as absent and an rt that predates the
 // request (connection dropped) as having none of them.
 
@@ -1037,6 +1040,11 @@ pub const CAP_SANDBOX_UNKNOWN: u64 = 8;
 /// Set only under `--isolation full` with the `cpuset` controller delegated.
 pub const CAP_CPUSET: u64 = 16;
 
+/// [`Response::Capabilities`] bit: this rt reads
+/// [`ContainerSpec::single_process_oom_kill`]. One without it cannot decode a
+/// container that sets it and drops the connection.
+pub const CAP_SINGLE_PROCESS_OOM: u64 = 32;
+
 /// Every assigned [`Response::Capabilities`] mask (add new ones here).
 const CAP_MASKS: &[u64] = &[
     CAP_APPARMOR_LOCALHOST,
@@ -1044,6 +1052,7 @@ const CAP_MASKS: &[u64] = &[
     CAP_DEVICE_MAPPINGS,
     CAP_SANDBOX_UNKNOWN,
     CAP_CPUSET,
+    CAP_SINGLE_PROCESS_OOM,
 ];
 // BCE: `const` assertion loop bounded by `CAP_MASKS.len()`; OOB is a compile error.
 #[allow(clippy::indexing_slicing)]

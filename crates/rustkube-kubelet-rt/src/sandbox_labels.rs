@@ -1,9 +1,12 @@
-//! The labels a sandbox was created with, kept for CRI clients.
+//! What a sandbox was created with and the runtime does not know, kept for CRI
+//! clients: its labels and the images of its containers.
 
 use super::*;
 
 /// JSON object of the pod labels the sandbox was created with.
 const SANDBOX_LABELS_FILE: &str = "labels.json";
+/// Directory with one file per container name: the image of its newest attempt.
+const IMAGES_DIR: &str = "images";
 
 impl Inner {
     /// Records the pod's labels, **before** the sandbox is requested, so a
@@ -36,6 +39,34 @@ impl Inner {
     ) -> Option<std::collections::BTreeMap<String, String>> {
         let bytes = std::fs::read(self.sandbox_meta_dir(uid).join(SANDBOX_LABELS_FILE)).ok()?;
         serde_json::from_slice(&bytes).ok()
+    }
+
+    fn container_image_path(&self, uid: &PodUid, name: &str) -> Option<PathBuf> {
+        rustkube_rt::ids::child_path(&self.sandbox_meta_dir(uid).join(IMAGES_DIR), name).ok()
+    }
+
+    /// Records the image container `name` is created from. Only the `image` label
+    /// of its metrics depends on it, so a failure never fails the container.
+    pub(super) fn write_container_image(&self, uid: &PodUid, name: &str, image: &str) {
+        let Some(path) = self.container_image_path(uid, name) else {
+            return;
+        };
+        let write = || {
+            let dir = path.parent().unwrap_or(&path);
+            std::fs::create_dir_all(dir)?;
+            let tmp = dir.join(".tmp");
+            std::fs::write(&tmp, image)?;
+            std::fs::rename(&tmp, &path)
+        };
+        if write().is_err() {
+            // Nothing rather than the image of an earlier attempt.
+            drop(std::fs::remove_file(&path));
+        }
+    }
+
+    /// The image [`Self::write_container_image`] recorded, if any.
+    pub(super) fn read_container_image(&self, uid: &PodUid, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.container_image_path(uid, name)?).ok()
     }
 }
 
@@ -70,6 +101,18 @@ mod tests {
             open().inner.read_sandbox_labels(&uid),
             Some(labels("first"))
         );
+        // Images: the newest attempt's, by container, gone with the sandbox.
+        let image = |rt: &RtPodRuntime, name| rt.inner.read_container_image(&uid, name);
+        assert_eq!(image(&rt, "app"), None);
+        for v in ["busybox:1", "busybox:2"] {
+            rt.inner.write_container_image(&uid, "app", v);
+        }
+        rt.inner.write_container_image(&uid, "../app", "escaped");
+        assert_eq!(image(&open(), "app").as_deref(), Some("busybox:2"));
+        assert_eq!(image(&rt, "side"), None);
+        assert_eq!(image(&rt, "../app"), None);
+        rt.inner.remove_sandbox_handler(&uid);
+        assert_eq!(image(&rt, "app"), None);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

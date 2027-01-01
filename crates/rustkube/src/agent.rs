@@ -159,8 +159,10 @@ mod loopback_ports;
 pub mod node_ip;
 pub mod overlay_identity;
 pub mod server_lb;
+mod startup;
 mod token_file;
 
+use startup::{reserve_endpoint, start_api_route, start_endpoint};
 use token_file::{read_bootstrap_token_file, read_private_file};
 
 use kubelet_endpoint::EndpointState;
@@ -197,6 +199,9 @@ options:
                                   status.daemonEndpoints.kubeletEndpoint.Port. With
                                   --bootstrap-kubeconfig / --kubeconfig it requires
                                   --client-ca-file (without both: no endpoint)
+  --kubelet-local-endpoint        also serve that HTTPS endpoint on 127.0.0.1 (default: off).
+                                  The TLS files of --kubelet-config are then used there
+                                  only, and --node-ip keeps its cluster-signed certificate
   --healthz-port <PORT>           loopback-only (127.0.0.1) kubelet /healthz HTTP port
                                   (default: 0 = disabled; upstream: 10248)
   --read-only-port <PORT>         loopback-only (127.0.0.1) restricted read-only HTTP port
@@ -208,10 +213,15 @@ options:
   --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
   --log-root <PATH>               CRI pod-log root (default: <data-dir>/logs; must match
                                   rustkube-rt --log-root)
-  --kubelet-config <PATH>         v1beta1 file read on startup (fileCheckFrequency and
-                                  seccompDefault, singleProcessOOMKill, kubeReserved.memory,
-                                  authenticated loopback HTTPS with optional local TLS
-                                  cert/key and client CA, other settings ignored)
+  --kubelet-config <PATH>         KubeletConfiguration (v1beta1) file read on startup:
+                                  tlsCertFile, tlsPrivateKeyFile and
+                                  authentication.x509.clientCAFile (re-read when they
+                                  change), kubeReserved and systemReserved (cpu, memory),
+                                  reservedSystemCPUs (replaces both cpu values),
+                                  cpuManagerPolicy (none, static), cpuManagerReconcilePeriod,
+                                  fileCheckFrequency, imageMinimumGCAge, imageMaximumGCAge,
+                                  seccompDefault, singleProcessOOMKill and featureGates.
+                                  A warning names every other field the file sets
   --pod-manifest-path <PATH>      directory or file of static Pod manifests (default: disabled)
   --volume-plugin-dir <PATH>      FlexVolume plugin directory (default: /usr/libexec/kubernetes/kubelet-plugins/volume/exec)
   --enable-system-log-query       let clients with get nodes/log read the node's journal and
@@ -234,6 +244,10 @@ options:
   --cri-endpoint <PATH>           opt-in CRI v1 runtime Unix socket (requires --features cri;
                                   e.g. /run/containerd/containerd.sock); excludes --fake-runtime,
                                   --runtime-socket, --cgroup-parent, --cni-conf-dir, --cni-bin-dir
+  --cri-stats-endpoint <PATH>     take the pod and container series of /metrics/cadvisor from
+                                  the CRI v1 server on this Unix socket, as upstream's
+                                  PodAndContainerStatsFromCRI (requires --features cri;
+                                  default: read from cgroups)
   --cri-staging-root <PATH>       kubelet-owned staging dir for non-private volumes with
                                   --cri-endpoint (default: /run/rustkube/cri-staging)
   --cni-conf-dir <PATH>           CNI network config dir (default: /etc/cni/net.d; when it has
@@ -632,6 +646,10 @@ pub struct AgentConfig {
     /// [`kubelet_endpoint::DEFAULT_KUBELET_PORT`] in bootstrap-token mode,
     /// no endpoint otherwise ([`kubelet_endpoint::endpoint_plan`]).
     pub kubelet_port: Option<u16>,
+    /// Also serve the kubelet endpoint on `127.0.0.1`, which then takes the
+    /// TLS files of `--kubelet-config` (`--kubelet-local-endpoint`; see
+    /// [`kubelet_endpoint`]).
+    pub kubelet_local_endpoint: bool,
     /// Optional loopback-only (`127.0.0.1`) `/healthz` port (`0`: disabled).
     pub healthz_port: u16,
     /// Optional loopback-only (`127.0.0.1`) read-only metrics/summary port (`0`: disabled).
@@ -777,6 +795,7 @@ impl AgentConfig {
             log_root: None,
             pod_manifest_path: None,
             kubelet_config: None,
+            kubelet_local_endpoint: false,
             volume_plugin_dir: None,
             enable_system_log_query: false,
             pod_cidr: None,
@@ -1062,6 +1081,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
     let mut clear_device_plugin_sockets = false;
     let mut enable_system_log_query = false;
+    let mut kubelet_local_endpoint = false;
     let (mut local_csi, mut adopt_k3s_local_path) = (true, false);
     let mut memory_profile = rustkube_server_single::MemoryProfile::Default;
     let mut i = 0;
@@ -1106,6 +1126,11 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--clear-device-plugin-sockets" => {
                 clear_device_plugin_sockets = bool_switch(flag, inline.as_deref())?;
+                i += 1;
+                continue;
+            }
+            "--kubelet-local-endpoint" => {
+                kubelet_local_endpoint = bool_switch(flag, inline.as_deref())?;
                 i += 1;
                 continue;
             }
@@ -1358,6 +1383,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         cfg.device_plugin_dir = device_plugin_dir;
         cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
         cfg.enable_system_log_query = enable_system_log_query;
+        cfg.kubelet_local_endpoint = kubelet_local_endpoint;
         cfg.local_csi = local_csi;
         cfg.adopt_k3s_local_path = adopt_k3s_local_path;
         cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
@@ -1440,6 +1466,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     cfg.device_plugin_dir = device_plugin_dir;
     cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
     cfg.enable_system_log_query = enable_system_log_query;
+    cfg.kubelet_local_endpoint = kubelet_local_endpoint;
     cfg.local_csi = local_csi;
     cfg.adopt_k3s_local_path = adopt_k3s_local_path;
     cfg.allow_absolute_oci_tar_paths = allow_absolute_oci_tar_paths;
@@ -3114,11 +3141,7 @@ impl AgentKubelet {
         kcfg.set_log_layout(&cfg.log_layout());
         kcfg.static_pod_path.clone_from(&cfg.pod_manifest_path);
         kcfg.resources = rk_kubelet::allocation::detect_host_resources(&cfg.data_dir, None);
-        if let Some(path) = &cfg.kubelet_config {
-            let raw = std::fs::read_to_string(path)
-                .map_err(|e| agent_err(format!("--kubelet-config {}: {e}", path.display())))?;
-            kubelet_config::apply(&mut kcfg, &raw).map_err(agent_err)?;
-        }
+        kubelet_config::load(&mut kcfg, cfg.kubelet_config.as_deref())?;
         kcfg.volume_plugin_dir = cfg.effective_volume_plugin_dir();
         kcfg.enable_system_log_query = cfg.enable_system_log_query;
         kcfg.pod_cidr.clone_from(&cfg.pod_cidr);
@@ -3315,7 +3338,8 @@ impl AgentKubelet {
             &ConfigzServing {
                 address: serving_address(kcfg, address),
                 runtime,
-                bearer_tokens: false,
+                // Reviewed by the API server ([`kubelet_webhook`]).
+                bearer_tokens: true,
             },
         )
     }
@@ -4762,13 +4786,10 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         cfg.client_ca_file.as_deref(),
         cfg.kubelet_port,
     );
-    let listener = match &plan {
-        Ok((_, port)) => kubelet_endpoint::reserve(node_ip, *port).await?,
-        Err(_) => None,
-    };
+    let listener = reserve_endpoint(&cfg, node_ip, &plan).await?;
     let published_port = listener
         .as_ref()
-        .and_then(|l| l.local_addr().ok())
+        .and_then(|(l, _)| l.local_addr().ok())
         .map_or_else(
             || {
                 plan.as_ref()
@@ -4786,6 +4807,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         &loopback,
         net.as_ref(),
     )?;
+    kubelet_endpoint::check_serving(kubelet.kubelet.config(), listener.is_some()).await?;
     let bg = ShutdownController::new();
     let csi_provisioner =
         spawn_agent_csi_provisioner(&cfg.node_name, &client, csi_driver, bg.signal());
@@ -4875,63 +4897,6 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
     })
 }
 
-/// Starts the [`server_lb`] balancer (F-153) for a bootstrap-token or
-/// bootstrap-kubeconfig agent whose credential pins the cluster CA; `None`
-/// (direct connection) for a static `--kubeconfig` node credential (K3s /
-/// kubeadm) or a credential without a pinned CA.
-async fn start_api_route(cfg: &AgentConfig) -> Result<Option<server_lb::ApiRoute>, AgentError> {
-    let servers = match &cfg.bootstrap {
-        BootstrapSource::NodeKubeconfig(_) => return Ok(None),
-        BootstrapSource::Token { server, .. } | BootstrapSource::TokenFile { server, .. } => {
-            core::iter::once(server.clone())
-                .chain(cfg.fallback_servers.iter().cloned())
-                .collect::<Vec<_>>()
-        }
-        BootstrapSource::Kubeconfig(path) => {
-            let path = path.clone();
-            let url = blocking(move || {
-                RemoteClientConfig::from_kubeconfig_file(&path)
-                    .map(|c| c.server_url)
-                    .map_err(|e| agent_err(format!("--bootstrap-kubeconfig: {e}")))
-            })
-            .await?;
-            if !url.starts_with("https://") {
-                return Ok(None);
-            }
-            vec![url]
-        }
-    };
-    // F-160: the CA is loaded ONCE, and a load failure fails enrollment:
-    // never a silent fallback to a direct, unprobed seed.
-    let src = cfg.bootstrap.clone();
-    let cas = blocking(move || kubelet_endpoint::pinned_ca_ders(&src))
-        .await
-        .map_err(|e| {
-            agent_err(format!(
-                "API server failover needs the pinned cluster CA: {e}"
-            ))
-        })?;
-    let Some(cas) = cas else {
-        if servers.len() > 1 {
-            return Err(agent_err(
-                "several --server URLs need a pinned cluster CA (--ca-cert)",
-            ));
-        }
-        rustkube_server_single::log::warn(
-            "api-lb",
-            "disabled",
-            format!(
-                "the credential pins no cluster CA: connecting to {} directly, without failover",
-                servers.join(",")
-            ),
-        );
-        return Ok(None);
-    };
-    Box::pin(server_lb::ApiRoute::start(&servers, &cas))
-        .await
-        .map(Some)
-}
-
 /// Logs each graceful-node-shutdown phase until the manager stops.
 async fn log_node_shutdown(mut ns: rk_kubelet::node_shutdown::NodeShutdownHandle) {
     use rk_kubelet::node_shutdown::NodeShutdownPhase as P;
@@ -4968,78 +4933,6 @@ async fn log_node_shutdown(mut ns: rk_kubelet::node_shutdown::NodeShutdownHandle
             return;
         }
     }
-}
-
-/// Starts the kubelet endpoint task on the reserved `listener` (see
-/// [`kubelet_endpoint`]), trusting the `plan`'s client CA for client
-/// certificates and the credential's pinned cluster CA for its own serving
-/// certificate. Without a plan ([`kubelet_endpoint::endpoint_plan`]) or a
-/// listener (the node IP is not an address of this host) the endpoint is
-/// disabled; with an unreadable CA it failed. The state says why.
-#[allow(clippy::too_many_arguments)]
-async fn start_endpoint(
-    cfg: &AgentConfig,
-    node_ip: IpAddr,
-    plan: Result<(PathBuf, u16), &'static str>,
-    listener: Option<tokio::net::TcpListener>,
-    client: &RemoteClient,
-    kubelet: &AgentKubelet,
-    runtime: NodeRuntime,
-    bg: &ShutdownController,
-) -> (Option<JoinHandle<()>>, watch::Receiver<EndpointState>) {
-    let disabled = |why: &str| {
-        (
-            None,
-            watch::channel(EndpointState::Disabled(why.to_owned())).1,
-        )
-    };
-    let client_ca = match plan {
-        Ok((client_ca, _)) => client_ca,
-        Err(why) => return disabled(why),
-    };
-    let Some(listener) = listener else {
-        return disabled("--node-ip is not an address of this host");
-    };
-    let src = cfg.bootstrap.clone();
-    let cas = blocking(move || {
-        Ok((
-            kubelet_endpoint::ca_file_ders(&client_ca)?,
-            kubelet_endpoint::serving_ca_ders(&src)?,
-        ))
-    });
-    let (client_ca, serving_ca) = match cas.await {
-        Ok(cas) => cas,
-        Err(e) => {
-            let why = format!("kubelet endpoint disabled: {e}");
-            return (None, watch::channel(EndpointState::Failed(why)).1);
-        }
-    };
-    let cadvisor = match cri_stats::source(cfg) {
-        Ok(source) => source,
-        Err(e) => return disabled(&e.to_string()),
-    };
-    let params = kubelet_endpoint::EndpointParams {
-        node: cfg.node_name.clone(),
-        ip: node_ip,
-        data_dir: cfg.data_dir.clone(),
-        fraction: cfg.rotation_fraction,
-        expiration: cfg.cert_expiration,
-        client: client.clone(),
-        client_ca,
-        serving_ca,
-        runtime,
-        usage: AgentKubelet::usage_mode(cfg),
-        pods: kubelet.pod_lookup(),
-        log_root: cfg.effective_log_root(),
-        cadvisor,
-        configz: kubelet.configz(cfg, node_ip),
-        loopback: cfg.kubelet_config.is_some(),
-        files: kubelet.kubelet.config().serving_files.clone(),
-        node_log_query: cfg.enable_system_log_query,
-        memory_profile: cfg.memory_profile,
-    };
-    let (task, state) = kubelet_endpoint::spawn(params, listener, bg.signal());
-    (Some(task), state)
 }
 
 /// TLS bootstrap (or reuse of the on-disk certificate) and the rotating
@@ -5388,6 +5281,24 @@ mod tests {
         v.iter()
             .map(|c| Cidr::parse(c).unwrap_or_else(|| panic!("{c}")))
             .collect()
+    }
+
+    #[test]
+    fn the_local_kubelet_endpoint_is_a_switch() {
+        for (flag, want) in [
+            (None, Some(false)),
+            (Some("--kubelet-local-endpoint"), Some(true)),
+            (Some("--kubelet-local-endpoint=false"), Some(false)),
+            (Some("--kubelet-local-endpoint=maybe"), None),
+        ] {
+            let mut a = vec!["--kubeconfig", "/k", "--node-name", "w1"];
+            a.extend(flag);
+            let got = match parse_args(&args(&a)) {
+                Ok(AgentCommand::Run(cfg)) => Some(cfg.kubelet_local_endpoint),
+                _ => None,
+            };
+            assert_eq!(got, want, "{flag:?}");
+        }
     }
 
     /// F-242 (RC7-01): a parsed real token-enrolled agent (DNS inherited

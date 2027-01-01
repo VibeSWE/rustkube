@@ -6,7 +6,7 @@ use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
 use rk_kubelet::runtime::PodMemoryUsage;
 use rustkube_rt::ids::PodUid;
 
-use super::{Inner, cid, open_dir_at, pod_cgroup_name, read_at};
+use super::{Inner, cid, open_dir_at, open_pod_cgroup_at, read_at};
 
 impl Inner {
     /// `None` without a cgroup of pod `uid` that can be read.
@@ -15,13 +15,12 @@ impl Inner {
     }
 
     fn open_pod_cgroup(&self, uid: &PodUid) -> Option<OwnedFd> {
-        let opened = if let Some(root) = &self.cfg.pod_cgroup_root {
-            open_dir_at(root.fd(), &pod_cgroup_name(uid).ok()?)
-        } else {
-            let path = self.offline_pod_cgroup(uid).ok()?;
-            open_dir_at(rustix::fs::CWD, path.to_str()?)
-        };
-        opened.ok()?
+        if let Some(root) = &self.cfg.pod_cgroup_root {
+            return open_pod_cgroup_at(root.fd(), uid).ok()?;
+        }
+        let parent = self.cfg.pod_cgroup_parent.as_deref()?;
+        let path = rustkube_rt::ids::resolve_pod_cgroup(parent, uid).ok()?;
+        open_dir_at(rustix::fs::CWD, path.to_str()?).ok()?
     }
 }
 

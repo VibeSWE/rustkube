@@ -211,7 +211,8 @@ pub fn kubelet_configuration(kubelet: &KubeletConfig, serving: &ConfigzServing<'
     Value::Object(c)
 }
 
-/// `systemReserved` and `kubeReserved`.
+/// `systemReserved` and `kubeReserved`. A `reservedSystemCPUs` list replaces their
+/// CPU quantities ([`cpu_manager`] writes it), so neither is made up from it.
 fn reserved_resources(c: &mut Map<String, Value>, kubelet: &KubeletConfig) {
     let mut put = |k: &str, v: Value| {
         c.insert(k.to_owned(), v);
@@ -221,7 +222,7 @@ fn reserved_resources(c: &mut Map<String, Value>, kubelet: &KubeletConfig) {
         .resources
         .reserved_cpu_millis
         .saturating_sub(kubelet.kube_reserved_cpu_millis);
-    if system_cpu > 0 {
+    if system_cpu > 0 && kubelet.reserved_system_cpus.is_empty() {
         reserved.insert("cpu".to_owned(), json!(cpu_quantity(system_cpu)));
     }
     let system_memory = kubelet
@@ -504,6 +505,20 @@ mod tests {
         });
         k.node_shutdown = NodeShutdownConfig::new(Duration::from_secs(30), Duration::from_secs(10));
         k
+    }
+
+    /// `systemReserved` is what was configured: with a CPU list, the whole-CPU
+    /// reservation it stands for belongs to neither.
+    #[test]
+    fn a_reserved_cpu_list_is_not_reported_as_system_reserved_cpu() {
+        let mut k = sample_config();
+        k.resources.reserved_cpu_millis = 2000;
+        k.kube_reserved_memory = 128 << 20;
+        k.reserved_system_cpus = rk_kubelet::cpu_manager::CpuSet::parse("0-1").expect("cpus");
+        let c = kubelet_configuration(&k, &serving(ConfigzRuntime::Fake));
+        assert_eq!(c.get("systemReserved"), Some(&json!({"memory": "384Mi"})));
+        assert_eq!(c.get("kubeReserved"), Some(&json!({"memory": "128Mi"})));
+        assert_eq!(c.get("reservedSystemCPUs"), Some(&json!("0-1")));
     }
 
     /// The document is `{"kubeletconfig": {…}}` with upstream field names

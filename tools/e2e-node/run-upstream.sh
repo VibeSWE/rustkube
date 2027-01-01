@@ -7,9 +7,9 @@
 # (common.sh run_suite).
 #
 # Usage: sudo run-upstream.sh --focus-file <shard.focus> --out <dir> [--procs N] [--feature-gates <K=V,...>]
-# Needs root on a fresh host (GitHub-hosted ubuntu runner) with Docker/containerd stopped and swap
-# off. Pinned, sha256-verified downloads only. Writes <out>/junit_01.xml, ginkgo.log, kubelet.log
-# (the suite's), containerd.log, versions.txt. Exit 0 once ginkgo ran, 2 usage, 4 setup failure.
+# Needs root on a fresh host (GitHub-hosted ubuntu runner), which it uses up (common.sh claim_host),
+# with Docker/containerd stopped and swap off. Pinned, sha256-verified downloads only. Writes <out>/junit_01.xml, ginkgo.log, kubelet.log
+# (the suite's), containerd.log, versions.txt, host.txt. Exit 0 once ginkgo ran, 2 usage, 4 setup failure.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=tools/e2e-node/common.sh
@@ -39,6 +39,7 @@ done
 [[ "$PROCS" =~ ^[1-9][0-9]?$ ]] || { echo "bad --procs"; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "needs root"; exit 2; }
 read_focus "$FOCUS_FILE"
+claim_host upstream "$OUT"
 ensure_nfs_client
 W=${RUNNER_TEMP:-/tmp}/rk-node-e2e-up
 mkdir -p "$OUT"
@@ -72,6 +73,9 @@ cat > /etc/cni/net.d/10-node-e2e.conflist <<EOF
 EOF
 /opt/containerd/bin/containerd config default > /etc/containerd/config.toml
 systemctl stop rk-node-e2e-containerd 2>/dev/null || true
+# The runtime-outage case stops this unit and starts it again. systemd forgets a stopped transient unit
+# unless a process is left in its cgroup: KillMode=process leaves the shims of the case's pod, which
+# cannot end while containerd is down.
 systemd-run --unit=rk-node-e2e-containerd -p Delegate=yes -p KillMode=process \
   -p "Environment=PATH=/opt/containerd/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin" \
   -p "StandardError=file:$OUT/containerd.log" /opt/containerd/bin/containerd --config /etc/containerd/config.toml

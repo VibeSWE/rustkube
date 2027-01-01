@@ -9,7 +9,8 @@ use rk_api_core::{ContainerState, ContainerStateRunning, ContainerStatus, Pod};
 use rk_api_meta::Time;
 use rk_kubelet::runtime::PodRuntime as _;
 use rk_kubelet_streaming::cadvisor::{
-    CadvisorSnapshot, CadvisorStatsSource, MetricFamily, families, render,
+    CadvisorSnapshot, CadvisorStatsSource, MetricDescription, MetricFamily, families, pod_catalog,
+    render,
 };
 
 use crate::cadvisor_collect::KubeletCadvisorStats;
@@ -72,7 +73,13 @@ pub async fn runtime_cadvisor_families(
 ) -> rk_kubelet::Result<Vec<MetricFamily>> {
     let sandboxes = runtime.list_sandboxes().await?;
     let containers = runtime.list_containers(None).await?;
-    let pods = runtime_pods(sandboxes, &containers);
+    let mut pods = runtime_pods(sandboxes, &containers);
+    for pod in &mut pods {
+        for c in &mut pod.status.container_statuses {
+            let image = runtime.container_image(&pod.metadata.uid, &c.name).await;
+            c.image = image.unwrap_or_default();
+        }
+    }
     let usage = usage.clone();
     let collect = move || {
         let snapshot = KubeletCadvisorStats::new(
@@ -88,15 +95,25 @@ pub async fn runtime_cadvisor_families(
             pod_network: snapshot.pod_network,
             ..CadvisorSnapshot::default()
         });
-        // Measured in the kubelet's log directory, which the runtime does not know.
-        out.retain(|f| f.name != "container_fs_usage_bytes");
-        // Not about any pod.
-        out.retain(|f| f.name != "cadvisor_version_info");
+        out.retain(|f| f.name != KUBELET_ONLY);
         out
     };
     tokio::task::spawn_blocking(collect)
         .await
         .map_err(|e| rk_kubelet::Error::new(rk_kubelet::ErrorKind::Runtime, e.to_string()))
+}
+
+/// Measured in the kubelet's log directory, which the runtime does not know.
+const KUBELET_ONLY: &str = "container_fs_usage_bytes";
+
+/// What [`runtime_cadvisor_families`] can return, whatever runs.
+#[must_use]
+pub fn runtime_cadvisor_descriptors() -> Arc<[MetricDescription]> {
+    pod_catalog()
+        .iter()
+        .filter(|d| d.name != KUBELET_ONLY)
+        .cloned()
+        .collect()
 }
 
 /// `spec.nodeName` of [`runtime_pods`].

@@ -3,7 +3,10 @@
 
 use core::fmt::Write as _;
 
-use super::{CadvisorSnapshot, encode};
+use super::{
+    CadvisorContainerStats, CadvisorNetInterfaceStats, CadvisorPodNetworkStats, CadvisorSnapshot,
+    encode,
+};
 
 /// One metric with its samples.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -45,6 +48,56 @@ pub fn families(snapshot: &CadvisorSnapshot) -> Vec<MetricFamily> {
     let mut text = String::new();
     encode(snapshot, &mut text);
     parse(&text)
+}
+
+/// A family [`encode`] writes, whether or not anything to measure runs.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MetricDescription {
+    /// Metric name.
+    pub name: String,
+    /// `# HELP` text.
+    pub help: String,
+    /// The labels of every sample, in the order they are written.
+    pub label_keys: Vec<String>,
+}
+
+/// Every family with samples of pods or containers. It depends on no snapshot:
+/// each one's families and labels are among these.
+#[must_use]
+pub fn pod_catalog() -> &'static [MetricDescription] {
+    static CATALOG: std::sync::OnceLock<Vec<MetricDescription>> = std::sync::OnceLock::new();
+    CATALOG.get_or_init(|| {
+        // One of everything a family can be left out for lack of.
+        let everything = CadvisorSnapshot {
+            containers: vec![CadvisorContainerStats {
+                cpu_cfs_periods_total: Some(0),
+                cpu_cfs_throttled_periods_total: Some(0),
+                cpu_cfs_throttled_seconds_total: Some(0.0),
+                spec_cpu_quota: Some(0),
+                ..CadvisorContainerStats::default()
+            }],
+            pod_network: vec![CadvisorPodNetworkStats {
+                interfaces: vec![CadvisorNetInterfaceStats::default()],
+                ..CadvisorPodNetworkStats::default()
+            }],
+            ..CadvisorSnapshot::default()
+        };
+        families(&everything)
+            .into_iter()
+            .filter_map(|f| {
+                let labels = &f.samples.first()?.labels;
+                // `cadvisor_version_info` is about no pod.
+                labels.iter().any(|(k, _)| k == "pod").then(|| {
+                    let label_keys = labels.iter().map(|(k, _)| k.clone()).collect();
+                    MetricDescription {
+                        name: f.name,
+                        help: f.help,
+                        label_keys,
+                    }
+                })
+            })
+            .collect()
+    })
 }
 
 /// Parses [`encode`]'s exposition text.

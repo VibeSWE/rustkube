@@ -712,7 +712,7 @@ impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
                 Ok(proto::ListPodSandboxStatsResponse { stats }.encode_to_vec())
             }
             "/runtime.v1.RuntimeService/ListMetricDescriptors" => {
-                self.handle_metric_descriptors(&request).await
+                self.handle_metric_descriptors(&request)
             }
             "/runtime.v1.RuntimeService/ListPodSandboxMetrics" => {
                 self.handle_pod_sandbox_metrics(&request).await

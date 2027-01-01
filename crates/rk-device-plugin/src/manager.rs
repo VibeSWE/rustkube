@@ -149,6 +149,12 @@ pub(crate) struct Shared {
     stop: watch::Sender<bool>,
 }
 
+impl Shared {
+    pub(crate) fn stopped(&self) -> bool {
+        *self.stop.borrow()
+    }
+}
+
 /// The running device-plugin manager. Dropping it stops every session and
 /// unlinks `kubelet.sock` (prefer [`shutdown`](Self::shutdown)).
 pub struct DevicePluginManager {

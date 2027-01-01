@@ -7,12 +7,12 @@
 # Usage: sudo run-rustkube.sh --rustkube <bin> --focus-file <shard.focus> --out <dir> [--procs N] [--tier T] [--systemd]
 #        [--sriovdp-configmap-file <yaml>]
 # --tier names the plan.py tier: an isolated tier gets the units and options its case needs (below).
-# Needs root on a fresh host (GitHub-hosted ubuntu runner): no other Kubernetes, no /var/lib/rustkube,
+# Needs root on a fresh host (GitHub-hosted ubuntu runner), which it uses up (common.sh claim_host),
 # containernetworking-plugins installed, swap off (the upstream side needs it off; both sides match).
 # The suite talks to the API server with --host + --bearer-token only (node e2e mode ignores
 # kubeconfigs): a ServiceAccount token bound to cluster-admin. It reads the kubelet's configuration
 # through /api/v1/nodes/<node>/proxy/configz before any spec runs.
-# Writes <out>/junit_01.xml, ginkgo.log, server.log, cluster.txt. Exit 0 once ginkgo ran (results in
+# Writes <out>/junit_01.xml, ginkgo.log, server.log, cluster.txt, host.txt. Exit 0 once ginkgo ran (results in
 # the JUnit), 2 usage, 4 setup failure.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -48,11 +48,8 @@ esac
 [ -x "$RK" ] && [ -s "$FOCUS_FILE" ] && [ -n "$OUT" ] || { echo "need --rustkube <bin> --focus-file <file> --out <dir>"; exit 2; }
 [[ "$PROCS" =~ ^[1-9][0-9]?$ ]] || { echo "bad --procs"; exit 2; }
 [ "$(id -u)" = 0 ] || { echo "needs root"; exit 2; }
-[ ! -e /var/lib/rustkube ] || { echo "/var/lib/rustkube exists: run on a fresh host"; exit 4; }
-if [ "$USE_SYSTEMD" = 1 ]; then
-  [ ! -e /var/lib/rustkube-agent ] || { echo "/var/lib/rustkube-agent exists: run on a fresh host"; exit 4; }
-fi
 read_focus "$FOCUS_FILE"
+claim_host rustkube "$OUT" "$RK"
 ensure_nfs_client
 W=${RUNNER_TEMP:-/tmp}/rk-node-e2e
 mkdir -p "$OUT"
@@ -237,7 +234,9 @@ if [ "$USE_SYSTEMD" = 1 ]; then
   if [ "$CONFIG_RESTART" = 1 ]; then
     # The suite rewrites this file, next to its own binary, before it restarts the kubelet.
     printf '%s\n' 'apiVersion: kubelet.config.k8s.io/v1beta1' 'kind: KubeletConfiguration' > "$T/kubelet-config"
-    AGENT_ARGS+=(--kubelet-config "$T/kubelet-config")
+    # Its TLS cases dial the kubelet on 127.0.0.1. Their certificate is not the cluster's, so the API
+    # server, which verifies it, keeps the node IP.
+    AGENT_ARGS+=(--kubelet-config "$T/kubelet-config" --kubelet-local-endpoint)
   fi
   {
     echo "[Unit]"

@@ -438,9 +438,47 @@ pub struct ObservedKubeletUpgrade {
 /// Callback invoked for each kubelet `/exec`, `/attach`, or `/portForward` upgrade attempt.
 pub type UpgradeObserver = Arc<dyn Fn(&ObservedKubeletUpgrade) + Send + Sync>;
 
+/// What the server presents to and accepts from clients, replaced as one
+/// value ([`ServerHandle::replace_identity`]).
+struct ServerIdentity {
+    acceptor: TlsAcceptor,
+    authn: Arc<dyn KubeletAuthenticator>,
+}
+
+/// The identity new connections and requests use.
+struct CurrentIdentity(std::sync::RwLock<Arc<ServerIdentity>>);
+
+impl core::fmt::Debug for CurrentIdentity {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("CurrentIdentity")
+    }
+}
+
+impl CurrentIdentity {
+    fn new(identity: ServerIdentity) -> Self {
+        Self(std::sync::RwLock::new(Arc::new(identity)))
+    }
+
+    fn get(&self) -> Arc<ServerIdentity> {
+        Arc::clone(
+            &self
+                .0
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+
+    fn set(&self, next: ServerIdentity) {
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
+    }
+}
+
 struct SharedState {
     node_name: String,
-    authn: Arc<dyn KubeletAuthenticator>,
+    identity: Arc<CurrentIdentity>,
     authz: Arc<dyn KubeletAuthorizer>,
     backend: Arc<dyn StreamingBackend>,
     dialer: Arc<dyn NetnsDialer>,
@@ -656,9 +694,13 @@ impl KubeletServer {
         let dialer = self
             .dialer
             .unwrap_or_else(|| Arc::new(BackendDialer::new(Arc::clone(&self.backend))));
+        let identity = Arc::new(CurrentIdentity::new(ServerIdentity {
+            acceptor: TlsAcceptor::from(self.tls),
+            authn: self.authn,
+        }));
         let state = Arc::new(SharedState {
             node_name: self.node_name,
-            authn: self.authn,
+            identity: Arc::clone(&identity),
             authz: self.authz,
             backend: self.backend,
             dialer,
@@ -677,20 +719,15 @@ impl KubeletServer {
             shutdown: stop_rx.clone(),
             tasks: Arc::new(TaskTracker::new()),
         });
-        let acceptor = TlsAcceptor::from(self.tls);
         let tasks = listeners
             .into_iter()
             .map(|listener| {
-                tokio::spawn(accept_loop(
-                    listener,
-                    acceptor.clone(),
-                    Arc::clone(&state),
-                    stop_rx.clone(),
-                ))
+                tokio::spawn(accept_loop(listener, Arc::clone(&state), stop_rx.clone()))
             })
             .collect();
         Ok(ServerHandle {
             addr,
+            identity,
             shutdown: Some(stop_tx),
             tasks,
         })
@@ -701,6 +738,7 @@ impl KubeletServer {
 #[derive(Debug)]
 pub struct ServerHandle {
     addr: SocketAddr,
+    identity: Arc<CurrentIdentity>,
     shutdown: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -710,6 +748,23 @@ impl ServerHandle {
     #[must_use]
     pub const fn local_addr(&self) -> SocketAddr {
         self.addr
+    }
+
+    /// Atomically replaces the serving certificate, the client CA and the
+    /// authenticator of the running server. Every connection accepted from
+    /// now on sees all three. Established connections stay open, but their
+    /// next request is checked by the new authenticator.
+    ///
+    /// # Errors
+    /// Invalid [`TlsMaterial`]. The current identity then keeps serving.
+    pub fn replace_identity(
+        &self,
+        tls: TlsMaterial,
+        authn: Arc<dyn KubeletAuthenticator>,
+    ) -> Result<(), BackendError> {
+        let acceptor = TlsAcceptor::from(Arc::new(tls.into_rustls()?));
+        self.identity.set(ServerIdentity { acceptor, authn });
+        Ok(())
     }
 
     /// Stop accepting new connections and drain active connections, log streams, and
@@ -741,7 +796,6 @@ const fn next_accept_err_backoff(current: Duration) -> Duration {
 
 async fn accept_loop(
     listener: TcpListener,
-    acceptor: TlsAcceptor,
     state: Arc<SharedState>,
     mut stop: watch::Receiver<bool>,
 ) {
@@ -775,7 +829,7 @@ async fn accept_loop(
             drop(tcp);
             continue;
         };
-        let acc = acceptor.clone();
+        let acc = state.identity.get().acceptor.clone();
         let st = Arc::clone(&state);
         let conn_permit = Arc::new(permit);
         conns.spawn(async move {
@@ -873,7 +927,8 @@ async fn handle_request(
         authorization_header: auth_header,
         x509_cache: Some(x509_cache),
     };
-    let identity = match state.authn.authenticate_async(&creds).await {
+    let authn = Arc::clone(&state.identity.get().authn);
+    let identity = match authn.authenticate_async(&creds).await {
         Ok(id) if !is_unauthenticated_identity(&id) => id,
         Ok(_) => return body::unauthorized("anonymous requests are disallowed on kubelet"),
         Err(reason) => return body::unauthorized(&reason),
@@ -1827,173 +1882,4 @@ async fn run_cri_proxy(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A backend whose container `app` restarts (a new ID under the same name)
-    /// whenever `current` is changed; it records where TTY execs started.
-    struct Restarting {
-        current: std::sync::Mutex<String>,
-        started_in: std::sync::Mutex<Vec<String>>,
-    }
-
-    fn refused<T: Send + 'static>() -> BoxFuture<'static, Result<T, BackendError>> {
-        Box::pin(core::future::ready(Err(BackendError::internal("not used"))))
-    }
-
-    impl StreamingBackend for Restarting {
-        fn exec<'a>(
-            &'a self,
-            _: &'a ContainerRef,
-            _: &'a StreamRequest,
-        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-            refused()
-        }
-
-        fn defers_tty_exec(&self) -> bool {
-            true
-        }
-
-        fn check_exec<'a>(
-            &'a self,
-            _: &'a ContainerRef,
-            _: &'a StreamRequest,
-        ) -> BoxFuture<'a, Result<PreparedExec, BackendError>> {
-            let id = self.current.lock().expect("current").clone();
-            Box::pin(core::future::ready(Ok(PreparedExec::bound(id))))
-        }
-
-        fn exec_tty<'a>(
-            &'a self,
-            _: &'a ContainerRef,
-            _: &'a StreamRequest,
-            prepared: PreparedExec,
-            _: Option<crate::backend::TerminalSize>,
-        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-            let current = self.current.lock().expect("current").clone();
-            if prepared.container_id() != Some(current.as_str()) {
-                return Box::pin(core::future::ready(Err(BackendError::bad_request(
-                    "container restarted after the exec was validated",
-                ))));
-            }
-            self.started_in.lock().expect("started").push(current);
-            Box::pin(core::future::ready(Ok(ProcessIo {
-                stdio: crate::backend::ProcessStdio::Pipes {
-                    stdin: None,
-                    stdout: None,
-                    stderr: None,
-                },
-                exit: Box::pin(async { Ok(0) }),
-                detach_on_stdin_close: false,
-            })))
-        }
-
-        fn attach<'a>(
-            &'a self,
-            _: &'a ContainerRef,
-            _: &'a StreamRequest,
-        ) -> BoxFuture<'a, Result<ProcessIo, BackendError>> {
-            refused()
-        }
-
-        fn dial<'a>(
-            &'a self,
-            _: &'a PodRef,
-            _: u16,
-        ) -> BoxFuture<'a, Result<std::os::fd::OwnedFd, BackendError>> {
-            refused()
-        }
-
-        fn log_target(
-            &self,
-            _: &ContainerRef,
-            _: bool,
-        ) -> Result<crate::backend::ConfinedLogTarget, BackendError> {
-            Err(BackendError::internal("not used"))
-        }
-    }
-
-    /// Rule 3: the deferred TTY start carries the container instance
-    /// `check_exec` validated before the upgrade (upstream `GetExec` binds the
-    /// container ID): a restart between the upgrade and the first resize fails
-    /// the start (a `Failure` status, see `exec::tests`) instead of running the
-    /// command in the replacement.
-    #[tokio::test(flavor = "current_thread")]
-    async fn deferred_tty_exec_is_bound_to_the_container_validated_before_the_upgrade() {
-        let be = Arc::new(Restarting {
-            current: std::sync::Mutex::new("c-0".to_owned()),
-            started_in: std::sync::Mutex::new(Vec::new()),
-        });
-        let cloned = Arc::clone(&be);
-        let backend: Arc<dyn StreamingBackend> = cloned;
-        let target = ContainerRef {
-            pod: PodRef {
-                namespace: "default".to_owned(),
-                name: "web".to_owned(),
-                uid: None,
-            },
-            container: "app".to_owned(),
-        };
-        let req = StreamRequest {
-            tty: true,
-            stdin: true,
-            stdout: true,
-            ..StreamRequest::default()
-        };
-        let size = Some(crate::backend::TerminalSize {
-            width: 80,
-            height: 24,
-        });
-        let open = |target: ContainerRef| {
-            let (backend, req) = (Arc::clone(&backend), req.clone());
-            async move {
-                match open_proc_source(&backend, target, &req, true).await {
-                    Ok(exec::ProcSource::AwaitTtySize(start)) => start,
-                    Ok(exec::ProcSource::Ready(_)) => panic!("a TTY exec must be deferred"),
-                    Err(e) => panic!("pre-upgrade validation: {e}"),
-                }
-            }
-        };
-
-        let start = open(target.clone()).await;
-        *be.current.lock().expect("current") = "c-1".to_owned(); // restarted
-        let e = start(size)
-            .await
-            .expect_err("never runs in the replacement");
-        assert!(e.to_string().contains("restarted"), "{e}");
-        assert!(be.started_in.lock().expect("started").is_empty());
-
-        let start = open(target).await;
-        drop(start(size).await.expect("bound to the current instance"));
-        assert_eq!(*be.started_in.lock().expect("started"), ["c-1"]);
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn task_tracker_abort_before_first_poll_completes_wait() {
-        let tracker = Arc::new(TaskTracker::new());
-        tracker.spawn(std::future::pending::<()>());
-        // Abort immediately WITHOUT yielding so the spawned future is never polled.
-        tracker.abort_all();
-        tokio::time::timeout(Duration::from_secs(1), tracker.wait())
-            .await
-            .expect("TaskTracker::wait hung after aborting an unpolled task");
-    }
-
-    #[test]
-    fn accept_err_backoff_grows_bounded_and_caps_at_max() {
-        let mut cur = ACCEPT_ERR_BACKOFF_INITIAL;
-        let expected = [
-            Duration::from_millis(10),
-            Duration::from_millis(20),
-            Duration::from_millis(40),
-            Duration::from_millis(80),
-            Duration::from_millis(160),
-            ACCEPT_ERR_BACKOFF_MAX,
-            ACCEPT_ERR_BACKOFF_MAX,
-        ];
-        for want in expected {
-            cur = next_accept_err_backoff(cur);
-            assert_eq!(cur, want);
-        }
-    }
-}
+mod tests;

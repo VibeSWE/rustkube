@@ -191,10 +191,15 @@ impl CriSocketGuard {
             let mut srv_cfg = rustkube_cri_server::CriServerConfig::new(socket_path.clone());
             srv_cfg.pods = pods;
             let (metered, usage) = (Arc::clone(&runtime), usage.clone());
-            srv_cfg.metrics = Some(rustkube_cri_server::MetricsSource::new(move || {
-                let (runtime, usage) = (Arc::clone(&metered), usage.clone());
-                async move { rustkube_server_single::runtime_cadvisor_families(&runtime, &usage).await }
-            }));
+            srv_cfg.metrics = Some(rustkube_cri_server::MetricsSource::new(
+                rustkube_server_single::runtime_cadvisor_descriptors(),
+                move || {
+                    let (runtime, usage) = (Arc::clone(&metered), usage.clone());
+                    async move {
+                        rustkube_server_single::runtime_cadvisor_families(&runtime, &usage).await
+                    }
+                },
+            ));
             srv_cfg.socket_mode = cfg
                 .socket_mode
                 .unwrap_or(rustkube_cri_server::DEFAULT_SOCKET_MODE);

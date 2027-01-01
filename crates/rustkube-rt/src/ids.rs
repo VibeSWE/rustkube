@@ -117,7 +117,7 @@ fn is_kubepods(cgroup_parent: &Path) -> bool {
     cgroup_parent.file_name() == Some(OsStr::new(KUBEPODS))
 }
 
-/// Prefix of the pod cgroup names directly under `cgroup_parent`.
+/// Prefix of the names new pod cgroups get directly under `cgroup_parent`.
 #[must_use]
 pub fn pod_prefix(cgroup_parent: &Path) -> &'static str {
     if is_kubepods(cgroup_parent) {
@@ -153,8 +153,9 @@ pub fn container_leaf(
 
 /// Pre-R2 leaf `<cgroup_parent>/pod-<uid>/<id>` (no [`LEAF_PREFIX`]), if `id` can be
 /// resolved that way unambiguously: an id that itself starts with [`LEAF_PREFIX`]
-/// could name another container's current leaf, so it never falls back. The
-/// [`KUBEPODS`] layout has no older one.
+/// could name another container's current leaf, so it never falls back. Under
+/// [`KUBEPODS`] the bare ID is the current name ([`container_leaf_candidates`]
+/// has the older ones).
 #[must_use]
 pub fn legacy_container_leaf(
     cgroup_parent: &Path,
@@ -167,25 +168,124 @@ pub fn legacy_container_leaf(
     child_path(&pod_cgroup(cgroup_parent, pod).ok()?, id.as_str()).ok()
 }
 
-/// The leaf of an *existing* (adopted / recovered) container: `ctr-<id>` if that
-/// directory exists, else a pre-R2 `<id>` leaf if that one is a real directory (never
-/// a symlink, never a cgroupfs control file such as `cgroup.procs`), else `ctr-<id>`.
+/// Names a pod cgroup of `pod` can have under any parent, whichever version made
+/// it: `pod<uid>` ([`KUBEPODS`]) and `pod-<uid>`. A [`PodUid`] never starts with
+/// `-`, so neither is ever the name of another pod.
+#[must_use]
+pub fn pod_cgroup_names(pod: &PodUid) -> [String; 2] {
+    [format!("pod{pod}"), format!("pod-{pod}")]
+}
+
+/// The pod whose cgroup directly under `cgroup_parent` is called `name`. Under
+/// [`KUBEPODS`] that includes `pod-<uid>`, as runtimes before that layout named it
+/// under the same parent.
+#[must_use]
+pub fn pod_of_cgroup(cgroup_parent: &Path, name: &str) -> Option<PodUid> {
+    let uid = match name.strip_prefix("pod-") {
+        Some(uid) => uid,
+        None => name.strip_prefix(pod_prefix(cgroup_parent))?,
+    };
+    PodUid::new(uid)
+}
+
+/// Every pod cgroup `pod` can have under `cgroup_parent`: [`pod_cgroup`], then
+/// under [`KUBEPODS`] the `pod-<uid>` of a runtime that did not know that layout.
 ///
 /// # Errors
 /// See [`child_path`].
+pub fn pod_cgroup_candidates(
+    cgroup_parent: &Path,
+    pod: &PodUid,
+) -> Result<Vec<PathBuf>, &'static str> {
+    let mut all = vec![pod_cgroup(cgroup_parent, pod)?];
+    if is_kubepods(cgroup_parent) {
+        all.push(child_path(cgroup_parent, &format!("pod-{pod}"))?);
+    }
+    Ok(all)
+}
+
+/// A real directory: never a symlink, never a cgroupfs control file.
+fn is_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir())
+}
+
+/// The pod cgroup of an *existing* pod: the first of [`pod_cgroup_candidates`] that
+/// exists, else [`pod_cgroup`]. A sandbox that outlives an upgrade keeps the one it
+/// has, with its limits and its reaper.
+///
+/// # Errors
+/// See [`child_path`].
+pub fn resolve_pod_cgroup(cgroup_parent: &Path, pod: &PodUid) -> Result<PathBuf, &'static str> {
+    let all = pod_cgroup_candidates(cgroup_parent, pod)?;
+    match all.into_iter().find(|p| is_dir(p)) {
+        Some(found) => Ok(found),
+        None => pod_cgroup(cgroup_parent, pod),
+    }
+}
+
+/// Leaf of a container about to start in `pod`: [`container_leaf`], or
+/// `pod-<uid>/ctr-<id>` in a pod cgroup that is already called that
+/// ([`resolve_pod_cgroup`]), so one pod never spans two cgroups.
+///
+/// # Errors
+/// See [`container_leaf`].
+pub fn launch_leaf(
+    cgroup_parent: &Path,
+    pod: &PodUid,
+    id: &ContainerId,
+) -> Result<PathBuf, &'static str> {
+    let pod_dir = resolve_pod_cgroup(cgroup_parent, pod)?;
+    if pod_dir == pod_cgroup(cgroup_parent, pod)? {
+        return container_leaf(cgroup_parent, pod, id);
+    }
+    child_path(&pod_dir, &format!("{LEAF_PREFIX}{}", id.as_str()))
+}
+
+/// Every leaf container `id` can have, in the order they are looked for:
+/// [`container_leaf`], [`legacy_container_leaf`], and under [`KUBEPODS`] the same two
+/// below the older `pod-<uid>`. An ID without a name in the current layout still has
+/// its older ones.
+#[must_use]
+pub fn container_leaf_candidates(
+    cgroup_parent: &Path,
+    pod: &PodUid,
+    id: &ContainerId,
+) -> Vec<PathBuf> {
+    let mut all: Vec<PathBuf> = container_leaf(cgroup_parent, pod, id)
+        .ok()
+        .into_iter()
+        .chain(legacy_container_leaf(cgroup_parent, pod, id))
+        .collect();
+    if is_kubepods(cgroup_parent) {
+        if let Ok(old) = child_path(cgroup_parent, &format!("pod-{pod}")) {
+            let id = id.as_str();
+            all.extend(child_path(&old, &format!("{LEAF_PREFIX}{id}")));
+            if !id.starts_with(LEAF_PREFIX) {
+                all.extend(child_path(&old, id));
+            }
+        }
+    }
+    all
+}
+
+/// The leaf of an *existing* (adopted / recovered) container: the first of
+/// [`container_leaf_candidates`] that is a real directory (never a symlink, never a
+/// cgroupfs control file such as `cgroup.procs`), else [`container_leaf`].
+///
+/// # Errors
+/// See [`container_leaf`].
 pub fn resolve_existing_leaf(
     cgroup_parent: &Path,
     pod: &PodUid,
     id: &ContainerId,
 ) -> Result<PathBuf, &'static str> {
-    let cur = container_leaf(cgroup_parent, pod, id)?;
-    let is_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_dir());
-    if is_dir(&cur) {
-        return Ok(cur);
+    let existing = container_leaf_candidates(cgroup_parent, pod, id)
+        .into_iter()
+        .find(|p| is_dir(p));
+    match existing {
+        Some(leaf) => Ok(leaf),
+        None => container_leaf(cgroup_parent, pod, id),
     }
-    Ok(legacy_container_leaf(cgroup_parent, pod, id)
-        .filter(|p| is_dir(p))
-        .unwrap_or(cur))
 }
 
 /// cgroup v2 pod directory: `<cgroup_parent>/pod-<uid>` (`pod<uid>` under
@@ -208,12 +308,13 @@ pub fn pod_cgroup(cgroup_parent: &Path, pod: &PodUid) -> Result<PathBuf, &'stati
 pub const PIDNS_INIT_LEAF: &str = "@pidns-init";
 
 /// cgroup v2 leaf of a shared-PID sandbox's reaper:
-/// `<cgroup_parent>/pod-<uid>/@pidns-init` ([`PIDNS_INIT_LEAF`]).
+/// `<cgroup_parent>/pod-<uid>/@pidns-init` ([`PIDNS_INIT_LEAF`]), below the pod
+/// cgroup the sandbox has ([`resolve_pod_cgroup`]).
 ///
 /// # Errors
 /// See [`child_path`].
 pub fn pidns_init_leaf(cgroup_parent: &Path, pod: &PodUid) -> Result<PathBuf, &'static str> {
-    child_path(&pod_cgroup(cgroup_parent, pod)?, PIDNS_INIT_LEAF)
+    child_path(&resolve_pod_cgroup(cgroup_parent, pod)?, PIDNS_INIT_LEAF)
 }
 
 /// Sandbox directory: `<run_dir>/sandboxes/<uid>`.
@@ -245,6 +346,82 @@ mod tests {
         // Only the last component counts.
         let below = Path::new("/sys/fs/cgroup/kubepods/x");
         assert_eq!(pod_cgroup(below, &pod).unwrap(), below.join("pod-0a1b-22"));
+    }
+
+    /// A node upgraded with the same `kubepods` parent: what the older version
+    /// named `pod-<uid>/ctr-<id>` (or `pod-<uid>/<id>`) is found, kept and swept.
+    #[test]
+    fn a_kubepods_parent_finds_the_cgroups_of_older_versions() {
+        let tmp = std::env::temp_dir().join(format!("rk-ids-kubepods-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&tmp));
+        let cg = tmp.join(KUBEPODS);
+        let pod = PodUid::new("0a1b-22").unwrap();
+        let id = ContainerId::new("k6eb60138-0").unwrap();
+        let new = cg.join("pod0a1b-22");
+        let old = cg.join("pod-0a1b-22");
+        // Nothing there: the names a new pod gets.
+        assert_eq!(resolve_pod_cgroup(&cg, &pod).unwrap(), new);
+        assert_eq!(
+            launch_leaf(&cg, &pod, &id).unwrap(),
+            new.join("k6eb60138-0")
+        );
+        for name in ["pod-0a1b-22", "pod0a1b-22"] {
+            assert_eq!(pod_of_cgroup(&cg, name).as_ref(), Some(&pod), "{name}");
+        }
+        for name in ["pod-", "pod--x", "podium.slice", "system.slice", "pod"] {
+            assert!(pod_of_cgroup(&cg, name).is_none(), "{name}");
+        }
+
+        // Oldest first: each newer name wins over it.
+        for leaf in [
+            old.join("k6eb60138-0"),
+            old.join("ctr-k6eb60138-0"),
+            new.join("k6eb60138-0"),
+        ] {
+            std::fs::create_dir_all(&leaf).unwrap();
+            assert_eq!(resolve_existing_leaf(&cg, &pod, &id).unwrap(), leaf);
+            let pod_dir = leaf.parent().unwrap();
+            assert_eq!(resolve_pod_cgroup(&cg, &pod).unwrap(), pod_dir);
+            assert_eq!(
+                pidns_init_leaf(&cg, &pod).unwrap(),
+                pod_dir.join(PIDNS_INIT_LEAF)
+            );
+        }
+        std::fs::remove_dir_all(&new).unwrap();
+        let next = ContainerId::new("k6eb60138-1").unwrap();
+        assert_eq!(
+            launch_leaf(&cg, &pod, &next).unwrap(),
+            old.join("ctr-k6eb60138-1"),
+            "a restarted container stays in its pod's cgroup"
+        );
+        // An ID the new layout refuses still has its old leaf; a control file is none.
+        let dotted = ContainerId::new("a.b").unwrap();
+        assert!(resolve_existing_leaf(&cg, &pod, &dotted).is_err());
+        std::fs::create_dir(old.join("ctr-a.b")).unwrap();
+        assert_eq!(
+            resolve_existing_leaf(&cg, &pod, &dotted).unwrap(),
+            old.join("ctr-a.b")
+        );
+        let control = ContainerId::new("cgroup.procs").unwrap();
+        std::fs::write(old.join("cgroup.procs"), "").unwrap();
+        assert!(resolve_existing_leaf(&cg, &pod, &control).is_err());
+        // A symlink is never a pod cgroup.
+        let other = PodUid::new("ffff").unwrap();
+        std::os::unix::fs::symlink(&old, cg.join("pod-ffff")).unwrap();
+        assert_eq!(resolve_pod_cgroup(&cg, &other).unwrap(), cg.join("podffff"));
+        drop(std::fs::remove_dir_all(&tmp));
+    }
+
+    #[test]
+    fn other_parents_have_only_the_dashed_pod_names() {
+        let cg = Path::new("/sys/fs/cgroup/rk");
+        let pod = PodUid::new("p1").unwrap();
+        assert_eq!(
+            pod_cgroup_candidates(cg, &pod).unwrap(),
+            [cg.join("pod-p1")]
+        );
+        assert_eq!(pod_of_cgroup(cg, "pod-p1"), Some(pod));
+        assert!(pod_of_cgroup(cg, "podp1").is_none());
     }
 
     /// The reaper leaf never aliases a container leaf, a legacy bare-id

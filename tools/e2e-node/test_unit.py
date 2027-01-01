@@ -185,6 +185,7 @@ class ListTest(unittest.TestCase):
                 shard = root / "s00"
                 shard.mkdir(parents=True)
                 (shard / "ginkgo.log").write_text("EXIT=0\n")
+                (shard / "host.txt").write_text("side=x\n")
                 junit = shard / "junit_01.xml"
                 for state in ("", "<skipped/>", "<failure/>", "<error/>"):
                     if state:
@@ -194,6 +195,11 @@ class ListTest(unittest.TestCase):
                 junit.write_text('<testsuite><testcase name="[It] case"/></testsuite>')
             require_pass.require_pass(selection, roots)
             (roots[0] / "s00" / "ginkgo.log").write_text("EXIT=1\n")
+            with self.assertRaises(ValueError):
+                require_pass.require_pass(selection, roots)
+            # A side that never took a fresh host does not count.
+            (roots[0] / "s00" / "ginkgo.log").write_text("EXIT=0\n")
+            (roots[1] / "s00" / "host.txt").unlink()
             with self.assertRaises(ValueError):
                 require_pass.require_pass(selection, roots)
 
@@ -463,6 +469,86 @@ class WorkflowTest(unittest.TestCase):
             self.assertIn("stop kubelet-rustkube", calls)
             self.assertIn("stop rustkube-agent-rt", calls)
             self.assertGreaterEqual(calls.count("daemon-reload"), 2)
+
+
+class HostTest(unittest.TestCase):
+    """common.sh claim_host: one run per host, on a host that can run the suite."""
+
+    def host(self):
+        root = pathlib.Path(tempfile.mkdtemp())
+        (root / "sys/fs/cgroup").mkdir(parents=True)
+        (root / "sys/fs/cgroup/cgroup.controllers").write_text("cpu memory\n")
+        (root / "run/systemd/system").mkdir(parents=True)
+        return root
+
+    def claim(self, root, side, *binary, machine="x86_64"):
+        r = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; . "$1"; uname() { if [ "$1" = -m ]; then echo "$MACHINE"; '
+             'else command uname "$@"; fi; }; shift; claim_host "$@"', "_", os.path.join(HERE, "common.sh"),
+             side, str(root / "out" / side), *map(str, binary)],
+            env={**os.environ, "RK_E2E_ROOT": str(root), "RK_E2E_RUNNER": "pool-a", "MACHINE": machine},
+            capture_output=True, text=True, check=False)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_a_host_runs_one_side_once(self):
+        for first, second in (("rustkube", "upstream"), ("upstream", "rustkube"), ("upstream", "upstream")):
+            root = self.host()
+            code, log = self.claim(root, first)
+            self.assertEqual(code, 0, log)
+            facts = dict(x.split("=", 1) for x in (root / "out" / first / "host.txt").read_text().splitlines())
+            self.assertEqual((facts["side"], facts["runner"], facts["arch"]), (first, "pool-a", "x86_64"))
+            self.assertTrue(facts["kernel"])
+            code, log = self.claim(root, second)
+            self.assertEqual(code, 4, log)
+            self.assertIn(f"already ran the suite ({first}", log)
+
+    def test_state_of_another_node_is_refused(self):
+        for left in ("var/lib/rustkube", "var/lib/rustkube-agent", "sys/fs/cgroup/kubepods", "sys/class/net/cni0",
+                     "var/lib/kubelet/pods", "var/lib/containerd/io.containerd.grpc.v1.cri/sandboxes/a"):
+            root = self.host()
+            (root / left).mkdir(parents=True)
+            code, log = self.claim(root, "upstream")
+            self.assertEqual(code, 4, left)
+            self.assertIn("fresh host", log)
+            self.assertFalse((root / "var/lib/rk-node-e2e-host").exists())
+        # What a GitHub-hosted runner has is fine: an empty kubelet root, containerd never used for CRI.
+        root = self.host()
+        (root / "var/lib/kubelet").mkdir(parents=True)
+        (root / "var/lib/containerd/io.containerd.content.v1.content").mkdir(parents=True)
+        self.assertEqual(self.claim(root, "upstream")[0], 0)
+
+    def test_an_incompatible_host_is_refused(self):
+        root = self.host()
+        self.assertEqual(self.claim(root, "upstream", machine="aarch64")[0], 4)
+        broken = root / "rustkube"
+        broken.write_text("#!/bin/sh\necho \"version 'GLIBC_2.39' not found\" >&2\nexit 1\n")
+        broken.chmod(0o755)
+        code, log = self.claim(root, "rustkube", broken)
+        self.assertEqual(code, 4)
+        self.assertIn("GLIBC_2.39", log)
+        broken.write_text("#!/bin/sh\necho rustkube 1\n")
+        for gone in ("sys/fs/cgroup/cgroup.controllers", "run/systemd/system"):
+            root2 = self.host()
+            p = root2 / gone
+            p.rename(root2 / "gone")
+            self.assertEqual(self.claim(root2, "rustkube", broken)[0], 4, gone)
+        # A refused host was not used up.
+        code, log = self.claim(root, "rustkube", broken)
+        self.assertEqual(code, 0, log)
+        self.assertIn("binary=rustkube 1", (root / "out/rustkube/host.txt").read_text())
+
+    def test_both_sides_claim_their_host_first(self):
+        for script in ("run-rustkube.sh", "run-upstream.sh"):
+            with open(os.path.join(HERE, script)) as f:
+                sh = f.read()
+            claim = sh.index("\nclaim_host ")
+            for later in ("\nensure_nfs_client", "\nfetch_suite", "systemctl stop"):
+                self.assertLess(claim, sh.index(later), f"{script} {later}")
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertIn("runs-on: ${{ needs.resolve.outputs.runner }}", wf)
+        self.assertIn("runs-on: ${{ needs.resolve.outputs.upstream_runner }}", wf)
+        self.assertNotIn("runner ubuntu-24.04,", wf)
 
 
 class PrivacyTest(unittest.TestCase):

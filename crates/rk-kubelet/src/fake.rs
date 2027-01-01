@@ -1932,6 +1932,8 @@ struct RtState {
     pid_target: bool,
     /// `device_mappings_support` (default `true`).
     device_mappings: bool,
+    /// `cpuset_support` and `single_process_oom_support` (default `Some(true)`).
+    launch_policies: Option<bool>,
     /// `supplemental_groups_policy_support` (default `Some(true)`).
     supplemental_groups_policy: Option<bool>,
     /// Remaining injected `update_container_resources` failures per name.
@@ -2205,6 +2207,7 @@ impl FakeRuntime {
                     recursive_read_only: false,
                     pid_target: true,
                     device_mappings: true,
+                    launch_policies: Some(true),
                     supplemental_groups_policy: Some(true),
                     fail_updates: HashMap::new(),
                     unreadable_markers: 0,
@@ -2299,6 +2302,12 @@ impl FakeRuntime {
     /// Whether the runtime honours `ContainerConfig::devices`.
     pub fn set_device_mappings(&self, v: bool) {
         lock(&self.inner.state).device_mappings = v;
+    }
+
+    /// Answer of `cpuset_support` and `single_process_oom_support` (`None`: the
+    /// runtime does not say).
+    pub fn set_launch_policies(&self, v: Option<bool>) {
+        lock(&self.inner.state).launch_policies = v;
     }
 
     /// Whether the runtime honours `ContainerConfig::pid_target`.
@@ -4077,7 +4086,11 @@ impl PodRuntime for FakeRuntime {
     }
 
     fn cpuset_support(&self) -> impl Future<Output = Option<bool>> + Send {
-        ready(Some(true))
+        ready(lock(&self.inner.state).launch_policies)
+    }
+
+    fn single_process_oom_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        ready(lock(&self.inner.state).launch_policies)
     }
 
     fn set_container_cpuset(

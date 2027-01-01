@@ -43,6 +43,16 @@
 //!   static `--kubeconfig` client credential): new handshakes get the new
 //!   pair, established streams keep theirs. Failures retry with backoff; the
 //!   old certificate keeps serving until it expires.
+//! * **File identity** (`--kubelet-config` with `tlsCertFile` and
+//!   `tlsPrivateKeyFile`): these files, and `clientCAFile` when set, replace
+//!   the certificate and client CA above on the node-IP listener, as
+//!   upstream. An API server that verifies kubelet certificates, like
+//!   RustKube's, then only reaches this node if they chain to the cluster CA.
+//!   With `--kubelet-local-endpoint` a second listener on
+//!   `127.0.0.1:<kubelet-port>` uses the files instead, and the node-IP
+//!   listener keeps its cluster identity. Unusable files fail the agent's
+//!   start. Later changes are picked up within about a second, all at once.
+//!   An unusable set is logged and the last good one keeps serving.
 //! * **Never unauthenticated.** An X.509 client certificate chaining to the
 //!   CLIENT CA authenticates: `--client-ca-file`, else (bootstrap-token mode
 //!   only) `--ca-cert`. Otherwise a bearer token does, reviewed by the API
@@ -166,6 +176,33 @@ pub(super) async fn reserve(ip: IpAddr, port: u16) -> Result<Option<TcpListener>
     }
 }
 
+/// Reserves the `--kubelet-local-endpoint` listener beside `published`.
+/// `None` when it is off, or when `published` is that address already.
+///
+/// # Errors
+/// The endpoint it belongs to is disabled, or the bind failed.
+pub(super) async fn reserve_local(
+    enabled: bool,
+    published: Option<&TcpListener>,
+) -> Result<Option<TcpListener>, AgentError> {
+    if !enabled {
+        return Ok(None);
+    }
+    let failed = |e: String| agent_err(format!("--kubelet-local-endpoint: {e}"));
+    let addr = published
+        .ok_or_else(|| failed("this agent serves no kubelet endpoint".to_owned()))?
+        .local_addr()
+        .map_err(|e| failed(e.to_string()))?;
+    let local = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, addr.port()));
+    if addr == local {
+        return Ok(None);
+    }
+    TcpListener::bind(local)
+        .await
+        .map(Some)
+        .map_err(|e| failed(format!("bind {local}: {e}")))
+}
+
 /// The SANs a serving certificate of `node` at `ip` must carry exactly.
 fn serving_sans(node: &str, ip: IpAddr) -> (Vec<String>, Vec<IpAddr>) {
     (vec![node.to_owned()], vec![ip])
@@ -286,9 +323,20 @@ fn verify_serving_pair(
     ip: IpAddr,
     now: i64,
 ) -> Result<(), AgentError> {
-    use rustls::client::danger::ServerCertVerifier as _;
     ReloadableServingCert::new(pair.chain.clone(), pair.key())
         .map_err(|e| agent_err(format!("serving key does not match its certificate: {e}")))?;
+    verify_serving_chain(&pair.chain, serving_ca, ip, now)
+}
+
+/// Checks that `chain` verifies against `serving_ca` for `serverAuth` and the
+/// IP SAN `ip` at `now`.
+fn verify_serving_chain(
+    chain: &[CertificateDer<'static>],
+    serving_ca: &[Vec<u8>],
+    ip: IpAddr,
+    now: i64,
+) -> Result<(), AgentError> {
+    use rustls::client::danger::ServerCertVerifier as _;
     let mut roots = rustls::RootCertStore::empty();
     for der in serving_ca {
         roots
@@ -301,8 +349,7 @@ fn verify_serving_pair(
         rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
             .build()
             .map_err(|e| agent_err(format!("serving trust anchor: {e}")))?;
-    let (leaf, intermediates) = pair
-        .chain
+    let (leaf, intermediates) = chain
         .split_first()
         .ok_or_else(|| agent_err("serving certificate chain is empty"))?;
     let at = UnixTime::since_unix_epoch(Duration::from_secs(u64::try_from(now).unwrap_or(0)));
@@ -727,7 +774,7 @@ pub(super) struct EndpointParams {
     /// The `/configz` document of the agent's kubelet
     /// (`rustkube_server_single::kubelet_configz::render`).
     pub(super) configz: Vec<u8>,
-    pub(super) loopback: bool,
+    /// The identity files of `--kubelet-config` (see the module docs).
     pub(super) files: Option<rk_kubelet::config::ServingFiles>,
     /// Serve node log queries (`--enable-system-log-query`).
     pub(super) node_log_query: bool,
@@ -779,50 +826,68 @@ fn next_backoff(cur: Duration) -> Duration {
     cur.saturating_mul(2).min(SERVING_RETRY_MAX)
 }
 
-/// Starts the endpoint task on `listener`: obtains the first serving
-/// certificate (retrying with backoff), serves, and rotates it until
-/// `shutdown`, then drains the server. Its state is published on the
-/// returned channel.
+/// Starts the endpoint task on `listener`, and on `local`
+/// (`--kubelet-local-endpoint`): obtains the first serving identity (retrying
+/// with backoff), serves, and renews it until `shutdown`, then drains the
+/// server. Its state is published on the returned channel.
 pub(super) fn spawn(
     p: EndpointParams,
     listener: TcpListener,
+    local: Option<TcpListener>,
     mut shutdown: ShutdownSignal,
 ) -> (JoinHandle<()>, watch::Receiver<EndpointState>) {
     let (tx, rx) = watch::channel(EndpointState::Pending);
     let task = tokio::spawn(async move {
-        // Keep the cluster-signed node identity for the authenticated API
-        // proxy. A file-backed localhost identity has a separate client CA.
-        let local = if p.loopback && !p.ip.is_loopback() && !p.ip.is_unspecified() {
-            let bind = async {
-                let port = listener.local_addr()?.port();
-                TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await
-            };
-            match bind.await {
-                Ok(local) => Some(local),
-                Err(e) => {
-                    tx.send_replace(EndpointState::Failed(format!("bind kubelet loopback: {e}")));
-                    return;
-                }
-            }
-        } else {
-            None
-        };
-        if let Some(files) = p.files.clone() {
-            if let Some(local) = local {
+        match (p.files.clone(), local) {
+            (Some(files), Some(local)) => {
+                let (cluster_tx, cluster) = watch::channel(EndpointState::Pending);
+                let (local_tx, local_state) = watch::channel(EndpointState::Pending);
                 let mut local_stop = shutdown.clone();
-                let (local_state, _) = watch::channel(EndpointState::Pending);
                 tokio::join!(
-                    serve_files(p.clone(), files, local, &local_state, &mut local_stop),
-                    serve_cluster(p, listener, None, tx, shutdown)
+                    serve_files(p.clone(), files, local, false, local_tx, &mut local_stop),
+                    serve_cluster(p, listener, None, cluster_tx, shutdown),
+                    merge_states(cluster, local_state, &tx),
                 );
-            } else {
-                serve_files(p, files, listener, &tx, &mut shutdown).await;
             }
-        } else {
-            serve_cluster(p, listener, local, tx, shutdown).await;
+            (Some(files), None) => {
+                serve_files(p, files, listener, true, tx, &mut shutdown).await;
+            }
+            (None, local) => serve_cluster(p, listener, local, tx, shutdown).await,
         }
     });
     (task, rx)
+}
+
+/// The state of two listeners as one: the published one's, unless only the
+/// local one failed.
+fn merged_state(published: &EndpointState, local: &EndpointState) -> EndpointState {
+    match (published, local) {
+        (EndpointState::Failed(_), _) => published.clone(),
+        (_, EndpointState::Failed(e)) => EndpointState::Failed(format!("local endpoint: {e}")),
+        _ => published.clone(),
+    }
+}
+
+/// Publishes [`merged_state`] on `tx` until both listeners stop.
+async fn merge_states(
+    mut published: watch::Receiver<EndpointState>,
+    mut local: watch::Receiver<EndpointState>,
+    tx: &watch::Sender<EndpointState>,
+) {
+    let (mut published_open, mut local_open) = (true, true);
+    loop {
+        let next = merged_state(&published.borrow_and_update(), &local.borrow_and_update());
+        tx.send_if_modified(|state| {
+            let changed = *state != next;
+            *state = next;
+            changed
+        });
+        tokio::select! {
+            r = published.changed(), if published_open => published_open = r.is_ok(),
+            r = local.changed(), if local_open => local_open = r.is_ok(),
+            else => return,
+        }
+    }
 }
 
 async fn serve_cluster(
@@ -877,6 +942,29 @@ async fn serve_cluster(
     handle.shutdown().await;
 }
 
+/// The TLS material presenting `chain` and trusting exactly `client_ca` for
+/// client certificates, with the authenticator that matches it.
+fn identity(
+    client: &RemoteClient,
+    client_ca: &[Vec<u8>],
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivateKeyDer<'static>,
+) -> Result<(TlsMaterial, Arc<dyn KubeletAuthenticator>), AgentError> {
+    let authn = Arc::new(WebhookAuthenticator::new(
+        ClientCertAuthenticator::new(client_ca)?,
+        ApiReviewer(client.clone()),
+    )?);
+    let tls = TlsMaterial {
+        cert_chain: chain,
+        key,
+        client_ca: client_ca
+            .iter()
+            .map(|d| CertificateDer::from(d.clone()))
+            .collect(),
+    };
+    Ok((tls, authn))
+}
+
 /// The endpoint server presenting `pair` (rotatable), trusting exactly the
 /// client CA for client certificates, reviewing bearer tokens (TokenReview)
 /// and authorizing (SubjectAccessReview) through the API server, cached.
@@ -889,21 +977,9 @@ fn build_server(
         ReloadableServingCert::new(chain.clone(), key.clone_key())
             .map_err(|e| agent_err(format!("serving certificate: {e}")))?,
     );
-    let reviewer = ApiReviewer(p.client.clone());
-    let authn: Arc<dyn KubeletAuthenticator> = Arc::new(WebhookAuthenticator::new(
-        ClientCertAuthenticator::new(&p.client_ca)?,
-        reviewer.clone(),
-    )?);
-    let authz: Arc<dyn KubeletAuthorizer> = Arc::new(CachedSarAuthorizer::new(reviewer));
-    let tls = TlsMaterial {
-        cert_chain: chain,
-        key,
-        client_ca: p
-            .client_ca
-            .iter()
-            .map(|d| CertificateDer::from(d.clone()))
-            .collect(),
-    };
+    let (tls, authn) = identity(&p.client, &p.client_ca, chain, key)?;
+    let authz: Arc<dyn KubeletAuthorizer> =
+        Arc::new(CachedSarAuthorizer::new(ApiReviewer(p.client.clone())));
     let server = node_kubelet_server(
         NodeKubeletSources {
             node_name: &p.node,
@@ -951,7 +1027,7 @@ impl FileIdentity {
         let chain = ca_file_ders(&files.cert)?
             .into_iter()
             .map(CertificateDer::from)
-            .collect();
+            .collect::<Vec<_>>();
         let bytes = Zeroizing::new(read_ca_file(&files.key)?);
         let key = PrivateKeyDer::from_pem_slice(&bytes)
             .map_err(|e| agent_err(format!("TLS key: {e}")))?;
@@ -959,66 +1035,171 @@ impl FileIdentity {
             Some(path) => ca_file_ders(path)?,
             None => default_ca.to_vec(),
         };
+        // A key written before or after its certificate does not match it.
+        ReloadableServingCert::new(chain.clone(), key.clone_key())
+            .map_err(|e| agent_err(format!("{}: {e}", files.cert.display())))?;
+        ClientCertAuthenticator::new(&ca)?;
         Ok(Self { chain, key, ca })
     }
 }
 
+/// Refuses to start with `tlsCertFile` where no endpoint (`enabled`) serves it,
+/// or with files it could not serve.
+///
+/// # Errors
+/// As above.
+pub(super) async fn check_serving(
+    kubelet: &rk_kubelet::KubeletConfig,
+    enabled: bool,
+) -> Result<(), AgentError> {
+    let Some(files) = kubelet.serving_files.clone() else {
+        return Ok(());
+    };
+    if !enabled {
+        return Err(agent_err(
+            "--kubelet-config sets tlsCertFile, but this agent serves no kubelet endpoint",
+        ));
+    }
+    blocking(move || check_files(&files))
+        .await
+        .map_err(|e| agent_err(format!("--kubelet-config: {e}")))
+}
+
+/// Refuses identity files the endpoint could not serve with.
+///
+/// # Errors
+/// An unreadable or invalid file, or a key that is not the certificate's.
+fn check_files(files: &rk_kubelet::config::ServingFiles) -> Result<(), AgentError> {
+    FileIdentity::read(files, &[]).map(drop)
+}
+
+/// How often the identity files are read again.
+const FILE_RELOAD_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Reads `files` on a blocking thread.
+async fn read_files(
+    files: &rk_kubelet::config::ServingFiles,
+    default_ca: &[Vec<u8>],
+) -> Result<FileIdentity, AgentError> {
+    let (files, ca) = (files.clone(), default_ca.to_vec());
+    blocking(move || FileIdentity::read(&files, &ca)).await
+}
+
+/// Logs and publishes why the identity files cannot be used, once per cause.
+fn report_files(
+    tx: &watch::Sender<EndpointState>,
+    last: &mut Option<String>,
+    error: String,
+    serving: bool,
+) {
+    if last.as_ref() == Some(&error) {
+        return;
+    }
+    let action = if serving {
+        "keeping the previous identity"
+    } else {
+        "refusing connections"
+    };
+    rustkube_server_single::log::warn(
+        "kubelet-endpoint",
+        "identity_files_rejected",
+        format!("{action}: {error}"),
+    );
+    tx.send_replace(EndpointState::Failed(error.clone()));
+    *last = Some(error);
+}
+
+/// Warns when an API server verifying kubelet certificates, as RustKube's
+/// does, would refuse `identity` on the published listener.
+fn warn_if_untrusted(p: &EndpointParams, identity: &FileIdentity) {
+    if let Err(e) = verify_serving_chain(&identity.chain, &p.serving_ca, p.ip, unix_now()) {
+        rustkube_server_single::log::warn(
+            "kubelet-endpoint",
+            "identity_files_not_cluster_signed",
+            format!(
+                "tlsCertFile: {e}. An API server verifying kubelet certificates cannot reach this \
+                 node (logs, exec, port-forward); --kubelet-local-endpoint keeps the files on \
+                 127.0.0.1"
+            ),
+        );
+    }
+}
+
+/// Serves `files` on `listener`, following their changes. `published`: this
+/// is the address the Node advertises.
 async fn serve_files(
-    mut p: EndpointParams,
+    p: EndpointParams,
     files: rk_kubelet::config::ServingFiles,
     listener: TcpListener,
-    tx: &watch::Sender<EndpointState>,
+    published: bool,
+    tx: watch::Sender<EndpointState>,
     shutdown: &mut ShutdownSignal,
 ) {
-    let listener = match listener.into_std() {
-        Ok(l) => l,
-        Err(e) => {
-            tx.send_replace(EndpointState::Failed(e.to_string()));
-            return;
+    let mut last_error = None;
+    // The start checked the files, but they may have changed since.
+    let (mut current, server) = loop {
+        let built = read_files(&files, &p.client_ca).await.and_then(|current| {
+            let mut p = p.clone();
+            p.client_ca.clone_from(&current.ca);
+            let (server, _) = build_server(&p, current.chain.clone(), current.key.clone_key())?;
+            Ok((current, server))
+        });
+        match built {
+            Ok(ready) => break ready,
+            Err(e) => report_files(&tx, &mut last_error, e.to_string(), false),
+        }
+        tokio::select! {
+            more = pause(FILE_RELOAD_INTERVAL, shutdown) => if !more { return },
+            never = refuse_while_pending(&listener) => match never {},
         }
     };
-    let mut active: Option<(FileIdentity, ServerHandle)> = None;
-    loop {
-        let files = files.clone();
-        let ca = p.client_ca.clone();
-        let loaded = blocking(move || FileIdentity::read(&files, &ca)).await;
-        let result = loaded.and_then(|identity| {
-            if active
-                .as_ref()
-                .is_some_and(|(current, _)| current == &identity)
-            {
+    let handle = match server.serve_on(listener) {
+        Ok(handle) => handle,
+        Err(e) => return report_files(&tx, &mut last_error, e.to_string(), false),
+    };
+    if published {
+        warn_if_untrusted(&p, &current);
+    }
+    last_error = None;
+    tx.send_replace(EndpointState::Serving(handle.local_addr()));
+    while pause(FILE_RELOAD_INTERVAL, shutdown).await {
+        let loaded = read_files(&files, &p.client_ca).await.and_then(|next| {
+            if next == current {
                 return Ok(None);
             }
-            p.client_ca.clone_from(&identity.ca);
-            let (server, _) = build_server(&p, identity.chain.clone(), identity.key.clone_key())?;
-            let handle = listener
-                .try_clone()
-                .and_then(TcpListener::from_std)
-                .and_then(|l| server.serve_on(l))
+            let (tls, authn) = identity(
+                &p.client,
+                &next.ca,
+                next.chain.clone(),
+                next.key.clone_key(),
+            )?;
+            handle
+                .replace_identity(tls, authn)
                 .map_err(|e| agent_err(e.to_string()))?;
-            Ok(Some((identity, handle)))
+            Ok(Some(next))
         });
-        match result {
-            Ok(Some(next)) => {
-                tx.send_replace(EndpointState::Serving(next.1.local_addr()));
-                if let Some((_, previous)) = active.replace(next) {
-                    previous.shutdown().await;
+        match loaded {
+            Ok(next) => {
+                if let Some(next) = next {
+                    rustkube_server_single::log::info(
+                        "kubelet-endpoint",
+                        "identity_files_reloaded",
+                        format!("tlsCertFile={}", files.cert.display()),
+                    );
+                    if published {
+                        warn_if_untrusted(&p, &next);
+                    }
+                    current = next;
+                }
+                if last_error.take().is_some() {
+                    tx.send_replace(EndpointState::Serving(handle.local_addr()));
                 }
             }
-            // A writer may still be replacing the key or CA. Keep the
-            // last validated identity until a complete set parses.
-            Err(e) if active.is_none() => {
-                tx.send_replace(EndpointState::Failed(e.to_string()));
-            }
-            _ => {}
-        }
-        if !pause(Duration::from_secs(1), shutdown).await {
-            break;
+            // A writer may be half way through: the last good set serves on.
+            Err(e) => report_files(&tx, &mut last_error, e.to_string(), true),
         }
     }
-    if let Some((_, handle)) = active {
-        handle.shutdown().await;
-    }
+    handle.shutdown().await;
 }
 
 /// F-230: until the first serving certificate is installed, answers every
@@ -1100,6 +1281,12 @@ async fn start(
     let pair = tokio::select! {
         pair = Box::pin(first_pair(p, tx, shutdown)) => pair?,
         never = refuse_while_pending(&listener) => match never {},
+        never = async {
+            match &local {
+                Some(local) => refuse_while_pending(local).await,
+                None => core::future::pending().await,
+            }
+        } => match never {},
     };
     let (server, serving) = match build_server(p, pair.chain.clone(), pair.key()) {
         Ok(b) => b,
@@ -1293,8 +1480,8 @@ mod tests {
             std::fs::write(&paths.cert, signed_serving(&issuer, &generated, ip)).unwrap();
             std::fs::write(&ca_path, issuer.cert_der()).unwrap();
             if prev.is_some() {
-                let mixed = FileIdentity::read(&paths, &[]).unwrap();
-                assert!(ReloadableServingCert::new(mixed.chain, mixed.key).is_err());
+                let e = check_files(&paths).expect_err("another key").to_string();
+                assert!(e.contains("server.crt"), "{e}");
             }
             std::fs::write(&paths.key, generated.key_pem.as_bytes()).unwrap();
             let identity = FileIdentity::read(&paths, &[]).unwrap();
@@ -1306,6 +1493,49 @@ mod tests {
             assert!(FileIdentity::read(&paths, &[issuer.cert_der().to_vec()]).is_err());
         }
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `--kubelet-local-endpoint` adds `127.0.0.1` at the published port. Only
+    /// the flag does, and it is refused where there is nothing to add it to.
+    #[tokio::test]
+    async fn the_local_listener_is_opt_in() {
+        let published = reserve(IpAddr::from([127, 0, 0, 2]), 0)
+            .await
+            .expect("bind")
+            .expect("loopback alias");
+        let port = published.local_addr().expect("addr").port();
+        let off = reserve_local(false, Some(&published)).await.expect("off");
+        assert!(off.is_none());
+        let local = reserve_local(true, Some(&published))
+            .await
+            .expect("on")
+            .expect("another address");
+        let addr = local.local_addr().expect("addr");
+        assert_eq!(addr, SocketAddr::from(([127, 0, 0, 1], port)));
+        let same = reserve_local(true, Some(&local)).await.expect("same");
+        assert!(same.is_none(), "already published there");
+        // In use, and no endpoint at all.
+        for published in [Some(&published), None] {
+            let e = reserve_local(true, published).await.expect_err("refused");
+            assert!(e.to_string().contains("--kubelet-local-endpoint"), "{e}");
+        }
+    }
+
+    /// A failure of either listener shows; the published one's comes first.
+    #[test]
+    fn a_failed_local_listener_is_not_hidden() {
+        let serving = EndpointState::Serving(SocketAddr::from(([10, 0, 0, 7], 10250)));
+        let failed = |e: &str| EndpointState::Failed(e.to_owned());
+        assert_eq!(merged_state(&serving, &EndpointState::Pending), serving);
+        assert_eq!(
+            merged_state(&serving, &failed("bad key")),
+            failed("local endpoint: bad key")
+        );
+        assert_eq!(merged_state(&failed("csr"), &failed("key")), failed("csr"));
+        assert_eq!(
+            merged_state(&EndpointState::Pending, &serving),
+            EndpointState::Pending
+        );
     }
 
     /// A persisted serving pair is reused only while it matches node + IP,

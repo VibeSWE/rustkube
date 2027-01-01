@@ -71,10 +71,9 @@ const MAX_META_PAYLOAD_BYTES: u64 = 1024 * 1024;
 const MAX_GLOBAL_PAX_BYTES: usize = 1024 * 1024;
 /// Default maximum number of deferred directory metadata records per layer.
 pub const DEFAULT_MAX_DEFERRED_DIRS: usize = 65_536;
-/// Default maximum uncompressed layer bytes to defend against zip/gzip bombs:
-/// one layer may use the whole image's budget. ML images have layers over
-/// 4 GiB (`e2e-test-images/node-perf/pytorch-wide-deep`).
-pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = DEFAULT_MAX_IMAGE_UNPACKED_BYTES;
+/// Default maximum uncompressed layer bytes (4 GiB) to defend against zip/gzip bombs.
+/// A caller that needs larger layers raises [`UnpackOptions::max_unpacked_bytes`].
+pub const DEFAULT_MAX_UNPACKED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default maximum total uncompressed bytes summed across all layers of a single image (16 GiB).
 pub const DEFAULT_MAX_IMAGE_UNPACKED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Largest zstd window (back-reference buffer) a layer frame may declare: 100 MiB.
@@ -2761,40 +2760,4 @@ pub fn read_xattr(path: &Path, name: &str) -> Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn base256_overflow_and_negative_rejection() {
-        // 2^80 overflows u64!
-        let overflow_field = [0x80, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(parse_tar_u64(&overflow_field).is_err());
-
-        // Sign-extension negative value in unsigned field must be rejected!
-        let neg_field = [
-            0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xfe,
-        ];
-        assert!(parse_tar_u64(&neg_field).is_err());
-        // Signed mtime accepts -2 cleanly:
-        assert_eq!(parse_tar_i64(&neg_field).unwrap(), -2);
-        // Signed overflow (`-64 * 2^88`) must be rejected:
-        let neg_overflow = [0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        assert!(parse_tar_i64(&neg_overflow).is_err());
-
-        // Valid 64-bit base-256 value (`1 << 56`):
-        let valid_field = [0x80, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0];
-        assert_eq!(parse_tar_u64(&valid_field).unwrap(), 1u64 << 56);
-    }
-
-    #[test]
-    fn negative_fractional_pax_timestamps() {
-        assert_eq!(parse_pax_timestamp("-0.5"), Some((-1, 500_000_000)));
-        assert_eq!(parse_pax_timestamp("-1.25"), Some((-2, 750_000_000)));
-        assert_eq!(parse_pax_timestamp("-1.0"), Some((-1, 0)));
-        assert_eq!(parse_pax_timestamp("-0.0"), Some((0, 0)));
-        assert_eq!(
-            parse_pax_timestamp("1700000000.5"),
-            Some((1_700_000_000, 500_000_000))
-        );
-    }
-}
+mod tests;

@@ -21,6 +21,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
 
+mod file_identity;
 mod token_authn;
 
 type Tls = tokio_rustls::client::TlsStream<TcpStream>;

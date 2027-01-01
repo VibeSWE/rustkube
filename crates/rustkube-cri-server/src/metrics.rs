@@ -10,7 +10,7 @@ use rk_csi_node::proto::Message as _;
 use rk_csi_node::server::decode_request;
 use rk_csi_node::{Code, Status};
 use rk_kubelet::runtime::{ImageService, PodRuntime};
-use rk_kubelet_streaming::cadvisor::{MetricFamily, MetricSample};
+use rk_kubelet_streaming::cadvisor::{MetricDescription, MetricFamily, MetricSample};
 
 use crate::handler::{CriReadOnlyHandler, map_rt_err};
 use crate::proto;
@@ -21,34 +21,35 @@ type Collected = Pin<Box<dyn Future<Output = rk_kubelet::Result<Vec<MetricFamily
 /// labels `namespace` and `pod` and their container's ID in `name` (empty for
 /// the sandbox).
 #[derive(Clone)]
-pub struct MetricsSource(Arc<dyn Fn() -> Collected + Send + Sync>);
+pub struct MetricsSource {
+    /// What `ListMetricDescriptors` answers: the same on an idle node, and the
+    /// order of the label values of every sample.
+    descriptors: Arc<[MetricDescription]>,
+    collect: Arc<dyn Fn() -> Collected + Send + Sync>,
+}
 
 impl MetricsSource {
-    /// A source calling `collect` for each request.
-    pub fn new<F, Fut>(collect: F) -> Self
+    /// A source calling `collect` for each `ListPodSandboxMetrics`. It returns
+    /// families among `descriptors`; any other has no labels a client could read
+    /// and is left out.
+    pub fn new<F, Fut>(descriptors: Arc<[MetricDescription]>, collect: F) -> Self
     where
         F: Fn() -> Fut + Send + Sync + 'static,
         Fut: Future<Output = rk_kubelet::Result<Vec<MetricFamily>>> + Send + 'static,
     {
-        Self(Arc::new(move || Box::pin(collect())))
+        Self {
+            descriptors,
+            collect: Arc::new(move || Box::pin(collect())),
+        }
     }
 }
 
 impl core::fmt::Debug for MetricsSource {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.write_str("MetricsSource")
+        f.debug_struct("MetricsSource")
+            .field("descriptors", &self.descriptors.len())
+            .finish_non_exhaustive()
     }
-}
-
-/// The label names of `family`: the values of a sample follow this order.
-fn label_keys(family: &MetricFamily) -> Vec<String> {
-    let mut keys = Vec::<String>::new();
-    for (key, _) in family.samples.iter().flat_map(|s| &s.labels) {
-        if !keys.contains(key) {
-            keys.push(key.clone());
-        }
-    }
-    keys
 }
 
 fn metric(family: &MetricFamily, keys: &[String], sample: &MetricSample) -> proto::Metric {
@@ -76,13 +77,16 @@ fn metric(family: &MetricFamily, keys: &[String], sample: &MetricSample) -> prot
 
 /// `families` by sandbox and container. `sandboxes`: IDs by namespace and name.
 fn by_sandbox(
+    descriptors: &[MetricDescription],
     families: &[MetricFamily],
     sandboxes: &BTreeMap<(String, String), String>,
 ) -> Vec<proto::PodSandboxMetrics> {
     type Groups = (Vec<proto::Metric>, BTreeMap<String, Vec<proto::Metric>>);
     let mut pods = BTreeMap::<&String, Groups>::new();
     for family in families {
-        let keys = label_keys(family);
+        let Some(described) = descriptors.iter().find(|d| d.name == family.name) else {
+            continue;
+        };
         for sample in &family.samples {
             let pod = (
                 sample.label("namespace").to_owned(),
@@ -92,7 +96,7 @@ fn by_sandbox(
                 continue;
             };
             let (own, containers) = pods.entry(id).or_default();
-            let m = metric(family, &keys, sample);
+            let m = metric(family, &described.label_keys, sample);
             match (sample.label("container"), sample.label("name")) {
                 ("" | "POD", _) | (_, "") => own.push(m),
                 (_, container) => containers.entry(container.to_owned()).or_default().push(m),
@@ -115,26 +119,22 @@ fn by_sandbox(
 }
 
 impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
-    async fn metric_families(&self) -> Result<Vec<MetricFamily>, Status> {
-        let source = self
-            .metrics
+    fn metrics_source(&self) -> Result<&MetricsSource, Status> {
+        self.metrics
             .as_ref()
-            .ok_or_else(|| Status::new(Code::Unimplemented, "this CRI socket serves no metrics"))?;
-        (source.0)()
-            .await
-            .map_err(|e| map_rt_err("collect metrics", &e))
+            .ok_or_else(|| Status::new(Code::Unimplemented, "this CRI socket serves no metrics"))
     }
 
-    pub(crate) async fn handle_metric_descriptors(&self, raw: &[u8]) -> Result<Vec<u8>, Status> {
+    pub(crate) fn handle_metric_descriptors(&self, raw: &[u8]) -> Result<Vec<u8>, Status> {
         let _req: proto::ListMetricDescriptorsRequest = decode_request(raw)?;
         let descriptors = self
-            .metric_families()
-            .await?
+            .metrics_source()?
+            .descriptors
             .iter()
-            .map(|f| proto::MetricDescriptor {
-                name: f.name.clone(),
-                help: f.help.clone(),
-                label_keys: label_keys(f),
+            .map(|d| proto::MetricDescriptor {
+                name: d.name.clone(),
+                help: d.help.clone(),
+                label_keys: d.label_keys.clone(),
             })
             .collect();
         Ok(proto::ListMetricDescriptorsResponse { descriptors }.encode_to_vec())
@@ -142,7 +142,10 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
 
     pub(crate) async fn handle_pod_sandbox_metrics(&self, raw: &[u8]) -> Result<Vec<u8>, Status> {
         let _req: proto::ListPodSandboxMetricsRequest = decode_request(raw)?;
-        let families = self.metric_families().await?;
+        let source = self.metrics_source()?;
+        let families = (source.collect)()
+            .await
+            .map_err(|e| map_rt_err("collect metrics", &e))?;
         let mut sandboxes = self
             .runtime
             .list_sandboxes()
@@ -155,7 +158,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             .into_iter()
             .map(|sb| ((sb.namespace, sb.name), sb.pod_uid))
             .collect();
-        let pod_metrics = by_sandbox(&families, &ids);
+        let pod_metrics = by_sandbox(&source.descriptors, &families, &ids);
         Ok(proto::ListPodSandboxMetricsResponse { pod_metrics }.encode_to_vec())
     }
 }

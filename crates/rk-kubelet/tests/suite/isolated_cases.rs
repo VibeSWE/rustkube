@@ -109,3 +109,36 @@ async fn images_unused_for_the_maximum_age_are_collected() {
         h.kubelet.shutdown().await;
     }
 }
+
+/// A runtime that cannot pin CPUs or spare the other processes on an OOM stops a
+/// kubelet configured for it. One that does not say (it is down) does not: that
+/// kubelet has pods to recover, and each launch asks again.
+#[tokio::test(start_paused = true)]
+async fn a_runtime_without_a_configured_policy_stops_the_kubelet() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut pinned = config();
+    pinned.cpu_manager_static = true;
+    pinned.reserved_system_cpus = CpuSet::parse("0").expect("cpus");
+    pinned.cpu_topology = Some(topology(dir.path()));
+    let mut oom = config();
+    oom.single_process_oom_kill = true;
+    for (cfg, names) in [
+        (pinned, Some("cpuset")),
+        (oom, Some("singleProcessOOMKill")),
+        (config(), None),
+    ] {
+        for answer in [Some(false), None, Some(true)] {
+            let h = Harness::build(cfg.clone());
+            h.rt.set_launch_policies(answer);
+            let started = h.kubelet.start().await;
+            match names.filter(|_| answer == Some(false)) {
+                Some(name) => {
+                    let e = started.expect_err(name).to_string();
+                    assert!(e.contains(name), "{e}");
+                }
+                None => started.expect("start"),
+            }
+            h.kubelet.shutdown().await;
+        }
+    }
+}

@@ -1214,7 +1214,7 @@ mod encode;
 pub use encode::encode;
 
 mod families;
-pub use families::{MetricFamily, MetricSample, families, render};
+pub use families::{MetricDescription, MetricFamily, MetricSample, families, pod_catalog, render};
 
 #[cfg(test)]
 mod tests;

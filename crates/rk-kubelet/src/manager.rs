@@ -862,12 +862,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         let sh = &self.shared;
         let client = Arc::clone(&sh.deps.client);
         check_health(sh, &self.health).await;
-        if sh.cpus.is_some() && sh.deps.runtime.cpuset_support().await == Some(false) {
-            return Err(err(
-                ErrorKind::Unsupported,
-                "the static CPU manager policy needs a runtime with the cpuset cgroup controller",
-            ));
-        }
+        check_runtime_support(sh).await?;
         let node = register_node(
             &*client,
             &sh.ctx,
@@ -1945,6 +1940,28 @@ async fn lease_loop<E: KubeletEnv>(
             retry = (retry * 2).min(defaults::LEASE_RETRY_MAX);
         }
     }
+}
+
+/// Refuses a configuration the container runtime says it cannot run.
+async fn check_runtime_support<E: KubeletEnv>(sh: &Shared<E>) -> Result<()> {
+    if sh.cpus.is_some() && sh.deps.runtime.cpuset_support().await == Some(false) {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "the static CPU manager policy needs a runtime with the cpuset cgroup controller",
+        ));
+    }
+    // An undecided answer (the runtime is down) does not stop the
+    // kubelet, which has pods to tear down meanwhile: the runtime refuses the
+    // containers it cannot run as configured.
+    if sh.config.single_process_oom_kill
+        && sh.deps.runtime.single_process_oom_support().await == Some(false)
+    {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "singleProcessOOMKill needs a newer container runtime: upgrade and restart it",
+        ));
+    }
+    Ok(())
 }
 
 /// Verified health inputs: the node's runtime answers

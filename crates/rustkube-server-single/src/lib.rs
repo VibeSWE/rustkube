@@ -140,7 +140,9 @@ pub use audit::{
     AuditingLoopback,
 };
 #[cfg(feature = "cri")]
-pub use cadvisor_cri::{CriMetricsFetch, cri_cadvisor_source, runtime_cadvisor_families};
+pub use cadvisor_cri::{
+    CriMetricsFetch, cri_cadvisor_source, runtime_cadvisor_descriptors, runtime_cadvisor_families,
+};
 #[cfg(feature = "cri")]
 pub use config::DEFAULT_CRI_STAGING_ROOT;
 pub use config::{
