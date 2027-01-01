@@ -683,3 +683,43 @@ async fn deleted_pod_waits_for_its_final_status_before_removal() {
     );
     h.kubelet.shutdown().await;
 }
+
+/// A pod whose sandbox is replaced initializes again: until the init
+/// container of the new sandbox is done, the exited app of the old one does
+/// not keep the pod `Running` (`kubelet_pods.go` `getPhase`: no regular
+/// container of a pod that is initializing counts).
+#[tokio::test(start_paused = true)]
+async fn replaced_sandbox_reports_pending_until_init_reran() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "init",
+        ContainerScript::exits_after(Duration::from_secs(20), 0),
+    );
+    let mut p = pod("web", vec![container("app")]);
+    p.spec.init_containers = vec![container("init")];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("Ready", Duration::from_secs(60), || ready(&h)).await;
+
+    h.rt.fail_sandbox_keeping_containers(&uid);
+    wait_until("init reruns", Duration::from_secs(60), || {
+        h.ops_matching("start init#").len() == 2
+    })
+    .await;
+    wait_until("Pending", Duration::from_secs(10), || {
+        phase(&h).as_deref() == Some("Pending")
+    })
+    .await;
+    let web = h.pod("web").expect("pod");
+    assert_eq!(condition(&web, "Initialized").as_deref(), Some("False"));
+    assert_eq!(condition(&web, "Ready").as_deref(), Some("False"));
+    assert_eq!(h.ops_matching("start app#").len(), 1);
+
+    wait_until("Running again", Duration::from_secs(60), || {
+        phase(&h).as_deref() == Some("Running") && ready(&h)
+    })
+    .await;
+    let web = h.pod("web").expect("pod");
+    assert_eq!(condition(&web, "Initialized").as_deref(), Some("True"));
+    assert_eq!(h.ops_matching("start app#").len(), 2);
+    h.kubelet.shutdown().await;
+}

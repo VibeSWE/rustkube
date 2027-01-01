@@ -44,6 +44,7 @@ rk-lb.workspace = true
 # `rustkube agent`'s kubelet endpoint (`--kubelet-port`): the streaming server,
 # hot-swappable serving certificate and async (SubjectAccessReview) authorizer.
 rk-kubelet-streaming.workspace = true
+rk-metrics.workspace = true
 rk-proxy.workspace = true
 rk-raft-store.workspace = true
 rk-raft-store-snapshot.workspace = true

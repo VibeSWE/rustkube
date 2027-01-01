@@ -19,7 +19,7 @@ fn no_swap_is_independent_of_the_memory_limit() {
     std::fs::write(&swap, "max").unwrap();
     let limited = LeafLimits {
         memory_max: 4096,
-        ..limits
+        ..limits.clone()
     };
     assert_eq!(apply(leaf, &limited).unwrap(), applied::MEMORY_MAX);
     assert_eq!(std::fs::read_to_string(&swap).unwrap(), "0");

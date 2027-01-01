@@ -60,6 +60,7 @@ pub use options::{
     DeviceRunOptions, MAX_DEVICES_PER_CONTAINER, PluginMount, with_plugin_env, with_plugin_mounts,
     with_plugin_mounts_async,
 };
+pub use rk_device_plugin::WatchedPlugins;
 pub use switch::{DevicePluginHost, PluginSwitch, SwitchChange};
 
 /// Checkpoint file name.
@@ -144,7 +145,7 @@ impl DevicePluginsHandle {
     /// other sockets untouched.
     #[must_use]
     pub fn serve_dir(dir: impl Into<std::path::PathBuf>) -> Self {
-        Self(Arc::new(rk_device_plugin::DevicePluginConfig::new(dir)))
+        Self::serve_dir_with_cleanup(dir, false)
     }
 
     /// Like [`Self::serve_dir`], opting a custom dedicated directory in to
@@ -160,7 +161,10 @@ impl DevicePluginsHandle {
         if clear_plugin_sockets {
             cfg.clear_plugin_sockets = true;
         }
-        Self(Arc::new(cfg))
+        Self(Arc::new(switch::ServedDir {
+            config: cfg,
+            watched: std::sync::OnceLock::new(),
+        }))
     }
 }
 

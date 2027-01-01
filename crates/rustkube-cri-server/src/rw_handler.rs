@@ -113,6 +113,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             name: meta.name,
             namespace: meta.namespace,
             hostname: cfg.hostname,
+            labels: cfg.labels,
             host_network: false,
             share_pid,
             host_pid: false,

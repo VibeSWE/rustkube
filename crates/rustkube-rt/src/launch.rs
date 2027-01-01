@@ -773,6 +773,15 @@ impl LaunchSpec {
             "--cgroup" => self.cgroup = Some(path(it.next())?),
             "--rootfs" => self.rootfs = Some(path(it.next())?),
             "--workdir" => self.workdir = Some(path(it.next())?),
+            "--single-process-oom-kill" => self.limits.single_process_oom_kill = true,
+            "--cpuset-cpus" => {
+                let v = it.next().ok_or_else(|| bad("--cpuset-cpus"))?;
+                let v = v.to_str().unwrap_or("");
+                if !crate::api::cpuset_list_ok(v) {
+                    return Err(bad("bad --cpuset-cpus"));
+                }
+                self.limits.cpuset_cpus = Some(v.to_owned());
+            }
             "--memory-max" => self.limits.memory_max = num(it.next(), "--memory-max")?,
             "--pids-max" => self.limits.pids_max = num(it.next(), "--pids-max")?,
             "--cpu-quota-us" => self.limits.cpu_quota_us = num(it.next(), "--cpu-quota-us")?,
@@ -857,6 +866,27 @@ impl LaunchSpec {
         Ok(())
     }
 
+    /// The `--mount` and `--device` flags of [`Self::to_args`].
+    fn push_file_args(&self, a: &mut Vec<OsString>) {
+        for m in &self.mounts {
+            a.push("--mount".into());
+            a.push(m.opts_arg().into());
+            a.push(m.source_root.as_os_str().to_owned());
+            a.push(m.sub_path.clone().into());
+            a.push(m.container_path.as_os_str().to_owned());
+            a.push(
+                m.root_identity
+                    .map_or_else(|| "-".to_owned(), |(d, i)| format!("{d}:{i}"))
+                    .into(),
+            );
+        }
+        for d in &self.devices {
+            a.push("--device".into());
+            a.push(d.node_arg().into());
+            a.push(d.container_path.as_os_str().to_owned());
+        }
+    }
+
     /// Serializes back to flags (inverse of [`Self::parse`]).
     #[must_use]
     pub fn to_args(&self) -> Vec<OsString> {
@@ -924,6 +954,7 @@ impl LaunchSpec {
         }
         for (flag, val) in [
             ("--hostname", &self.hostname),
+            ("--cpuset-cpus", &self.limits.cpuset_cpus),
             ("--apparmor-profile", &self.apparmor_profile),
             ("--seccomp-localhost", &self.seccomp_localhost),
         ] {
@@ -938,24 +969,12 @@ impl LaunchSpec {
             kv("--userns-host-start", u.host_start.to_string().as_ref());
             kv("--userns-length", u.length.to_string().as_ref());
         }
-        for m in &self.mounts {
-            a.push("--mount".into());
-            a.push(m.opts_arg().into());
-            a.push(m.source_root.as_os_str().to_owned());
-            a.push(m.sub_path.clone().into());
-            a.push(m.container_path.as_os_str().to_owned());
-            a.push(
-                m.root_identity
-                    .map_or_else(|| "-".to_owned(), |(d, i)| format!("{d}:{i}"))
-                    .into(),
-            );
-        }
-        for d in &self.devices {
-            a.push("--device".into());
-            a.push(d.node_arg().into());
-            a.push(d.container_path.as_os_str().to_owned());
-        }
+        self.push_file_args(&mut a);
         for (k, on) in [
+            (
+                "--single-process-oom-kill",
+                self.limits.single_process_oom_kill,
+            ),
             ("--readonly-rootfs", self.readonly_rootfs),
             ("--no-new-privs", self.no_new_privs),
             ("--stdin", self.stdin),
@@ -11559,6 +11578,22 @@ mod tests {
     }
 
     #[test]
+    fn node_policy_limits_round_trip() {
+        let args = os(&[
+            "--cpuset-cpus",
+            "0,2-3",
+            "--single-process-oom-kill",
+            "--",
+            "/bin/sh",
+        ]);
+        let a = LaunchSpec::parse(args).unwrap();
+        assert!(a.limits.single_process_oom_kill);
+        assert_eq!(a.limits.cpuset_cpus.as_deref(), Some("0,2-3"));
+        assert_eq!(LaunchSpec::parse(a.to_args()).unwrap(), a);
+        assert!(LaunchSpec::parse(os(&["--cpuset-cpus", "../x"])).is_err());
+    }
+
+    #[test]
     fn parse_and_serialize() {
         let a = LaunchSpec::parse(os(&[
             "--id",
@@ -11569,6 +11604,7 @@ mod tests {
             "/sys/fs/cgroup/x/pod-p/c13",
             "--memory-max",
             "8388608",
+            "--single-process-oom-kill",
             "--pids-max",
             "64",
             "--uid",
@@ -11586,6 +11622,8 @@ mod tests {
             "/v/pods",
             "--volume-root-ident",
             "2049:77",
+            "--cpuset-cpus",
+            "0,2-3",
             "--",
             "/bin/sh",
             "-c",
@@ -13395,7 +13433,7 @@ mod tests {
                 id: ContainerId::new("c1"),
                 isolation: Some(Isolation::Full),
                 cgroup: Some(PathBuf::from("/sys/fs/cgroup/a/b")),
-                limits: LeafLimits { memory_max: mem, pids_max: pids, cpu_quota_us: 0, cpu_period_us: 0, cpu_shares: 0 },
+                limits: LeafLimits { cpuset_cpus: None, single_process_oom_kill: false, memory_max: mem, pids_max: pids, cpu_quota_us: 0, cpu_period_us: 0, cpu_shares: 0 },
                 uid,
                 caps,
                 env: env.into_iter().map(OsString::from).collect(),

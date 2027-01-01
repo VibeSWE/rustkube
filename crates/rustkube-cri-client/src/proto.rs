@@ -45,6 +45,10 @@ pub mod runtime_service {
     pub const STREAM_CONTAINERS: &str = "/runtime.v1.RuntimeService/StreamContainers";
     /// `ContainerStatus`.
     pub const CONTAINER_STATUS: &str = "/runtime.v1.RuntimeService/ContainerStatus";
+    /// `ListMetricDescriptors`.
+    pub const LIST_METRIC_DESCRIPTORS: &str = "/runtime.v1.RuntimeService/ListMetricDescriptors";
+    /// `ListPodSandboxMetrics`.
+    pub const LIST_POD_SANDBOX_METRICS: &str = "/runtime.v1.RuntimeService/ListPodSandboxMetrics";
     /// `UpdateContainerResources`.
     pub const UPDATE_CONTAINER_RESOURCES: &str =
         "/runtime.v1.RuntimeService/UpdateContainerResources";
@@ -512,6 +516,8 @@ pub struct LinuxContainerResources {
     pub memory_limit_in_bytes: i64,
     #[prost(int64, tag = "5")]
     pub oom_score_adj: i64,
+    #[prost(string, tag = "6")]
+    pub cpuset_cpus: String,
     #[prost(btree_map = "string, string", tag = "9")]
     pub unified: BTreeMap<String, String>,
 }
@@ -1201,6 +1207,83 @@ pub struct RemoveImageRequest {
 /// `RemoveImageResponse`.
 #[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
 pub struct RemoveImageResponse {}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct ListMetricDescriptorsRequest {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListMetricDescriptorsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub descriptors: Vec<MetricDescriptor>,
+}
+
+/// Name, help and label names of a [`Metric`].
+#[derive(Clone, PartialEq, Eq, prost::Message)]
+pub struct MetricDescriptor {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(string, tag = "2")]
+    pub help: String,
+    #[prost(string, repeated, tag = "3")]
+    pub label_keys: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct ListPodSandboxMetricsRequest {}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ListPodSandboxMetricsResponse {
+    #[prost(message, repeated, tag = "1")]
+    pub pod_metrics: Vec<PodSandboxMetrics>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct PodSandboxMetrics {
+    #[prost(string, tag = "1")]
+    pub pod_sandbox_id: String,
+    #[prost(message, repeated, tag = "2")]
+    pub metrics: Vec<Metric>,
+    #[prost(message, repeated, tag = "3")]
+    pub container_metrics: Vec<ContainerMetrics>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct ContainerMetrics {
+    #[prost(string, tag = "1")]
+    pub container_id: String,
+    #[prost(message, repeated, tag = "2")]
+    pub metrics: Vec<Metric>,
+}
+
+/// One sample; `label_values` follow the descriptor's `label_keys`.
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct Metric {
+    #[prost(string, tag = "1")]
+    pub name: String,
+    #[prost(int64, tag = "2")]
+    pub timestamp: i64,
+    /// `MetricType`: 0 counter, 1 gauge.
+    #[prost(int32, tag = "3")]
+    pub metric_type: i32,
+    #[prost(string, repeated, tag = "4")]
+    pub label_values: Vec<String>,
+    #[prost(message, optional, tag = "5")]
+    pub value: Option<UInt64Value>,
+    #[prost(message, optional, tag = "6")]
+    pub double_value: Option<DoubleValue>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, prost::Message)]
+pub struct UInt64Value {
+    #[prost(uint64, tag = "1")]
+    pub value: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, prost::Message)]
+pub struct DoubleValue {
+    #[prost(double, tag = "1")]
+    pub value: f64,
+}
 
 #[cfg(test)]
 mod tests {

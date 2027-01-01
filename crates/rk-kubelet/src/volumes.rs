@@ -4695,6 +4695,7 @@ pub fn container_volume_devices(
                 host_path: host.to_string_lossy().into_owned(),
                 container_path: vd.device_path.clone(),
                 permissions: if effective_ro { "r" } else { "rwm" }.to_owned(),
+                node: None,
             })
         })
         .collect()

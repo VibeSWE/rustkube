@@ -7,7 +7,7 @@
 //! - Read-only mode permits `0o600` (default) or `0o660`; read-write mode
 //!   (`--cri-socket-rw`) strictly requires `0o600` owner-only permissions.
 //! - Three-tier default-deny RPC gate:
-//!   - `ReadOnly`: 13 read-only RPCs allowed, and the streaming form of the
+//!   - `ReadOnly`: 15 read-only RPCs allowed, and the streaming form of the
 //!     5 list RPCs among them; all 16 mutating/exec/pull RPCs
 //!     return `PermissionDenied`.
 //!   - `ReadWrite { allow_exec: false }`: adds 8 hardened lifecycle/pull RPCs;
@@ -77,7 +77,7 @@ pub enum RpcDisposition {
     Unimplemented,
 }
 
-/// All 13 allowlisted read-only CRI v1 RPC paths.
+/// All 15 allowlisted read-only CRI v1 RPC paths.
 pub const READ_ONLY_METHODS: &[&str] = &[
     "/runtime.v1.RuntimeService/Version",
     "/runtime.v1.RuntimeService/Status",
@@ -89,6 +89,8 @@ pub const READ_ONLY_METHODS: &[&str] = &[
     "/runtime.v1.RuntimeService/ListContainerStats",
     "/runtime.v1.RuntimeService/PodSandboxStats",
     "/runtime.v1.RuntimeService/ListPodSandboxStats",
+    "/runtime.v1.RuntimeService/ListMetricDescriptors",
+    "/runtime.v1.RuntimeService/ListPodSandboxMetrics",
     "/runtime.v1.ImageService/ListImages",
     "/runtime.v1.ImageService/ImageStatus",
     "/runtime.v1.ImageService/ImageFsInfo",

@@ -211,67 +211,6 @@ pub(crate) fn shutdown_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
         .collect()
 }
 
-/// Collects image references / IDs used by active pods so node-level image GC
-/// never removes an image still needed by a running or starting pod.
-fn active_image_refs<E: KubeletEnv>(
-    sh: &Shared<E>,
-    active: &[crate::eviction::SourcedPod<Arc<PodObj>>],
-) -> HashSet<String> {
-    let mut in_use = HashSet::new();
-    let collect_pod = |p: &rk_api_core::core_v1::Pod, set: &mut HashSet<String>| {
-        for c in p
-            .spec
-            .containers
-            .iter()
-            .flatten()
-            .chain(&p.spec.init_containers)
-        {
-            if !c.image.is_empty() {
-                set.insert(c.image.clone());
-            }
-        }
-        for ec in &p.spec.ephemeral_containers {
-            if !ec.ephemeral_container_common.image.is_empty() {
-                set.insert(ec.ephemeral_container_common.image.clone());
-            }
-        }
-        // KEP-4639: an `image` volume's layers are the lower layers of a
-        // live read-only overlay — never reclaimed under it.
-        for v in &p.spec.volumes {
-            if let Some(iv) = v.volume_source.image.as_deref() {
-                if !iv.reference.is_empty() {
-                    set.insert(iv.reference.clone());
-                }
-            }
-        }
-        for st in p
-            .status
-            .container_statuses
-            .iter()
-            .chain(&p.status.init_container_statuses)
-            .chain(&p.status.ephemeral_container_statuses)
-        {
-            if !st.image.is_empty() {
-                set.insert(st.image.clone());
-            }
-            if !st.image_id.is_empty() {
-                set.insert(st.image_id.clone());
-            }
-        }
-    };
-    for p in active {
-        collect_pod(&p.pod.0, &mut in_use);
-    }
-    // Also protect pods currently starting or terminating (Gated / Terminating).
-    for tx in lock(&sh.senders).values() {
-        let pod = Arc::clone(&tx.borrow().pod);
-        if !crate::status::is_terminal_phase(&pod.status.phase) {
-            collect_pod(&pod.0, &mut in_use);
-        }
-    }
-    in_use
-}
-
 /// Node-level reclamation before pod eviction (upstream
 /// `reclaimNodeLevelResources` + `buildSignalToNodeReclaimFuncs`): removes
 /// dead/exited containers not owned as the current attempt of a live pod, and
@@ -333,16 +272,7 @@ async fn reclaim_node_disk<E: KubeletEnv>(
     //    record meanwhile (pod workers hold the gate shared across both).
     let _ran = gated_image_gc(
         &sh.image_gc_gate,
-        async {
-            let mut in_use = active_image_refs(sh, active);
-            let vols = Arc::clone(&sh.deps.volumes);
-            let roots = tokio::task::spawn_blocking(move || vols.image_volume_gc_roots()).await;
-            let Ok(Ok(roots)) = roots else {
-                return None;
-            };
-            in_use.extend(roots);
-            Some(in_use)
-        },
+        image_gc_roots(sh, active),
         |in_use| async move {
             let _gc = sh.deps.images.reclaim_unused(&in_use).await.is_err();
         },
@@ -352,6 +282,14 @@ async fn reclaim_node_disk<E: KubeletEnv>(
     //    and blobs) no longer referenced by any live container.
     let _cfs_gc = sh.deps.runtime.reclaim_rootfs_cache().await.is_err();
     true
+}
+
+/// The configured checkpoint directory, or one that lives in memory.
+fn checkpoints_of(config: &KubeletConfig) -> Arc<crate::checkpoint::CheckpointDir> {
+    config
+        .checkpoints
+        .clone()
+        .unwrap_or_else(|| Arc::new(crate::checkpoint::CheckpointDir::in_memory()))
 }
 
 /// Image GC under the node-wide image-GC gate held EXCLUSIVELY: the roots
@@ -525,6 +463,10 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
             u.removed |= removed;
             u.source = crate::eviction::PodSource::Api;
         });
+        drop(senders);
+        if removed {
+            sh.registry.touch();
+        }
         return;
     }
     if removed || *sh.shutdown.borrow() || lock(&sh.finished).contains(&uid) {
@@ -575,10 +517,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             config.node_lease_duration_seconds,
             Arc::clone(&deps.clock),
         ));
-        let checkpoints = config
-            .checkpoints
-            .clone()
-            .unwrap_or_else(|| Arc::new(crate::checkpoint::CheckpointDir::in_memory()));
+        let checkpoints = checkpoints_of(&config);
         let health = Arc::new(NodeHealth::default());
         let alloc =
             crate::allocation::AllocationManager::new(&config.resources, Arc::clone(&checkpoints))?;
@@ -597,6 +536,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         } else {
             Vec::new()
         };
+        let cpus = crate::cpu_manager::CpuManager::from_config(&config, &alloc.uids())?;
         let mirrors = Arc::new(crate::mirror_pod::MirrorUidMap::new());
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
@@ -621,6 +561,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             registry: PodRegistry::default(),
             alloc,
             devices,
+            cpus,
             dra: crate::dra::DraManager::from_config(&config, &checkpoints),
             device_switch,
             former_devices,
@@ -820,6 +761,12 @@ impl<E: KubeletEnv> Kubelet<E> {
         &self.shared.registry
     }
 
+    /// The pod counts behind `kubelet_working_pods`, now.
+    #[must_use]
+    pub fn pod_counts(&self) -> rk_metrics::PodCounts {
+        pod_counts(&self.shared)
+    }
+
     /// Stage of a pod worker.
     #[must_use]
     pub fn stage(&self, pod_uid: &str) -> Option<WorkerStage> {
@@ -915,6 +862,7 @@ impl<E: KubeletEnv> Kubelet<E> {
         let sh = &self.shared;
         let client = Arc::clone(&sh.deps.client);
         check_health(sh, &self.health).await;
+        check_runtime_support(sh).await?;
         let node = register_node(
             &*client,
             &sh.ctx,
@@ -975,6 +923,13 @@ impl<E: KubeletEnv> Kubelet<E> {
 
         self.spawn(eviction_loop(Arc::clone(sh), Arc::clone(&self.health)));
         self.spawn(pending_resize_retry_loop(Arc::clone(sh)));
+        if sh.cpus.is_some() {
+            self.spawn(crate::cpu_manager::reconcile_loop(Arc::clone(sh)));
+        }
+        self.spawn(pod_count_loop(Arc::clone(sh)));
+        if !sh.config.image_maximum_gc_age.is_zero() {
+            self.spawn(image_age_gc_loop(Arc::clone(sh)));
+        }
 
         if let Some(events) = sh.deps.runtime.take_events() {
             sh.pleg_active.store(true, Ordering::Release);
@@ -1987,6 +1942,28 @@ async fn lease_loop<E: KubeletEnv>(
     }
 }
 
+/// Refuses a configuration the container runtime says it cannot run.
+async fn check_runtime_support<E: KubeletEnv>(sh: &Shared<E>) -> Result<()> {
+    if sh.cpus.is_some() && sh.deps.runtime.cpuset_support().await == Some(false) {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "the static CPU manager policy needs a runtime with the cpuset cgroup controller",
+        ));
+    }
+    // An undecided answer (the runtime is down) does not stop the
+    // kubelet, which has pods to tear down meanwhile: the runtime refuses the
+    // containers it cannot run as configured.
+    if sh.config.single_process_oom_kill
+        && sh.deps.runtime.single_process_oom_support().await == Some(false)
+    {
+        return Err(err(
+            ErrorKind::Unsupported,
+            "singleProcessOOMKill needs a newer container runtime: upgrade and restart it",
+        ));
+    }
+    Ok(())
+}
+
 /// Verified health inputs: the node's runtime answers
 /// ([`crate::runtime::PodRuntime::runtime_ready`], by default `ListSandboxes`;
 /// an optional `RuntimeClass` backend being down never fails it), the pod
@@ -2335,6 +2312,12 @@ async fn node_status_loop<E: KubeletEnv>(
         }
     }
 }
+
+mod image_gc;
+mod pod_counts;
+
+use image_gc::{image_age_gc_loop, image_gc_roots};
+use pod_counts::{pod_count_loop, pod_counts};
 
 #[cfg(test)]
 mod tests {

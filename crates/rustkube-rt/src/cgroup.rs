@@ -456,8 +456,12 @@ pub fn cpu_offered_blocker(fs: &impl ControlFiles, dir: &Path) -> Option<CpuBloc
 }
 
 /// Leaf limits written by `rustkube-launch` before it joins the leaf.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LeafLimits {
+    /// `cpuset.cpus` list (`None`: every CPU of the parent).
+    pub cpuset_cpus: Option<String>,
+    /// Leave memory.oom.group disabled for single-process OOM kills.
+    pub single_process_oom_kill: bool,
     /// `memory.max` (0 = unlimited).
     pub memory_max: u64,
     /// `pids.max` (0 = unlimited).
@@ -469,22 +473,6 @@ pub struct LeafLimits {
     /// Cgroup v1-scale CPU shares (`2..=262144`, `0` = unset), converted to
     /// cgroup v2 `cpu.weight` (`1..=10000`) via [`cpu_shares_to_weight`].
     pub cpu_shares: u64,
-}
-
-/// Bits reported back in `Launched.aux`.
-pub mod applied {
-    /// Joined a cgroup leaf.
-    pub const LEAF: u32 = 1 << 7;
-    /// `memory.max` written (+ `memory.oom.group = 1`).
-    pub const MEMORY_MAX: u32 = 1 << 8;
-    /// `pids.max` written.
-    pub const PIDS_MAX: u32 = 1 << 9;
-    /// `cpu.max` written.
-    pub const CPU_MAX: u32 = 1 << 10;
-    /// `cpu.weight` written.
-    pub const CPU_WEIGHT: u32 = 1 << 11;
-    /// Default-deny device program attached (F-301, [`crate::devcg`]).
-    pub const DEVICES: u32 = 1 << 19;
 }
 
 /// Minimum cgroup v2 `cpu.max` period / quota in microseconds (kernel `1ms`).
@@ -501,6 +489,13 @@ pub const MIN_CPU_SHARES: u64 = 2;
 /// (`cpu_shares == 0`): upstream `MinShares` converted, never the kernel
 /// default `100` (see [`UnsetShares::BestEffortFloor`]).
 pub const BEST_EFFORT_CPU_WEIGHT: u64 = 1;
+
+/// Bits reported back in `Launched.aux`.
+pub mod applied;
+mod cpuset;
+
+pub use cpuset::update_cpuset;
+use cpuset::write_cpuset;
 
 /// What `cpu_shares == 0` ("no CPU request") means for the cgroup written.
 ///
@@ -718,8 +713,16 @@ pub fn apply_limits_at(dir: &std::fs::File, l: &LeafLimits) -> io::Result<u32> {
     }
     if l.memory_max > 0 {
         write_at(dir, "memory.max", &l.memory_max.to_string())?;
-        drop(write_at(dir, "memory.oom.group", "1"));
+        let group = if l.single_process_oom_kill { "0" } else { "1" };
+        if let Err(e) = write_at(dir, "memory.oom.group", group) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
         f |= applied::MEMORY_MAX;
+    }
+    if let Some(cpus) = &l.cpuset_cpus {
+        write_cpuset(dir, cpus)?;
     }
     if l.pids_max > 0 {
         write_at(dir, "pids.max", &l.pids_max.to_string())?;
@@ -1045,6 +1048,8 @@ mod tests {
 
     use super::*;
     use proptest::prelude::*;
+
+    mod policy;
 
     #[test]
     fn memory_events_parse() {

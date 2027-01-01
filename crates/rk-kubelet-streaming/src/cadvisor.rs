@@ -120,7 +120,7 @@ pub struct CadvisorBlkioDevice {
 }
 
 /// Full cAdvisor statistics for one container.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct CadvisorContainerStats {
     /// Canonical cgroup path with leading `/` (e.g. `"/rustkube/pod-<uid>/ctr-<id>"`).
     pub id: String,
@@ -314,6 +314,16 @@ pub struct CadvisorSnapshot {
 pub trait CadvisorStatsSource: Send + Sync + 'static {
     /// Collect a fresh cAdvisor snapshot.
     fn cadvisor_snapshot(&self) -> CadvisorSnapshot;
+
+    /// The `/metrics/cadvisor` exposition text.
+    ///
+    /// # Errors
+    /// A source outside this process could not be read; the scrape fails.
+    fn cadvisor_text(&self) -> io::Result<String> {
+        let mut out = String::new();
+        encode(&self.cadvisor_snapshot(), &mut out);
+        Ok(out)
+    }
 }
 
 /// Static [`CadvisorStatsSource`] returning a fixed snapshot (for tests).
@@ -1202,6 +1212,9 @@ pub fn read_node_root_stats(
 
 mod encode;
 pub use encode::encode;
+
+mod families;
+pub use families::{MetricDescription, MetricFamily, MetricSample, families, pod_catalog, render};
 
 #[cfg(test)]
 mod tests;

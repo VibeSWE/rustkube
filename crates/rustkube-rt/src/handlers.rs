@@ -888,14 +888,18 @@ impl Rt {
             } => {
                 let limits = crate::cgroup::LeafLimits {
                     memory_max,
-                    pids_max: 0,
                     cpu_quota_us,
                     cpu_period_us,
                     cpu_shares,
+                    ..Default::default()
                 };
                 let r = self
                     .update_container_resources(&id, &limits)
                     .map(|()| Response::Ok);
+                self.reply_result(i, req_id, r);
+            }
+            Request::SetContainerCpuset { id, cpus } => {
+                let r = self.set_container_cpuset(&id, &cpus).map(|()| Response::Ok);
                 self.reply_result(i, req_id, r);
             }
             Request::UpdatePodResources {
@@ -907,10 +911,10 @@ impl Rt {
             } => {
                 let limits = crate::cgroup::LeafLimits {
                     memory_max,
-                    pids_max: 0,
                     cpu_quota_us,
                     cpu_period_us,
                     cpu_shares,
+                    ..Default::default()
                 };
                 let r = self
                     .update_pod_resources(&pod_uid, &limits)
@@ -1457,24 +1461,7 @@ impl Rt {
         id: &ContainerId,
         limits: &crate::cgroup::LeafLimits,
     ) -> Result<(), ApiErr> {
-        let Some(rec) = self.journal.state().containers.get(id) else {
-            return Err(api_err(ErrorCode::NotFound, "no such container"));
-        };
-        let live = self
-            .live(id)
-            .filter(|l| l.phase != crate::supervise::Phase::Done);
-        let (ContainerState::Running, Some(live)) = (rec.state, live) else {
-            return Err(api_err(
-                ErrorCode::FailedPrecondition,
-                "container is not running",
-            ));
-        };
-        let Some(leaf) = live.leaf.clone() else {
-            return Err(api_err(
-                ErrorCode::Unsupported,
-                "container has no cgroup leaf (isolation none)",
-            ));
-        };
+        let leaf = self.running_leaf(id)?;
         // `cpu_shares == 0` (no CPU request) is the container leaf's best-effort
         // `MinShares` floor; any explicit shares fail closed without `+cpu`.
         let unset = crate::cgroup::UnsetShares::BestEffortFloor;
@@ -1493,6 +1480,45 @@ impl Rt {
             limits.cpu_period_us,
             limits.cpu_shares
         );
+        Ok(())
+    }
+
+    /// The recorded cgroup leaf of a container that is running and supervised
+    /// by this rt.
+    fn running_leaf(&self, id: &ContainerId) -> Result<std::path::PathBuf, ApiErr> {
+        let Some(rec) = self.journal.state().containers.get(id) else {
+            return Err(api_err(ErrorCode::NotFound, "no such container"));
+        };
+        let live = self
+            .live(id)
+            .filter(|l| l.phase != crate::supervise::Phase::Done);
+        let (ContainerState::Running, Some(live)) = (rec.state, live) else {
+            return Err(api_err(
+                ErrorCode::FailedPrecondition,
+                "container is not running",
+            ));
+        };
+        live.leaf.clone().ok_or_else(|| {
+            api_err(
+                ErrorCode::Unsupported,
+                "container has no cgroup leaf (isolation none)",
+            )
+        })
+    }
+
+    /// `SetContainerCpuset`: rewrites `cpuset.cpus` of a running container's
+    /// own leaf, with the same rules as [`Self::update_container_resources`].
+    fn set_container_cpuset(&self, id: &ContainerId, cpus: &str) -> Result<(), ApiErr> {
+        let leaf = self.running_leaf(id)?;
+        crate::cgroup::update_cpuset(&leaf, cpus).map_err(|e| {
+            let code = match e.kind() {
+                std::io::ErrorKind::InvalidInput => ErrorCode::InvalidArgument,
+                std::io::ErrorKind::Unsupported => ErrorCode::Unsupported,
+                _ => ErrorCode::Internal,
+            };
+            api_err(code, format!("set container cpuset: {e}"))
+        })?;
+        emit!("RK rt cpuset_updated id={id} cpus={cpus}");
         Ok(())
     }
 
@@ -1518,7 +1544,7 @@ impl Rt {
                 "sandbox has no pod cgroup (isolation none)",
             ));
         }
-        let pod_cg = ids::pod_cgroup(&self.cfg.cgroup_parent, pod_uid)
+        let pod_cg = ids::resolve_pod_cgroup(&self.cfg.cgroup_parent, pod_uid)
             .map_err(|e| api_err(ErrorCode::InvalidArgument, e))?;
         let unset = crate::cgroup::UnsetShares::Keep;
         crate::cgroup::update_limits(&pod_cg, limits, unset).map_err(|e| {
@@ -1542,7 +1568,8 @@ impl Rt {
     /// Attachment reflects the latest launch or startup probe. Device mappings
     /// separately require full isolation and support for querying the cgroup.
     fn capability_bits(&self) -> u64 {
-        let mut bits = api::CAP_APPARMOR_LOCALHOST | api::CAP_SANDBOX_UNKNOWN;
+        let mut bits =
+            api::CAP_APPARMOR_LOCALHOST | api::CAP_SANDBOX_UNKNOWN | api::CAP_SINGLE_PROCESS_OOM;
         if self.devcg == crate::devcg::AttachState::Attaches {
             bits |= api::CAP_DEVICE_CGROUP;
         }
@@ -1552,6 +1579,12 @@ impl Rt {
                 .is_ok()
         {
             bits |= api::CAP_DEVICE_MAPPINGS;
+        }
+        if self.cfg.isolation == Isolation::Full
+            && crate::cgroup::subtree_controllers(&self.cfg.cgroup_parent)
+                .is_ok_and(|c| crate::cgroup::has_controller(&c, "cpuset"))
+        {
+            bits |= api::CAP_CPUSET;
         }
         bits
     }
@@ -1664,7 +1697,7 @@ impl Rt {
         // orphan sweep's `cgroup.kill`) the *new* sandbox's directory. One synchronous
         // cleanup pass; still busy ⇒ a retryable refusal.
         if let Some(path) = self.busy_pods.get(pod).cloned() {
-            let r = self.remove_pod_cgroup(pod.clone(), path);
+            let r = self.remove_pod_cgroup(pod.clone(), &path);
             emit!("RK rt sandbox_create_busy_pod_cleanup pod={pod} result={r}");
             if self.busy_pods.contains_key(pod) {
                 return Err(api_err(
@@ -1720,7 +1753,7 @@ impl Rt {
             drop(self.unpin_sandbox_pinned(pod, true));
             emit!("RK rt sandbox_create_rollback pod={pod} pidns_init={reaper:?}");
             if let Some(cg) = pod_cg {
-                let r = self.remove_pod_cgroup(pod.clone(), cg);
+                let r = self.remove_pod_cgroup(pod.clone(), &cg);
                 emit!("RK rt sandbox_create_rolled_back pod={pod} pod_cgroup={r}");
             }
             return Err(e);
@@ -2024,7 +2057,7 @@ impl Rt {
         if self.cfg.isolation == Isolation::Full {
             if let Ok(p) = ids::pod_cgroup(&self.cfg.cgroup_parent, pod) {
                 // `Busy` (a leaf still draining) is parked and retried by `tick`.
-                pod_cgroup = self.remove_pod_cgroup(pod.clone(), p);
+                pod_cgroup = self.remove_pod_cgroup(pod.clone(), &p);
             }
         }
         emit!(
@@ -2034,6 +2067,10 @@ impl Rt {
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "pod_cgroup_tests.rs"]
+mod pod_cgroup_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3178,68 +3215,6 @@ mod tests {
         drop(std::fs::remove_dir_all(&dir));
     }
 
-    /// Astra R6 P1-2: an anchor-adopted container (excluded from the
-    /// slot-less sweep) with an EMPTY `ctr-<id>` and a POPULATED pre-R2
-    /// `<id>` leaf retains both; its exit cleanup stays pending — gating
-    /// `StopContainer` and the pod's running view — until the legacy leaf is
-    /// empty too.
-    #[test]
-    fn adopted_container_drains_both_candidate_leaves() {
-        let (mut rt, _peer, dir) = crate::rt::testkit::rt("altadopt");
-        let pod = PodUid::new("ap").unwrap();
-        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
-            pod_uid: pod.clone(),
-            name: "n".into(),
-            namespace: "ns".into(),
-            hostname: "h".into(),
-            share_pid: false,
-            host_network: false,
-            host_pid: false,
-            host_ipc: false,
-            user_ns: None,
-        })))
-        .unwrap();
-        let id = ContainerId::new("ac").unwrap();
-        rt.create_container(
-            ContainerSpec {
-                id: Some(id),
-                pod_uid: Some(pod.clone()),
-                argv: vec!["/bin/true".into()],
-                ..ContainerSpec::default()
-            },
-            Vec::new(),
-            api::API_VERSION_V3,
-        )
-        .unwrap();
-        let cur = ids::container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
-        let legacy = ids::legacy_container_leaf(&rt.cfg.cgroup_parent, &pod, &id).unwrap();
-        std::fs::create_dir_all(&cur).unwrap();
-        std::fs::create_dir_all(&legacy).unwrap();
-        std::fs::write(legacy.join("cgroup.events"), "populated 1\nfrozen 0\n").unwrap();
-        std::fs::write(legacy.join("cgroup.kill"), "").unwrap();
-        let (p, _pw) = rustix::pipe::pipe().unwrap();
-        let (o, _ow) = rustix::pipe::pipe().unwrap();
-        let (e, _ew) = rustix::pipe::pipe().unwrap();
-        let i = rt
-            .adopt(id, 4242, [p, o, e], None, None, false, true)
-            .unwrap();
-        let live = rt.live(&id).unwrap();
-        assert_eq!(live.leaf.as_deref(), Some(cur.as_path()));
-        assert_eq!(live.alt_leaf.as_deref(), Some(legacy.as_path()));
-        rt.mark_exit_done(i);
-        assert!(
-            rt.live(&id).unwrap().leaf_cleanup_pending,
-            "the populated legacy leaf keeps the exit cleanup pending"
-        );
-        assert!(rt.pod_has_running(&pod));
-        std::fs::write(legacy.join("cgroup.events"), "populated 0\nfrozen 0\n").unwrap();
-        rt.retry_leaf_cleanup(i);
-        assert!(!rt.live(&id).unwrap().leaf_cleanup_pending);
-        assert!(!rt.pod_has_running(&pod));
-        drop(rt);
-        drop(std::fs::remove_dir_all(&dir));
-    }
-
     #[test]
     fn chunking_fits_frames_and_marks_last() {
         let big: Vec<SandboxStatus> = (0..300)
@@ -3436,7 +3411,8 @@ mod tests {
         use crate::devcg::AttachState;
         let (mut rt, _peer, dir) = crate::rt::testkit::rt("devcap");
         rt.cfg.isolation = Isolation::None;
-        let base = api::CAP_APPARMOR_LOCALHOST | api::CAP_SANDBOX_UNKNOWN;
+        let base =
+            api::CAP_APPARMOR_LOCALHOST | api::CAP_SANDBOX_UNKNOWN | api::CAP_SINGLE_PROCESS_OOM;
         assert_eq!(rt.capability_bits(), base);
 
         // Use a borrowed handle as the reference for the runtime's owned query.

@@ -256,7 +256,13 @@ impl<E: KubeletEnv> PodResourcesHandler<E> {
             containers.push(ContainerResources {
                 name: c.name.clone(),
                 devices,
-                cpu_ids: Vec::new(),
+                cpu_ids: self
+                    .shared
+                    .cpus
+                    .as_ref()
+                    .and_then(|m| m.exclusive(&pod.metadata.uid, &c.name))
+                    .map(|s| s.iter().map(i64::from).collect())
+                    .unwrap_or_default(),
                 memory: Vec::new(),
                 dynamic_resources,
             });
@@ -331,7 +337,12 @@ impl<E: KubeletEnv> PodResourcesHandler<E> {
 
         Ok(AllocatableResourcesResponse {
             devices,
-            cpu_ids: Vec::new(),
+            cpu_ids: self
+                .shared
+                .cpus
+                .as_ref()
+                .map(|m| m.allocatable().iter().map(i64::from).collect())
+                .unwrap_or_default(),
             memory,
         }
         .encode_to_vec())

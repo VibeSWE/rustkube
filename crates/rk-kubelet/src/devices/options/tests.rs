@@ -33,6 +33,7 @@ async fn container_recreation_rebuilds_the_checkpointed_options_without_allocate
             host_path: "/dev/g0".to_owned(),
             container_path: "/dev/g0".to_owned(),
             permissions: "rw".to_owned(),
+            node: None,
         }]
     );
     assert_eq!(f.allocs.load(Ordering::SeqCst), 1);
@@ -95,6 +96,7 @@ async fn responses_become_device_mappings_mounts_and_envs() {
         host_path: h.to_owned(),
         container_path: c.to_owned(),
         permissions: perm.to_owned(),
+        node: None,
     };
     assert_eq!(
         o.devices,
@@ -244,6 +246,7 @@ fn intel_gpu_plugin_allocation_shape_maps_card_render_and_by_path() {
         host_path: h.to_owned(),
         container_path: c.to_owned(),
         permissions: perm.to_owned(),
+        node: None,
     };
     assert_eq!(
         out.devices,

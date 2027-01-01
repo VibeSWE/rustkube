@@ -31,8 +31,6 @@ use crate::status::{is_terminal_phase, restart_policy};
 
 /// Maximum static pod manifest file size (upstream `maxConfigLength`: 10 MiB).
 const MAX_MANIFEST_BYTES: u64 = 10 * 1024 * 1024;
-/// Fallback / reconcile scan interval.
-const SCAN_INTERVAL: Duration = Duration::from_millis(250);
 /// Short retry delay when a file was partially read mid-`O_TRUNC` write or an
 /// API mirror operation failed transiently.
 const FAST_RETRY_INTERVAL: Duration = Duration::from_millis(50);
@@ -719,6 +717,8 @@ impl<E: KubeletEnv> Controller<E> {
                 u.removed = true;
             });
         }
+        drop(senders);
+        self.sh.registry.touch();
     }
 
     async fn apply_desired(
@@ -1329,7 +1329,7 @@ pub(crate) async fn run_controller<E: KubeletEnv>(
         let interval = if fast_retry {
             FAST_RETRY_INTERVAL
         } else {
-            SCAN_INTERVAL
+            ctrl.sh.config.file_check_frequency
         };
         let step = next_step(
             &mut stop,

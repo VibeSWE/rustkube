@@ -5446,10 +5446,9 @@ where
             })
             .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
     );
-    let (volumes, dra_plugins) =
-        build_rt_volume_manager_synced(config, local_csi, loopback.clone())?;
+    let (volumes, plugins) = build_rt_volume_manager_synced(config, local_csi, loopback.clone())?;
     let volumes = Arc::new(volumes);
-    kcfg.dra_plugins = dra_plugins;
+    crate::csi::install_plugins(plugins, &mut kcfg);
     // `--cni-conf-dir`, or the server-written default (`crate::default_cni`)
     // over the Node's claimed podCIDR. Offloaded via `spawn_blocking` because
     // default CNI writes `fsync` and `pod_masq`/`forward_accept` invoke
@@ -5903,10 +5902,10 @@ where
                     })
                     .map_err(|e| err_kubelet(format!("init OCI image service: {e}")))?,
             );
-            let (volumes, dra_plugins) =
+            let (volumes, plugins) =
                 build_rt_volume_manager_synced(config, local_csi, loopback.clone())?;
             let volumes = Arc::new(volumes);
-            kcfg.dra_plugins = dra_plugins;
+            crate::csi::install_plugins(plugins, &mut kcfg);
             let network = Arc::new(crate::cri::CriRuntimeNetwork::new(Arc::clone(&runtime)));
             let deps = Deps::<NodeKubeletEnv<S::RuntimeClient>> {
                 client: Arc::new(S::wrap_runtime_client(loopback)),

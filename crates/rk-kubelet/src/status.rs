@@ -166,6 +166,11 @@ pub struct PodStatusInput {
     pub allocated_resources: Option<BTreeMap<String, rk_api_meta::Quantity>>,
     /// Pod-level actuated/effective resources (`status.resources`).
     pub resources: Option<Box<v1::ResourceRequirements>>,
+    /// The pod runs its init containers again in a new sandbox: the app
+    /// containers' exits are from the one before (upstream looks at the
+    /// containers of the active sandbox only), so the pod is `Pending` and
+    /// not `Initialized` until they completed.
+    pub reinitializing: bool,
 }
 
 /// F340-R3-7: pod condition type reporting containers held because their
@@ -194,15 +199,16 @@ pub fn is_sidecar(c: &v1::Container) -> bool {
 /// container is running, terminated, or waiting to restart after a run.
 #[must_use]
 pub fn any_regular_container_started(input: &PodStatusInput) -> bool {
-    input.app.iter().any(|v| {
-        v.previous.is_some()
-            || v.current.as_ref().is_some_and(|c| {
-                matches!(
-                    c.state,
-                    ContainerRunState::Running | ContainerRunState::Exited
-                )
-            })
-    })
+    !input.reinitializing
+        && input.app.iter().any(|v| {
+            v.previous.is_some()
+                || v.current.as_ref().is_some_and(|c| {
+                    matches!(
+                        c.state,
+                        ContainerRunState::Running | ContainerRunState::Exited
+                    )
+                })
+        })
 }
 
 /// Upstream `getPhase` (`kubelet_pods.go`), evaluated over the generated
@@ -1300,9 +1306,10 @@ fn pod_conditions(
     // init container is complete by its generated status (also one the
     // runtime collected), never only by the runtime view.
     let regular_started = any_regular_container_started(input)
-        || app_statuses
-            .iter()
-            .any(|s| s.state.running.is_some() || s.state.terminated.is_some());
+        || (!input.reinitializing
+            && app_statuses
+                .iter()
+                .any(|s| s.state.running.is_some() || s.state.terminated.is_some()));
     let incomplete: Vec<&ContainerView> = input
         .init
         .iter()
@@ -1714,8 +1721,10 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
         owned_conditions,
         allocated_resources,
         resources,
+        reinitializing,
     } = a;
     *sandbox_ready == b.sandbox_ready
+        && *reinitializing == b.reinitializing
         && *terminating == b.terminating
         && *start_time == b.start_time
         && *host_ip == b.host_ip

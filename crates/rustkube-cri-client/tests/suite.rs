@@ -1077,6 +1077,8 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
         pod_namespaces: Some(PodNamespaceModes::default()),
         stop_signal: None,
         oom_score_adj: None,
+        single_process_oom_kill: false,
+        cpuset_cpus: String::new(),
     }
 }
 

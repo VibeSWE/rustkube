@@ -65,6 +65,7 @@ pub mod clock;
 pub mod config;
 pub mod container_journal;
 pub mod context;
+pub mod cpu_manager;
 pub(crate) mod csi_claim;
 #[cfg(target_os = "linux")]
 pub mod devices;
@@ -84,6 +85,7 @@ pub mod eviction;
 pub mod eviction_checkpoint;
 pub mod fake;
 pub mod host_probe;
+pub mod image_age;
 #[cfg(target_os = "linux")]
 pub mod image_volume;
 #[cfg(not(target_os = "linux"))]

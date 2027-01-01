@@ -5931,6 +5931,64 @@ async fn reloadable_serving_cert_rotates_for_new_handshakes() {
     handle.shutdown().await;
 }
 
+/// A file-backed identity is replaced as one value on the running listener:
+/// the certificate, the client CA and the authenticator change together, an
+/// invalid set changes nothing, and no connection is refused or left waiting.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replaced_identity_changes_certificate_and_client_ca_together() {
+    let (old, new) = (TestPki::new(), TestPki::new());
+    let handle = KubeletServer::new(
+        NODE_NAME,
+        old.tls_material(),
+        old.authenticator(),
+        test_authorizer(),
+        Arc::new(NoBackend),
+    )
+    .unwrap()
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .unwrap();
+    let addr = handle.local_addr();
+    let (status, leaf) = healthz_with_peer(&old, addr, &old.admin_client).await;
+    assert_eq!(
+        (status, leaf),
+        (StatusCode::OK, old.server.cert_der.clone())
+    );
+
+    // The new certificate with the old key: refused, the old identity serves.
+    let mixed = TlsMaterial {
+        cert_chain: new.tls_material().cert_chain,
+        ..old.tls_material()
+    };
+    assert!(handle.replace_identity(mixed, new.authenticator()).is_err());
+    let (status, leaf) = healthz_with_peer(&old, addr, &old.admin_client).await;
+    assert_eq!(
+        (status, leaf),
+        (StatusCode::OK, old.server.cert_der.clone())
+    );
+
+    handle
+        .replace_identity(new.tls_material(), new.authenticator())
+        .unwrap();
+    for _ in 0..20 {
+        let (status, leaf) = healthz_with_peer(&new, addr, &new.admin_client).await;
+        assert_eq!(
+            (status, leaf),
+            (StatusCode::OK, new.server.cert_der.clone())
+        );
+    }
+    // A client of the old CA is no longer let in.
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let name = ServerName::try_from("localhost").unwrap();
+    let old_client = new.tls_connector(Some(&old.admin_client));
+    if let Ok(mut tls) = old_client.connect(name, tcp).await {
+        // TLS 1.3 reports the refused client certificate on the first read.
+        let mut buf = [0_u8; 1];
+        assert!(!matches!(tls.read(&mut buf).await, Ok(n) if n > 0));
+    }
+    handle.shutdown().await;
+}
+
 // -----------------------------------------------------------------------------
 // 18. Finding (1): `/portForward` resolves & pins Pod UID before `101 Switching Protocols`
 //     (upstream `pkg/kubelet/server/server.go:1251-1266`).

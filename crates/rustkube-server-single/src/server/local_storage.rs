@@ -4,12 +4,12 @@ use super::{
     ServerConfig, ServerError, ShutdownSignal, build_kubelet_config, err_config,
 };
 
-/// [`build_rt_volume_manager_with`] with synced `CSINode` and DRA registry.
+/// [`build_rt_volume_manager_with`] with synced `CSINode`, DRA and device plugin registries.
 pub(super) fn build_rt_volume_manager_synced<S>(
     config: &ServerConfig,
     local: &LocalCsi,
     loopback: AuditingLoopback<S>,
-) -> Result<(HostVolumeManager, Option<rk_csi_node::DraPluginRegistry>), ServerError>
+) -> Result<(HostVolumeManager, Option<crate::csi::NodePlugins>), ServerError>
 where
     S: KvStore + 'static,
     S::Watch: 'static,
@@ -17,7 +17,7 @@ where
     let kcfg = build_kubelet_config(config, None, 0);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true)
         .with_volume_plugin_dir(&kcfg.volume_plugin_dir);
-    let (host, dra) = crate::csi::node_kubelet_csi_host_synced_with_dra(
+    let (host, dra) = crate::csi::node_kubelet_csi_host_synced_with_plugins(
         local,
         &kcfg.root_dir,
         &config.data_dir,

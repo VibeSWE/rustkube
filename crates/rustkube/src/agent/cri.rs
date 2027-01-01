@@ -94,8 +94,12 @@ pub(super) fn build_fake_kubelet(
     let runtime = Arc::new(FakeRuntime::new(clock.clone()));
     let rt = Arc::new(NodePodRuntime::Fake(Arc::clone(&runtime)));
     let imgs = Arc::new(NodeImageService::Fake(Arc::new(FakeImages::default())));
-    let cri_srv =
-        super::cri_server::CriSocketGuard::maybe_start(cfg, Arc::clone(&rt), Arc::clone(&imgs))?;
+    let cri_srv = super::cri_server::CriSocketGuard::maybe_start(
+        cfg,
+        Arc::clone(&rt),
+        Arc::clone(&imgs),
+        None,
+    )?;
     let deps = Deps::<UnifiedKubeletEnv> {
         client: Arc::new(NodeClient::Remote(client)),
         runtime: rt,
@@ -196,11 +200,14 @@ pub(super) fn build_cri_kubelet(
                 s.with_unpack_options(cfg.oci_unpack_options())
                     .with_max_concurrent_layers(cfg.memory_profile.oci_max_concurrent_layers())
             })
+            .and_then(|s| s.with_kubelet_root(&kcfg.root_dir))
             .map_err(|e| super::agent_err(format!("init OCI image service: {e}")))?,
     );
-    let (volumes, csi_driver, dra_plugins) =
+    let (volumes, csi_driver, plugins) =
         super::agent_volume_manager_with_driver(cfg, &kcfg.root_dir, &client)?;
-    kcfg.dra_plugins = dra_plugins;
+    if let Some(plugins) = plugins {
+        plugins.install(&mut kcfg);
+    }
     kcfg.pod_resources_socket = Some(kcfg.root_dir.join("pod-resources").join("kubelet.sock"));
     let volumes = Arc::new(volumes);
     let network = Arc::new(rustkube_server_single::cri::CriRuntimeNetwork::new(
@@ -208,8 +215,12 @@ pub(super) fn build_cri_kubelet(
     ));
     let rt = Arc::new(NodePodRuntime::Cri(Arc::clone(&runtime)));
     let imgs = Arc::new(NodeImageService::Oci(images));
-    let cri_srv =
-        super::cri_server::CriSocketGuard::maybe_start(cfg, Arc::clone(&rt), Arc::clone(&imgs))?;
+    let cri_srv = super::cri_server::CriSocketGuard::maybe_start(
+        cfg,
+        Arc::clone(&rt),
+        Arc::clone(&imgs),
+        None,
+    )?;
     let deps = Deps::<UnifiedKubeletEnv> {
         client: Arc::new(NodeClient::Remote(client)),
         runtime: rt,

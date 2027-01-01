@@ -12,6 +12,7 @@
 //! * [`api`]: the v1beta1 messages and method names (hand-rolled proto3 on
 //!   `rk-csi-node`'s codec; ADR-020: no `tonic`/`prost`).
 //! * [`registry`]: per-resource ownership, health, disconnect grace.
+//! * [`watched`]: plugins of the kubelet's plugin registration directory.
 //! * [`manager`]: the `kubelet.sock` server, sessions and liveness probes.
 //!
 //! Allocation, the checkpoint, node status and the runtime device plumbing
@@ -25,9 +26,11 @@ pub mod api;
 pub mod manager;
 pub mod podresources;
 pub mod registry;
+pub mod watched;
 
 pub use manager::{DevicePluginConfig, DevicePluginManager};
 pub use podresources::{
     DEFAULT_POD_RESOURCES_DIR, POD_RESOURCES_SOCKET, PodResourcesServer, PodResourcesSnapshotFn,
 };
 pub use registry::{DevicePluginEvent, DeviceRegistry, DeviceState, ResourceView};
+pub use watched::WatchedPlugins;

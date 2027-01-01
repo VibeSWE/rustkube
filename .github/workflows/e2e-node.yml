@@ -29,10 +29,22 @@ on:
         type: string
         default: ""
       tier:
-        description: "default, slow, all, serial (includes cgroup v2 NoSwap), or phase2 (systemd restart + podresources + read-only CRI socket, procs=1)"
+        description: "default, slow, all, serial (includes cgroup v2 NoSwap), phase2 (systemd restart + podresources + read-only CRI socket, procs=1), or an isolated tier: one fresh runner per case and side, limit=0 (sriov also needs the sriov_runner inputs)"
         type: choice
-        options: [default, slow, all, serial, phase2]
+        options: [default, slow, all, serial, phase2, config, restart, oom, tls, cri-write, cpu, sriov, cri-metrics, registry, runtime-outage]
         default: default
+      sriov_runner:
+        description: "sriov tier: label of self-hosted runners with 8 or more bound SR-IOV virtual functions of one resource. Each job uses up its host: register them as ephemeral and recreate the host after one job"
+        type: string
+        default: ""
+      sriov_upstream_runner:
+        description: "sriov tier: another such label for the upstream side (empty = sriov_runner, which then needs two hosts)"
+        type: string
+        default: ""
+      sriovdp_configmap:
+        description: "sriov tier: path on that runner of the SR-IOV device plugin ConfigMap naming its devices (empty = the suite's default)"
+        type: string
+        default: ""
       shards:
         description: "Parallel shards per side (1-10)"
         type: string
@@ -109,6 +121,9 @@ jobs:
       matrix: ${{ steps.plan.outputs.matrix }}
       tier: ${{ steps.ref.outputs.tier }}
       procs: ${{ steps.ref.outputs.procs }}
+      isolated: ${{ steps.ref.outputs.isolated }}
+      runner: ${{ steps.ref.outputs.runner }}
+      upstream_runner: ${{ steps.ref.outputs.upstream_runner }}
     steps:
       - name: Checkout (triggering ref)
         uses: actions/checkout@v4
@@ -119,15 +134,28 @@ jobs:
           IN_REF: ${{ inputs.ref }}
           TIER: ${{ inputs.tier || (github.event.schedule == '0 5 * * 1' && 'all') || (github.event.schedule == '10 5 * * 1' && 'serial') || (github.event.schedule == '20 5 * * 1' && 'phase2') || 'default' }}
           IN_PROCS: ${{ inputs.procs || '4' }}
+          SRIOV_RUNNER: ${{ inputs.sriov_runner }}
+          SRIOV_UPSTREAM_RUNNER: ${{ inputs.sriov_upstream_runner || inputs.sriov_runner }}
         run: |
           set -euo pipefail
           need="tools/e2e-node/plan.py tools/e2e-node/common.sh tools/e2e-node/run-rustkube.sh
                 tools/e2e-node/run-upstream.sh tools/e2e-node/node-conformance-v1.38.0.tsv
                 tools/e2e-extended/plan.py tools/e2e-extended/compare.py"
           has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
-          case "$TIER" in default|slow|all|serial|phase2) ;; *) echo "tier must be default, slow, all, serial or phase2"; exit 2 ;; esac
-          procs=$IN_PROCS
-          if [ "$TIER" = "serial" ] || [ "$TIER" = "phase2" ]; then procs=1; fi
+          procs=$IN_PROCS isolated=false runner=ubuntu-24.04 upstream_runner=ubuntu-24.04
+          case "$TIER" in
+            default|slow|all) ;;
+            serial|phase2) procs=1 ;;
+            # The isolated tiers of plan.py: both sides always run, and must pass.
+            config|restart|oom|tls|cri-write|cpu|sriov|cri-metrics|registry|runtime-outage) procs=1 isolated=true ;;
+            *) echo "invalid tier"; exit 2 ;;
+          esac
+          if [ "$TIER" = sriov ]; then
+            for label in "$SRIOV_RUNNER" "$SRIOV_UPSTREAM_RUNNER"; do
+              [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::tier sriov needs sriov_runner: no GitHub-hosted runner has SR-IOV virtual functions"; exit 2; }
+            done
+            runner=$SRIOV_RUNNER upstream_runner=$SRIOV_UPSTREAM_RUNNER
+          fi
           want=$IN_REF
           if [ -z "$want" ]; then
             if has_all HEAD; then want=$GITHUB_SHA
@@ -139,7 +167,7 @@ jobs:
           if ! has_all "$sha"; then
             echo "::warning::$want ($sha) lacks the node e2e harness (tools/e2e-node): skipping"; ok=false
           fi
-          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "tier=$TIER"; echo "procs=$procs"; } >> "$GITHUB_OUTPUT"
+          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "tier=$TIER"; echo "procs=$procs"; echo "isolated=$isolated"; echo "runner=$runner"; echo "upstream_runner=$upstream_runner"; } >> "$GITHUB_OUTPUT"
           echo "testing $want @ $sha (tier $TIER, procs $procs)"
 
       - name: Fetch upstream e2e_node.test v1.38.0 (sha256-pinned)
@@ -200,8 +228,8 @@ jobs:
           forge-source: ${{ vars.FORGE_SOURCE || 'fork' }}
           profile: ${{ env.PROFILE }}
           cache-key: conformance
-          # The CRI socket is opt-in; every other tier tests the default binary.
-          features: ${{ needs.resolve.outputs.tier == 'phase2' && 'cri-server' || '' }}
+          # The CRI socket and client are opt-in; every other tier tests the default binary.
+          features: ${{ needs.resolve.outputs.tier == 'cri-metrics' && 'cri-server,cri' || (needs.resolve.outputs.tier == 'phase2' || needs.resolve.outputs.isolated == 'true') && 'cri-server' || '' }}
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}
           s3-endpoint: ${{ vars.FORGE_S3_ENDPOINT }}
           s3-region: ${{ vars.FORGE_S3_REGION || 'auto' }}
@@ -224,7 +252,7 @@ jobs:
     name: RustKube ${{ matrix.shard }}
     needs: [resolve, build]
     if: needs.resolve.outputs.ok == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ needs.resolve.outputs.runner }}
     timeout-minutes: 200
     strategy:
       fail-fast: false
@@ -270,12 +298,14 @@ jobs:
           SHARD: ${{ matrix.shard }}
           PROCS: ${{ needs.resolve.outputs.procs }}
           TIER: ${{ needs.resolve.outputs.tier }}
+          RUNNER_LABEL: ${{ needs.resolve.outputs.runner }}
+          SRIOVDP_CONFIGMAP: ${{ needs.resolve.outputs.tier == 'sriov' && inputs.sriovdp_configmap || '' }}
         # sudo -E is ignored on GitHub runners (env_reset): pass variables explicitly.
         run: |
           extra=()
-          if [ "$TIER" = "phase2" ]; then extra+=(--systemd); fi
-          sudo env "PATH=$PATH" RUNNER_TEMP="$RUNNER_TEMP" bash tools/e2e-node/run-rustkube.sh \
-            --rustkube "$RUNNER_TEMP/rk/bin/rustkube" --focus-file "dl/plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS" "${extra[@]}"
+          if [ -n "$SRIOVDP_CONFIGMAP" ]; then extra+=(--sriovdp-configmap-file "$SRIOVDP_CONFIGMAP"); fi
+          sudo env "PATH=$PATH" RUNNER_TEMP="$RUNNER_TEMP" RK_E2E_RUNNER="$RUNNER_LABEL" bash tools/e2e-node/run-rustkube.sh \
+            --rustkube "$RUNNER_TEMP/rk/bin/rustkube" --focus-file "dl/plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS" --tier "$TIER" "${extra[@]}"
 
       - name: Collect results
         if: always()
@@ -299,8 +329,8 @@ jobs:
   upstream:
     name: Upstream ${{ matrix.shard }}
     needs: resolve
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap)
-    runs-on: ubuntu-24.04
+    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap || needs.resolve.outputs.isolated == 'true')
+    runs-on: ${{ needs.resolve.outputs.upstream_runner }}
     timeout-minutes: 200
     strategy:
       fail-fast: false
@@ -332,9 +362,15 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
           PROCS: ${{ needs.resolve.outputs.procs }}
+          TIER: ${{ needs.resolve.outputs.tier }}
+          RUNNER_LABEL: ${{ needs.resolve.outputs.upstream_runner }}
+          SRIOVDP_CONFIGMAP: ${{ needs.resolve.outputs.tier == 'sriov' && inputs.sriovdp_configmap || '' }}
         run: |
-          sudo env "PATH=$PATH" RUNNER_TEMP="$RUNNER_TEMP" bash tools/e2e-node/run-upstream.sh \
-            --focus-file "plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS"
+          extra=()
+          if [ "$TIER" = cri-metrics ]; then extra+=(--feature-gates PodAndContainerStatsFromCRI=true); fi
+          if [ -n "$SRIOVDP_CONFIGMAP" ]; then extra+=(--sriovdp-configmap-file "$SRIOVDP_CONFIGMAP"); fi
+          sudo env "PATH=$PATH" RUNNER_TEMP="$RUNNER_TEMP" RK_E2E_RUNNER="$RUNNER_LABEL" bash tools/e2e-node/run-upstream.sh \
+            --focus-file "plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS" "${extra[@]}"
 
       - name: Collect results
         if: always()
@@ -375,7 +411,7 @@ jobs:
       - name: Diff
         env:
           FAIL_ON_GAP: ${{ (github.event_name == 'schedule' || inputs.fail_on_gap) && '--fail-on-gap' || '' }}
-          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
+          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runners ${{ needs.resolve.outputs.runner }} (RustKube) and ${{ needs.resolve.outputs.upstream_runner }} (upstream), ${{ github.event_name }}"
         run: |
           set -euo pipefail
           mkdir -p rk up
@@ -386,6 +422,15 @@ jobs:
             --title "Node e2e [NodeConformance]: RustKube vs upstream v1.38.0" \
             --up-label "Upstream (kubelet + containerd)" --note "$NOTE" --out report ${FAIL_ON_GAP:+"$FAIL_ON_GAP"} || rc=$?
           cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          # The hosts the shards really ran on.
+          for side in rk up; do
+            for h in "$side"/*/host.txt; do
+              if [ -f "$h" ]; then echo "- \`$h\`: $(paste -sd' ' "$h")"; fi
+            done
+          done >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ needs.resolve.outputs.isolated }}" = true ]; then
+            python3 -I tools/e2e-node/require_pass.py dl/e2e-node-plan/plan.json rk up
+          fi
           exit "$rc"
 
       - name: Upload report

@@ -763,6 +763,16 @@ impl RegistryClient {
         }
     }
 
+    /// Like [`Self::with_pod_auth`] but replaces the node-wide store, for
+    /// node credentials read from disk at pull time.
+    #[must_use]
+    pub fn with_node_auth(&self, auth: AuthStore) -> Self {
+        Self {
+            config: Arc::new(self.config.as_ref().clone().with_auth_store(auth)),
+            ..self.clone()
+        }
+    }
+
     fn recycle_conn(&self, conn: Option<ReturnConn>) {
         if let Some((key, sender)) = conn {
             self.conn_pool.put(key, sender);

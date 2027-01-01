@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use crate::devices::{DeviceRunOptions, PluginMount};
-use crate::runtime::DeviceMapping;
+use crate::runtime::{DeviceMapping, DeviceNode};
 
 /// Default CDI specification directories, scanned in order (later wins).
 pub const DEFAULT_CDI_SPEC_DIRS: [&str; 2] = ["/etc/cdi", "/var/run/cdi"];
@@ -65,6 +65,7 @@ struct CdiDeviceNode {
     path: String,
     host_path: Option<String>,
     permissions: Option<String>,
+    node: Option<DeviceNode>,
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +191,7 @@ fn apply_edits(kind: &str, edits: &CdiEdits, out: &mut DeviceRunOptions) -> Resu
             host_path: host.to_owned(),
             container_path: d.path.clone(),
             permissions: perms.to_owned(),
+            node: d.node,
         };
         match out
             .devices
@@ -305,6 +307,33 @@ fn parse_spec_json(raw: &str) -> Result<CdiSpec, String> {
     })
 }
 
+/// The numbers of a CDI device node, `None` when the spec leaves them to its
+/// host path (the CDI library stats that path then: `fillMissingInfo`).
+fn parse_device_numbers(
+    d: &BTreeMap<String, JsonVal>,
+    path: &str,
+) -> Result<Option<DeviceNode>, String> {
+    let number = |key: &str| match d.get(key) {
+        None | Some(JsonVal::Null) => Ok(0),
+        Some(JsonVal::Num(text)) => text
+            .parse::<u32>()
+            .map_err(|_e| format!("CDI device {path}: {key} {text} is not a device number")),
+        Some(_) => Err(format!("CDI device {path}: {key} is not a number")),
+    };
+    let (major, minor) = (number("major")?, number("minor")?);
+    let block = match d.get("type").and_then(JsonVal::as_str) {
+        Some("b") => true,
+        Some("c" | "u") => false,
+        None | Some("") => return Ok(None),
+        Some(other) => return Err(format!("CDI device {path}: unsupported type {other:?}")),
+    };
+    Ok((major != 0).then_some(DeviceNode {
+        block,
+        major,
+        minor,
+    }))
+}
+
 fn parse_edits(val: &JsonVal) -> Result<CdiEdits, String> {
     let Some(obj) = val.as_object() else {
         return Ok(CdiEdits::default());
@@ -339,6 +368,7 @@ fn parse_edits(val: &JsonVal) -> Result<CdiEdits, String> {
                 path: path.to_owned(),
                 host_path,
                 permissions,
+                node: parse_device_numbers(dobj, path)?,
             });
         }
     }
@@ -373,7 +403,8 @@ fn parse_edits(val: &JsonVal) -> Result<CdiEdits, String> {
 enum JsonVal {
     Null,
     Bool,
-    Num,
+    /// Its text.
+    Num(String),
     Str(String),
     Arr(Vec<JsonVal>),
     Obj(BTreeMap<String, JsonVal>),
@@ -450,7 +481,7 @@ impl<'a> JsonParser<'a> {
             Some(b't') => self.expect_lit(b"true").map(|()| JsonVal::Bool),
             Some(b'f') => self.expect_lit(b"false").map(|()| JsonVal::Bool),
             Some(b'n') => self.expect_lit(b"null").map(|()| JsonVal::Null),
-            Some(b'-' | b'0'..=b'9') => self.skip_number().map(|()| JsonVal::Num),
+            Some(b'-' | b'0'..=b'9') => self.number().map(JsonVal::Num),
             _ => Err("unexpected token in CDI JSON".to_owned()),
         }
     }
@@ -464,7 +495,8 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn skip_number(&mut self) -> Result<(), String> {
+    fn number(&mut self) -> Result<String, String> {
+        let start = self.pos;
         if self.peek() == Some(b'-') {
             self.pos += 1;
         }
@@ -478,10 +510,10 @@ impl<'a> JsonParser<'a> {
             }
         }
         if digits == 0 {
-            Err("invalid JSON number".to_owned())
-        } else {
-            Ok(())
+            return Err("invalid JSON number".to_owned());
         }
+        let text = self.bytes.get(start..self.pos).unwrap_or_default();
+        Ok(String::from_utf8_lossy(text).into_owned())
     }
 
     fn parse_string(&mut self) -> Result<String, String> {
@@ -645,6 +677,47 @@ mod tests {
         assert_eq!(opts.mounts.len(), 1);
         assert_eq!(opts.mounts[0].container_path, "/run/cdi/hosts");
         assert!(opts.mounts[0].read_only);
+    }
+
+    /// The upstream `sample-device-plugin` with `CDI_ENABLED`: the node is
+    /// given by its numbers and has no file on the host.
+    #[test]
+    fn device_numbers_stand_in_for_a_host_node() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let resolve = |node: &str| {
+            let spec = format!(
+                r#"{{"cdiVersion":"0.3.0","kind":"example.com/resource","devices":[{{"name":"d",
+                "containerEdits":{{"deviceNodes":[{{"path":"/tmp/CDI-Dev-1"{node}}}]}}}}]}}"#
+            );
+            std::fs::write(dir.path().join("s.json"), spec).unwrap();
+            let names = ["example.com/resource=d".to_owned()];
+            resolve_in_dirs(&[dir.path().to_path_buf()], &names).map(|o| o.devices[0].node)
+        };
+        let node = |block, major, minor| {
+            Ok(Some(DeviceNode {
+                block,
+                major,
+                minor,
+            }))
+        };
+        assert_eq!(
+            resolve(r#","type":"b","major":1,"minor":0"#),
+            node(true, 1, 0)
+        );
+        assert_eq!(
+            resolve(r#","type":"c","major":1,"minor":3"#),
+            node(false, 1, 3)
+        );
+        // Left to the host path.
+        assert_eq!(resolve(""), Ok(None));
+        assert_eq!(resolve(r#","type":"c""#), Ok(None));
+        for bad in [
+            r#","type":"c","major":-1"#,
+            r#","type":"c","major":"1""#,
+            r#","type":"p""#,
+        ] {
+            assert!(resolve(bad).is_err(), "{bad}");
+        }
     }
 
     /// M2: two spec files sharing a `kind` keep their own global edits; a

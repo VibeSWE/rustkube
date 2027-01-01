@@ -11,14 +11,20 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use rk_csi_node::grpc::UdsChannel;
+use rk_csi_node::mock::MockRegistrar;
 use rk_csi_node::proto::Message as _;
+use rk_csi_node::registration::{DEVICE_PLUGIN_TYPE, PluginInfo};
+use rk_csi_node::registry::CsiPluginRegistry;
 use rk_csi_node::server::{GrpcHandler, GrpcServerHandle, MessageStream, serve_uds};
-use rk_csi_node::{Code, Status};
+use rk_csi_node::watcher::{PluginWatcher, PluginWatcherConfig, PluginWatcherHandle};
+use rk_csi_node::{Code, DevicePluginHandler as _, Status};
 use rk_device_plugin::api::{
     Device, DevicePluginOptions, Empty, GET_DEVICE_PLUGIN_OPTIONS, HEALTHY, KUBELET_SOCKET,
     LIST_AND_WATCH, ListAndWatchResponse, REGISTER, RegisterRequest, UNHEALTHY, VERSION,
 };
-use rk_device_plugin::{DevicePluginConfig, DevicePluginEvent, DevicePluginManager, ResourceView};
+use rk_device_plugin::{
+    DevicePluginConfig, DevicePluginEvent, DevicePluginManager, ResourceView, WatchedPlugins,
+};
 use tokio::sync::{broadcast, mpsc, watch};
 
 const RES: &str = "example.com/dev";
@@ -947,5 +953,183 @@ async fn custom_dir_preserves_unrelated_sockets_without_opt_in() {
         std::fs::symlink_metadata(&stale_other).unwrap().ino(),
         stale_other_ino
     );
+    m.shutdown().await;
+}
+
+const T: Duration = Duration::from_secs(10);
+
+/// The kubelet's plugin watcher over `dir`, handing device plugins to
+/// `watched`.
+fn watch_plugins(dir: &Path, watched: &WatchedPlugins) -> PluginWatcherHandle {
+    let mut c = PluginWatcherConfig::new(dir);
+    c.rpc_timeout = Duration::from_secs(2);
+    c.fallback_poll_interval = Duration::from_millis(50);
+    c.retry_initial_backoff = Duration::from_millis(20);
+    c.retry_max_backoff = Duration::from_millis(100);
+    PluginWatcher::new(c, CsiPluginRegistry::new())
+        .with_device_plugins(Arc::new(watched.clone()))
+        .spawn()
+}
+
+/// A device plugin's registration socket, as the SR-IOV one serves it.
+fn announce(resource: &str, endpoint: &Path, version: &str) -> MockRegistrar {
+    MockRegistrar::new(PluginInfo {
+        r#type: DEVICE_PLUGIN_TYPE.into(),
+        name: resource.into(),
+        endpoint: endpoint.to_string_lossy().into_owned(),
+        supported_versions: vec![version.into()],
+    })
+}
+
+/// Upstream `handler.go`: a plugin found in `plugins_registry` serves its
+/// resource like one that called `Register`, survives a restart of the device
+/// manager, and loses its devices with its socket although it still answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_of_the_registration_directory_is_served_until_its_socket_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = tempfile::tempdir().unwrap();
+    let endpoint = registry.path().join("dev-plugin.sock.d");
+    let (_p, _srv) = plugin(&endpoint, vec![dev("d0", true), dev("d1", true)]);
+    let registrar = announce(RES, &endpoint, VERSION);
+    let watched = WatchedPlugins::default();
+    let socket = registrar.serve(&registry.path().join("dev.sock")).unwrap();
+    let watcher = watch_plugins(registry.path(), &watched);
+
+    // No manager yet: refused, and tried again until there is one.
+    let refused = registrar.wait_for_status(T).await.unwrap();
+    assert!(!refused.plugin_registered, "{refused:?}");
+    let m = DevicePluginManager::start(config(dir.path())).unwrap();
+    m.serve_watched(&watched);
+    let two = |m: &DevicePluginManager| view(m).is_some_and(|v| v.allocatable() == 2);
+    eventually("the devices", || two(&m)).await;
+    assert_eq!(view(&m).unwrap().endpoint, endpoint);
+    let told = || registrar.last_status().is_some_and(|s| s.plugin_registered);
+    eventually("the acknowledgement", told).await;
+
+    // Another manager serves the plugin without a new registration.
+    m.shutdown().await;
+    let calls = registrar.get_info_calls();
+    let m = DevicePluginManager::start(config(dir.path())).unwrap();
+    m.serve_watched(&watched);
+    eventually("the devices again", || two(&m)).await;
+    assert_eq!(registrar.get_info_calls(), calls);
+
+    drop(socket);
+    let _gone = std::fs::remove_file(registry.path().join("dev.sock"));
+    eventually("no allocatable devices", || {
+        view(&m).is_none_or(|v| v.allocatable() == 0)
+    })
+    .await;
+    eventually("the resource to go", || view(&m).is_none()).await;
+    watcher.shutdown().await;
+    m.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_plugin_of_the_registration_directory_is_told_why() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = tempfile::tempdir().unwrap();
+    let endpoint = registry.path().join("dev-plugin.sock.d");
+    let (_p, _srv) = plugin(&endpoint, vec![dev("d0", true)]);
+    let watched = WatchedPlugins::default();
+    let m = DevicePluginManager::start(config(dir.path())).unwrap();
+    m.serve_watched(&watched);
+    let watcher = watch_plugins(registry.path(), &watched);
+    for (file, resource, version, why) in [
+        (
+            "a.sock",
+            RES,
+            "v1alpha",
+            "is not among plugin supported versions",
+        ),
+        (
+            "b.sock",
+            "cpu",
+            VERSION,
+            "invalid name of device plugin socket: cpu",
+        ),
+    ] {
+        let registrar = announce(resource, &endpoint, version);
+        let _socket = registrar.serve(&registry.path().join(file)).unwrap();
+        let status = registrar.wait_for_status(T).await.unwrap();
+        assert!(!status.plugin_registered, "{status:?}");
+        assert!(status.error.contains(why), "{status:?}");
+    }
+    assert!(m.resources().is_empty());
+    watcher.shutdown().await;
+    m.shutdown().await;
+}
+
+/// A plugin that is down when the next manager starts is tried until it
+/// answers: its registration socket never changes, so nobody else would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watched_plugin_reconnects_after_a_transient_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = tempfile::tempdir().unwrap();
+    let endpoint = registry.path().join("dev-plugin.sock.d");
+    let socket = registry.path().join("dev.sock");
+    let watched = WatchedPlugins::default();
+    let (_p, srv) = plugin(&endpoint, vec![dev("d0", true)]);
+    let m = DevicePluginManager::start(config(dir.path())).unwrap();
+    m.serve_watched(&watched);
+    watched.register(RES, &socket, &endpoint).await.unwrap();
+    m.shutdown().await;
+    drop(srv);
+
+    let m = DevicePluginManager::start(config(dir.path())).unwrap();
+    let mut events = m.subscribe();
+    m.serve_watched(&watched);
+    assert!(matches!(
+        next_event(&mut events).await,
+        DevicePluginEvent::Rejected { .. }
+    ));
+    let (_p, _srv) = plugin(&endpoint, vec![dev("d0", true)]);
+    eventually("the device again", || {
+        view(&m).is_some_and(|v| v.allocatable() == 1)
+    })
+    .await;
+    assert!(watched.deregister(RES, &socket));
+    eventually("the resource to go", || view(&m).is_none()).await;
+    m.shutdown().await;
+}
+
+/// A plugin deregistered while it reconnects stays gone, even when the call
+/// already under way succeeds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plugin_deregistered_while_it_reconnects_stays_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = tempfile::tempdir().unwrap();
+    let endpoint = registry.path().join("dev-plugin.sock.d");
+    let socket = registry.path().join("dev.sock");
+    let watched = WatchedPlugins::default();
+    let (p, _srv) = plugin(&endpoint, vec![dev("d0", true)]);
+    let m = DevicePluginManager::start(config(dir.path())).unwrap();
+    m.serve_watched(&watched);
+    watched.register(RES, &socket, &endpoint).await.unwrap();
+    m.shutdown().await;
+
+    p.hang.send_replace(true);
+    let slow = DevicePluginConfig {
+        call_timeout: Duration::from_secs(10),
+        ..config(dir.path())
+    };
+    let m = DevicePluginManager::start(slow).unwrap();
+    let mut events = m.subscribe();
+    m.serve_watched(&watched);
+    // Let the reconnect reach the hung plugin.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(view(&m).is_none());
+    assert!(watched.deregister(RES, &socket));
+    p.hang.send_replace(false);
+    // The call succeeds, and is undone at once.
+    loop {
+        if let DevicePluginEvent::Disconnected { error, .. } = next_event(&mut events).await {
+            assert!(error.contains("deregistered"), "{error}");
+            break;
+        }
+    }
+    assert!(view(&m).is_none_or(|v| v.allocatable() == 0));
+    eventually("the resource to go", || view(&m).is_none()).await;
+    assert!(!watched.deregister(RES, &socket));
     m.shutdown().await;
 }
