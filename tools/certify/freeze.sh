@@ -24,10 +24,13 @@ use_lld=${RUSTKUBE_USE_LLD:-1}
 use_relr=${RUSTKUBE_USE_RELR:-0}
 build_std=${RUSTKUBE_BUILD_STD:-0}
 # The function order list this build used (scripts/build-release.sh). Repeating the build
-# needs the same list: the release run keeps it as its idle-layout artifact.
+# needs the same list, so it ships in the candidate. The command names it by file name.
 idle_layout=${RUSTKUBE_IDLE_LAYOUT:-1}
 idle_order=${CARGO_TARGET_DIR:-target}/idle-layout/x86_64-unknown-linux-gnu.order
-if [[ -s "$idle_order" ]]; then idle_layout=x86_64-unknown-linux-gnu.order; fi
+if [[ -s "$idle_order" ]]; then
+    idle_layout=x86_64-unknown-linux-gnu.order
+    cp "$idle_order" "$out/$idle_layout"
+fi
 if [[ -n "${RUSTKUBE_UNWIND_TABLES:-}" ]]; then
     unwind_tables=$RUSTKUBE_UNWIND_TABLES
 elif [[ "$build_std" == "1" ]]; then
@@ -43,6 +46,6 @@ fi
     echo "tarball_sha256=$(sha256sum "$out/rustkube-$id.tar.gz" | cut -d' ' -f1)"
     echo "rustc=$rustc_version"
     echo "cargo=$cargo_version"
-    if [[ -s "$idle_order" ]]; then echo "idle_layout_sha256=$(sha256sum "$idle_order" | cut -d' ' -f1)"; fi
+    if [[ -s "$idle_order" ]]; then echo "idle_layout_sha256=$(sha256sum "$out/$idle_layout" | cut -d' ' -f1)"; fi
     echo "command=CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTKUBE_TARGET_CPU=portable RUSTKUBE_USE_LLD=$use_lld RUSTKUBE_USE_RELR=$use_relr RUSTKUBE_BUILD_STD=$build_std RUSTKUBE_UNWIND_TABLES=$unwind_tables RUSTKUBE_IDLE_LAYOUT=$idle_layout scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror"
 } > "$out/BUILDINFO.txt"

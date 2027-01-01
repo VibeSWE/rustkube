@@ -3,7 +3,7 @@
   "vendor": "VibeSWE",
   "name": "RustKube",
   "website_url": "https://github.com/VibeSWE/rustkube",
-  "documentation_url": "https://github.com/VibeSWE/rustkube#readme",
+  "documentation_url": "https://vibeswe.github.io/rustkube/docs/",
   "type": "distribution",
   "description": "A Kubernetes distribution written in Rust with an embedded Raft store.",
   "contact_email_address": "me@vibeswe.dev",

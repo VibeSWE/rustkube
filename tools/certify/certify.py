@@ -43,6 +43,9 @@ REQUIRED_PRODUCT = (
     "contact_email_address",
 )
 OPTIONAL_PRODUCT = ("repo_url", "product_logo_url")
+IDLE_ORDER = "x86_64-unknown-linux-gnu.order"  # written next to BUILDINFO.txt by freeze.sh
+# setup-nspawn.sh defaults to a cloud metadata resolver, which a generic host cannot reach.
+NSPAWN_DNS = "1.1.1.1 8.8.8.8"
 PRODUCT_TYPES = ("distribution", "hosted platform", "installer")
 
 
@@ -145,6 +148,20 @@ def _argv_block(argv: list[str] | None) -> str:
     return "\n".join(out) + "\n"
 
 
+def build_steps(build: dict[str, str]) -> str:
+    """The recorded build command, pointed at the order list shipped in the candidate."""
+    command = build["command"]
+    if not (digest := build.get("idle_layout_sha256")):
+        return f"    {command}\n"
+    command = command.replace(f"RUSTKUBE_IDLE_LAYOUT={IDLE_ORDER} ", f'RUSTKUBE_IDLE_LAYOUT="$CANDIDATE/{IDLE_ORDER}" ')
+    return f"""    (cd "$CANDIDATE" && echo '{digest}  {IDLE_ORDER}' | sha256sum -c -)
+    {command}
+
+`{IDLE_ORDER}` is the function order list of the tested build. It is in
+`$CANDIDATE` with the package. Without it the build makes a new list, so the bytes can differ.
+"""
+
+
 def render_readme(prov: dict[str, Any], plan: dict[str, Any] | None) -> str:
     fields = prov["product"]
     commit = prov["commit"]
@@ -158,7 +175,7 @@ def render_readme(prov: dict[str, Any], plan: dict[str, Any] | None) -> str:
     harness = f"commit `{prov['harness_commit']}`"
     if prov["harness_modified"]:
         harness += " with the local harness changes identified in provenance.json"
-    download = "Download the proof artifact from the Actions run and set CANDIDATE to its extracted candidate directory."
+    download = "Download the proof artifact from the Actions run and set CANDIDATE to the absolute path of its extracted candidate directory."
     if tag := prov["build"].get("release_tag"):
         bundle = f"rustkube-{tag}-conformance.zip"
         download = f"""Download the proof and tested binary from the [GitHub release]({repo}/releases/tag/{tag}).
@@ -187,8 +204,7 @@ directory and keep the four role symlinks next to `rustkube`.
 To build from the same source with `{prov['build']['rustc']}`, run
 
     git clone {repo} rustkube && cd rustkube && git checkout {commit}
-    {prov['build']['command']}
-
+{build_steps(prov['build'])}
 ## 2. Prepare the nodes
 
 Use a dedicated Ubuntu host with cgroup v2 and CPU delegation. The test uses
@@ -197,8 +213,10 @@ To reproduce the whole run, use a checkout of the test harness at
 {harness}. Run these commands as a user with passwordless sudo on a disposable host.
 
     git clone {repo} harness && cd harness && git checkout {prov['harness_commit']}
-    sudo tools/nightly-conformance/setup-nspawn.sh "$USER"
+    sudo env RK_NSPAWN_DNS="{NSPAWN_DNS}" tools/nightly-conformance/setup-nspawn.sh "$USER"
     tools/certify/certify-2n.sh --candidate "$CANDIDATE" --commit {commit} --out "$HOME/reproduction"
+
+`RK_NSPAWN_DNS` lists the DNS servers for both nodes. Use your own if the host cannot reach these.
 
 ## 3. Cluster configuration
 
