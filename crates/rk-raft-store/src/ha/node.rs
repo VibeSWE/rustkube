@@ -2344,7 +2344,15 @@ impl RaftNode {
             }
         }
         if self.log.term(prev) != Some(prev_term) {
-            let hint = self.log.last_index().min(prev.saturating_sub(1));
+            let mut hint = self.log.last_index().min(prev.saturating_sub(1));
+            if let Some(conflict_term) = self.log.term(prev) {
+                // Fast term-based backtracking (Raft §5.3): skip the entire conflicting
+                // term in one round trip instead of stepping back one index per RTT.
+                let floor = self.commit.max(self.log.snapshot_index());
+                while hint > floor && self.log.term(hint) == Some(conflict_term) {
+                    hint -= 1;
+                }
+            }
             let body = MsgBody::AppendResp {
                 reject: true,
                 index: prev,
@@ -2514,7 +2522,42 @@ impl RaftNode {
                 self.send(from, self.term, MsgBody::TimeoutNow);
             }
         }
-        self.send_append(from, false);
+        if self
+            .progress
+            .get(&from)
+            .is_some_and(|pr| pr.state == PState::Replicate)
+        {
+            self.fill_append_pipeline(from);
+        } else {
+            self.send_append(from, false);
+        }
+    }
+
+    /// Fills a replicating follower's `max_inflight` pipeline window during catch-up so
+    /// lagging nodes stream batches concurrently instead of running stop-and-wait.
+    fn fill_append_pipeline(&mut self, to: NodeId) {
+        let max_inflight = self.cfg.max_inflight.max(1);
+        let last = self.log.last_index();
+        loop {
+            let prev_next = match self.progress.get(&to) {
+                Some(pr)
+                    if pr.state == PState::Replicate
+                        && pr.next <= last
+                        && pr.inflight.len() < max_inflight =>
+                {
+                    pr.next
+                }
+                _ => break,
+            };
+            self.send_append(to, false);
+            let advanced = self
+                .progress
+                .get(&to)
+                .is_some_and(|pr| pr.state == PState::Replicate && pr.next > prev_next);
+            if !advanced {
+                break;
+            }
+        }
     }
 
     /// Advances the commit index to the quorum-th largest **durable** index.

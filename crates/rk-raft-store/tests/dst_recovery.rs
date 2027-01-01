@@ -1127,3 +1127,97 @@ fn idle_reopen_bumps_term_and_keeps_state() {
     }
     assert!(terms.windows(2).all(|w| w[1] == w[0] + 1), "{terms:?}");
 }
+
+#[test]
+fn single_node_open_replays_in_one_wal_pass_and_batches_mvcc_apply() {
+    use rk_raft_store::checkpoint::MemCheckpointStore;
+    use rk_wal::MemStore;
+
+    struct ReadCountingStore {
+        inner: MemStore,
+        per_slot: [u64; 4],
+    }
+    impl BlockStore for ReadCountingStore {
+        fn geometry(&self) -> Geometry {
+            self.inner.geometry()
+        }
+        fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> rk_wal::Result<()> {
+            if let Some(c) = self.per_slot.get_mut(slot as usize) {
+                *c += buf.len() as u64;
+            }
+            self.inner.read_at(slot, offset, buf)
+        }
+        fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            self.inner.write_durable(slot, offset, data)
+        }
+        fn write_staged(&mut self, slot: u32, offset: u64, data: &[u8]) -> rk_wal::Result<()> {
+            self.inner.write_staged(slot, offset, data)
+        }
+        fn sync_slot(&mut self, slot: u32) -> rk_wal::Result<()> {
+            self.inner.sync_slot(slot)
+        }
+        fn prepare_for_writes(&mut self) -> rk_wal::Result<()> {
+            self.inner.prepare_for_writes()
+        }
+    }
+
+    let seg_len = 2 << 20;
+    let mut store = ReadCountingStore {
+        inner: MemStore::new(Geometry {
+            segment_len: seg_len,
+            slots: 4,
+        })
+        .unwrap(),
+        per_slot: [0; 4],
+    };
+    let mut ck = MemCheckpointStore::default();
+    let cfg = RaftConfig {
+        checkpoint_every_entries: 0,
+        retain_checkpoints: 1,
+        ..RaftConfig::default()
+    };
+    let (mut core, _) = RaftCore::open(&mut store, &mut ck, cfg).unwrap();
+    let mut rev_at_300 = Revision(INITIAL_REVISION);
+    for i in 0..600u32 {
+        let mut slots = vec![Slot::new(Proposal::Txn(TxnRequest::put(
+            format!("/k/{i:04}"),
+            vec![b'v'; 200],
+        )))];
+        core.propose(&mut slots, &mut ck);
+        let rev = match slots[0].outcome.take() {
+            Some(Ok(ProposalResult::Txn(TxnOutcome::Committed { rev, .. }))) => rev,
+            other => panic!("unexpected put outcome: {other:?}"),
+        };
+        if i == 299 {
+            rev_at_300 = rev;
+            let mut cslots = vec![Slot::new(Proposal::Compact(rev_at_300))];
+            core.propose(&mut cslots, &mut ck);
+            assert!(matches!(
+                cslots[0].outcome.take(),
+                Some(Ok(ProposalResult::Compact(_)))
+            ));
+        }
+    }
+    let expected_rev = core.mvcc().current_revision();
+    drop(core);
+
+    store.per_slot = [0; 4];
+    let (reopened, report) = RaftCore::open(&mut store, &mut ck, cfg).unwrap();
+    assert_eq!(report.replayed_entries, 602);
+    assert_eq!(reopened.mvcc().current_revision(), expected_rev);
+    assert_eq!(reopened.compacted_rev(), rev_at_300);
+    for i in [0u32, 299, 300, 599] {
+        let (entry, _) = reopened
+            .mvcc()
+            .get_sync(format!("/k/{i:04}").as_bytes(), None)
+            .unwrap();
+        assert_eq!(entry.unwrap().value.as_ref(), &[b'v'; 200]);
+    }
+    // 602 proposals (4 KiB each) span 2 live segments (slots 0 & 1). With single-pass
+    // scan+replay and window reuse into `scan_tail`, each live segment is read at most once.
+    assert!(
+        store.per_slot[0] <= seg_len + 16 * 1024 && store.per_slot[1] <= seg_len + 16 * 1024,
+        "expected <= 1 pass per live segment, per_slot={:?}",
+        store.per_slot
+    );
+}

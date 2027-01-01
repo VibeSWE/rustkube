@@ -134,3 +134,112 @@ fn snapshot_reset_rebinds_queued_replies_and_filters_stale_terms() {
     assert!(n.take_ready().0 == [reply]);
     assert!(n.deferred.is_empty());
 }
+
+#[test]
+fn fast_term_backtracking_skips_conflicting_term_in_one_rtt() {
+    // Follower has committed index 1 (term 1) followed by 200 uncommitted conflicting
+    // entries in term 2.
+    let mut log = RaftLog::new(0, 0);
+    log.push(HaEntry::store(1, 1, EntryKind::Noop).unwrap());
+    for i in 2..=201u64 {
+        log.push(HaEntry::store(2, i, EntryKind::Noop).unwrap());
+    }
+    let mut n = RaftNode::new(
+        NodeConfig::new(1, 2),
+        NodeState {
+            hard_state: HardState {
+                term: 2,
+                vote: 0,
+                commit: 1,
+                lineage_id: 0,
+            },
+            log,
+            membership: Membership::with_voters(&[1, 2, 3]),
+            pending_reset: None,
+            watermark: LogMark::default(),
+        },
+    );
+    // Leader of term 3 probes at prev=201, prev_term=3.
+    n.step(Message {
+        cluster_id: 1,
+        from: 1,
+        to: 2,
+        term: 3,
+        lineage_id: 0,
+        body: MsgBody::Append {
+            prev_index: 201,
+            prev_term: 3,
+            commit: 1,
+            entries: Vec::new(),
+        },
+    });
+    let (msgs, _) = n.take_ready();
+    let reject = msgs
+        .iter()
+        .find_map(|m| match m.body {
+            MsgBody::AppendResp {
+                reject: true,
+                index,
+                hint,
+            } => Some((index, hint)),
+            _ => None,
+        })
+        .expect("expected AppendResp reject");
+    assert_eq!(reject, (201, 1), "hint must skip all 200 term-2 entries");
+}
+
+#[test]
+fn catchup_fills_append_pipeline_window() {
+    let mut cfg = NodeConfig::new(1, 1);
+    cfg.max_append_entries = 2;
+    cfg.max_inflight = 8;
+    let mut log = RaftLog::new(0, 0);
+    for i in 1..=20u64 {
+        log.push(HaEntry::store(1, i, EntryKind::Noop).unwrap());
+    }
+    let mut leader = RaftNode::new(
+        cfg,
+        NodeState {
+            hard_state: HardState {
+                term: 1,
+                vote: 1,
+                commit: 1,
+                lineage_id: 0,
+            },
+            log,
+            membership: Membership::with_voters(&[1, 2, 3]),
+            pending_reset: None,
+            watermark: LogMark::at(20, 1),
+        },
+    );
+    leader.become_leader();
+    // Drain initial term-start noop + probes.
+    let _ = leader.take_ready();
+    // Simulate follower 2 starting far behind: put it in Probe at next=2, then ack index=2.
+    leader.progress.get_mut(&2).unwrap().matched = 0;
+    leader.progress.get_mut(&2).unwrap().become_probe(2);
+    leader.step(Message {
+        cluster_id: 1,
+        from: 2,
+        to: 1,
+        term: leader.term(),
+        lineage_id: 0,
+        body: MsgBody::AppendResp {
+            reject: false,
+            index: 2,
+            hint: 0,
+        },
+    });
+    let (msgs, _) = leader.take_ready();
+    let appends_to_2 = msgs
+        .iter()
+        .filter(|m| {
+            m.to == 2
+                && matches!(m.body, MsgBody::Append { ref entries, .. } if !entries.is_empty())
+        })
+        .count();
+    assert_eq!(
+        appends_to_2, 8,
+        "transition to Replicate must fill max_inflight pipeline window"
+    );
+}

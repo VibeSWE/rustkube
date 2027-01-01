@@ -20,6 +20,10 @@ use rk_store_api::KvEntry;
 pub(crate) const MAX: usize = 32;
 /// Nodes smaller than this try to merge with a neighbour.
 const MIN: usize = MAX / 4;
+/// Target fill per leaf / internal node during sorted bulk load (75% full:
+/// 50% denser than sequential `upsert` splits while leaving 8 slots of headroom
+/// for post-recovery inserts before splitting).
+const BULK_FILL: usize = 24;
 
 #[derive(Clone, Debug)]
 struct Child {
@@ -339,6 +343,158 @@ impl Tree {
         let mut d = None;
         let (n, _) = walk(&self.root, None, 0, &mut d);
         assert_eq!(n, self.len);
+    }
+}
+
+/// Append owned `src` onto `dst` (`dst.len() + src.len() <= MAX`) without ever
+/// growing `dst.capacity()` above [`MAX`].
+#[inline]
+fn append_bounded<T>(dst: &mut Vec<T>, src: Vec<T>) {
+    let need = dst.len() + src.len();
+    if need > dst.capacity() {
+        let target = need.min(MAX);
+        dst.reserve_exact(target - dst.len());
+    }
+    dst.extend(src);
+}
+
+/// O(N) bottom-up B+tree builder for strictly ascending keys (checkpoint /
+/// snapshot restore). Produces uniformly dense nodes (`BULK_FILL..=MAX` items,
+/// every node `capacity <= MAX`) with zero binary searches and zero splits.
+pub(crate) struct BulkBuilder {
+    leaves: Vec<Vec<Arc<KvEntry>>>,
+    cur: Vec<Arc<KvEntry>>,
+    len: usize,
+}
+
+const _: () = assert!(core::mem::size_of::<BulkBuilder>() <= 64);
+
+/// Packs one B+tree level of `Child` entries into parent internal nodes of
+/// `BULK_FILL..=MAX` children (merging an underfull `< MIN` trailing group into
+/// its neighbour since `BULK_FILL + MIN - 1 = 31 <= MAX`).
+fn pack_parent_level(level: Vec<Child>) -> Vec<Child> {
+    let groups = level.len().div_ceil(BULK_FILL);
+    let mut next_groups: Vec<Vec<Child>> = Vec::with_capacity(groups);
+    let mut cur_group: Vec<Child> = Vec::with_capacity(BULK_FILL);
+    for ch in level {
+        if cur_group.len() == BULK_FILL {
+            // PERF-ALLOW(hot-loop-alloc): one-time B+tree restore node allocation (1 Vec per 24 children)
+            let full = std::mem::replace(&mut cur_group, Vec::with_capacity(BULK_FILL));
+            next_groups.push(full);
+        }
+        cur_group.push(ch);
+    }
+    if !cur_group.is_empty() {
+        if cur_group.len() < MIN {
+            if let Some(prev) = next_groups.last_mut() {
+                if prev.len() + cur_group.len() <= MAX {
+                    append_bounded(prev, cur_group);
+                    cur_group = Vec::new();
+                }
+            }
+        }
+        if !cur_group.is_empty() {
+            next_groups.push(cur_group);
+        }
+    }
+    let mut next_level: Vec<Child> = Vec::with_capacity(next_groups.len());
+    for group in next_groups {
+        let min = group.first().map(|c| c.min.clone()).unwrap_or_default();
+        let count = group.iter().map(|c| c.count).sum();
+        next_level.push(Child {
+            min,
+            count,
+            node: Arc::new(Node::Internal(group)),
+        });
+    }
+    next_level
+}
+
+impl BulkBuilder {
+    pub(crate) fn new() -> Self {
+        Self {
+            leaves: Vec::new(),
+            cur: Vec::new(),
+            len: 0,
+        }
+    }
+
+    /// Last inserted key (if any), for strict-order / duplicate detection.
+    #[inline]
+    pub(crate) fn last_key(&self) -> Option<&[u8]> {
+        self.cur
+            .last()
+            .or_else(|| self.leaves.last().and_then(|l| l.last()))
+            .map(|e| e.key.as_ref())
+    }
+
+    /// Appends an entry whose key is strictly greater than [`Self::last_key`].
+    #[inline]
+    pub(crate) fn push_sorted(&mut self, entry: Arc<KvEntry>) {
+        if self.cur.len() == BULK_FILL {
+            let full = std::mem::replace(&mut self.cur, Vec::with_capacity(BULK_FILL));
+            self.leaves.push(full);
+        } else if self.cur.is_empty() {
+            self.cur.reserve_exact(BULK_FILL);
+        }
+        self.cur.push(entry);
+        self.len += 1;
+    }
+
+    /// Finalizes the accumulated sorted entries into a valid [`Tree`].
+    pub(crate) fn finish(mut self) -> Tree {
+        if !self.cur.is_empty() {
+            if self.cur.len() < MIN {
+                if let Some(prev) = self.leaves.last_mut() {
+                    if prev.len() + self.cur.len() <= MAX {
+                        append_bounded(prev, self.cur);
+                        self.cur = Vec::new();
+                    }
+                }
+            }
+            if !self.cur.is_empty() {
+                self.leaves.push(self.cur);
+            }
+        }
+        if self.leaves.is_empty() {
+            return Tree::default();
+        }
+        if self.leaves.len() == 1 {
+            let only = self.leaves.pop().unwrap_or_default();
+            return Tree {
+                root: Arc::new(Node::Leaf(only)),
+                len: self.len,
+            };
+        }
+        let mut level: Vec<Child> = Vec::with_capacity(self.leaves.len());
+        for leaf in self.leaves {
+            let min = leaf.first().map(|e| e.key.clone()).unwrap_or_default();
+            let count = leaf.len();
+            level.push(Child {
+                min,
+                count,
+                node: Arc::new(Node::Leaf(leaf)),
+            });
+        }
+        while level.len() > MAX {
+            level = pack_parent_level(level);
+        }
+        if level.len() > 1 {
+            if level.capacity() > MAX {
+                level.shrink_to_fit();
+            }
+            return Tree {
+                root: Arc::new(Node::Internal(level)),
+                len: self.len,
+            };
+        }
+        let root = level
+            .pop()
+            .map_or_else(|| Arc::new(Node::Leaf(Vec::new())), |c| c.node);
+        Tree {
+            root,
+            len: self.len,
+        }
     }
 }
 
@@ -892,5 +1048,33 @@ mod tests {
         assert!(t.remove(b"/k/0000").is_some());
         assert!(MIN_KEY_CLONES.with(std::cell::Cell::get) > 0);
         t.check();
+    }
+
+    #[test]
+    fn bulk_builder_passes_invariants_across_sizes_and_subsequent_mutations() {
+        for &n in &[
+            0usize, 1, 7, 8, 23, 24, 25, 31, 32, 33, 50, 575, 576, 577, 1500,
+        ] {
+            let mut b = BulkBuilder::new();
+            for i in 0..n {
+                b.push_sorted(e(&format!("/k/{i:05}"), (i + 1) as u64));
+            }
+            let mut t = b.finish();
+            t.check();
+            assert_eq!(t.len(), n);
+            for i in 0..n {
+                let k = format!("/k/{i:05}");
+                let got = t.get(k.as_bytes()).expect("key present");
+                assert_eq!(got.mod_rev.get(), (i + 1) as u64);
+                assert_eq!(t.rank(k.as_bytes(), false), i);
+            }
+            if n > 0 {
+                // Verify post-recovery mutations preserve every invariant.
+                t.upsert(e("/k/00000", 999_999));
+                t.upsert(e("/k/99999", 1_000_000));
+                assert!(t.remove(b"/k/00000").is_some());
+                t.check();
+            }
+        }
     }
 }

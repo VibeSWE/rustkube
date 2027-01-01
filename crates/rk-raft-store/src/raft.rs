@@ -756,41 +756,21 @@ impl<S: BlockStore> RaftCore<S> {
             .chain(&loaded.stale)
             .copied()
             .fold(base_index, u64::min);
-        let base = restore_base(cfg.mvcc, secondary_index, loaded.latest)?;
+        let mut base = restore_base(cfg.mvcc, secondary_index, loaded.latest)?;
         let opts = EngineOptions {
             chain_break: cfg.chain_break,
             compacted_index: floor,
         };
-        let mut format_err: Option<Error> = None;
-        let wal = WalEngine::open_checked(wal_store, opts, |rec| {
-            match check_single_entry_format(rec) {
-                Ok(()) => ControlFlow::Continue(()),
-                Err(e) => {
-                    format_err = Some(e);
-                    ControlFlow::Break(())
-                }
-            }
-        })
-        .map_err(|e| wal_err("open WAL", e))?;
-        let Some(wal) = wal else {
-            return Err(format_err.unwrap_or_else(|| {
-                err(ErrorKind::UnsupportedFormat, "unsupported WAL entry format")
-            }));
-        };
-        if base.index > wal.durable_index() {
-            return Err(err(
-                ErrorKind::Replay,
-                "WAL ends below the checkpoint index",
-            ));
-        }
+        let (wal, replayed, last, replayed_term, replayed_compacted) =
+            open_and_replay_wal(wal_store, opts, &mut base)?;
         let mut core = RaftCore {
             wal,
             mvcc: base.mvcc,
             cfg,
-            term: base.term,
-            applied_index: base.index,
-            replicated_compacted_rev: base.compacted_rev,
-            compacted_pub: Arc::new(AtomicU64::new(base.compacted_rev.get())),
+            term: replayed_term,
+            applied_index: last,
+            replicated_compacted_rev: replayed_compacted,
+            compacted_pub: Arc::new(AtomicU64::new(replayed_compacted.get())),
             checkpoint_index: base.index,
             gate: Arc::new(PublishGate::new(instance_id, base_index, Vec::new())),
             since_checkpoint: 0,
@@ -804,7 +784,6 @@ impl<S: BlockStore> RaftCore<S> {
             apply_meta: Vec::new(),
             apply_outcomes: Vec::new(),
         };
-        let replayed = core.replay(base.index)?;
         // Only now that the WAL accepted (its exclusive lock is held) and replayed is
         // the handle bound: a refused open never touched the live owner's binding.
         let mut bound = BindGuard::bind(ckpts, instance_id);
@@ -844,39 +823,6 @@ impl<S: BlockStore> RaftCore<S> {
             wal_store: None,
         };
         Ok((core, report))
-    }
-
-    /// Replays every durable entry above `from_index`; returns the count.
-    fn replay(&mut self, from_index: u64) -> Result<u64> {
-        let mut st = ReplayState {
-            expect: from_index.saturating_add(1),
-            term: self.term,
-            compacted: self.replicated_compacted_rev,
-            ttls: &mut self.ttls,
-            now_ms: self.now_ms,
-            failure: None,
-        };
-        let mvcc = &self.mvcc;
-        self.wal
-            .replay(st.expect, u64::MAX, |rec| replay_one(mvcc, &mut st, rec))
-            .map_err(|e| wal_err("replay WAL", e))?;
-        if let Some(e) = st.failure {
-            return Err(e);
-        }
-        let last = st.expect - 1;
-        let term = st.term;
-        let compacted = st.compacted;
-        drop(st);
-        if last != self.wal.durable_index().max(from_index) {
-            return Err(err(
-                ErrorKind::Replay,
-                "replay stopped before the durable index",
-            ));
-        }
-        self.applied_index = last;
-        self.term = term;
-        self.set_replicated_compacted(compacted);
-        Ok(last - from_index)
     }
 
     /// Durably starts the current term with a `Noop` (forcing a checkpoint on `RingFull`).
@@ -1780,23 +1726,110 @@ fn restore_base(
     })
 }
 
+/// Maximum committed entries applied in one [`MvccCacher::apply_committed_batch`] call
+/// during single-node WAL replay.
+const MAX_REPLAY_BATCH: usize = 256;
+
 struct ReplayState<'a> {
     expect: u64,
     term: u64,
     compacted: Revision,
     ttls: &'a mut TtlIndex,
     now_ms: u64,
+    batch: Vec<CommittedEntry>,
     failure: Option<Error>,
+}
+
+impl ReplayState<'_> {
+    fn flush_batch(&mut self, mvcc: &MvccCacher) -> Result<()> {
+        if self.batch.is_empty() {
+            return Ok(());
+        }
+        let batch = core::mem::take(&mut self.batch);
+        mvcc.apply_committed_batch(batch)
+            .map_err(|_diverged| diverged())?;
+        Ok(())
+    }
+}
+
+/// Opens `wal_store` in a single pass, validating all live and orphan records for
+/// unsupported formats and applying every durable entry above `base.index` in batches.
+fn open_and_replay_wal<S: BlockStore>(
+    wal_store: S,
+    opts: EngineOptions,
+    base: &mut Base,
+) -> Result<(WalEngine<S>, u64, u64, u64, Revision)> {
+    let mut replay_st = ReplayState {
+        expect: base.index.saturating_add(1),
+        term: base.term,
+        compacted: base.compacted_rev,
+        ttls: &mut base.ttls,
+        now_ms: 0,
+        batch: Vec::new(),
+        failure: None,
+    };
+    let mut format_err: Option<Error> = None;
+    let wal = WalEngine::open_checked_and_replay(wal_store, opts, |rec, live| {
+        if !live || rec.index <= base.index || replay_st.failure.is_some() {
+            return match check_single_entry_format(rec) {
+                Ok(()) => ControlFlow::Continue(()),
+                Err(e) => {
+                    format_err = Some(e);
+                    ControlFlow::Break(())
+                }
+            };
+        }
+        match replay_record(&base.mvcc, &mut replay_st, rec) {
+            Ok(()) => {
+                replay_st.expect += 1;
+                ControlFlow::Continue(())
+            }
+            Err(e) if e.kind() == ErrorKind::UnsupportedFormat => {
+                format_err = Some(e);
+                ControlFlow::Break(())
+            }
+            Err(e) => {
+                replay_st.failure = Some(e);
+                ControlFlow::Continue(())
+            }
+        }
+    })
+    .map_err(|e| wal_err("open WAL", e))?;
+    let Some(wal) = wal else {
+        return Err(format_err
+            .unwrap_or_else(|| err(ErrorKind::UnsupportedFormat, "unsupported WAL entry format")));
+    };
+    if base.index > wal.durable_index() {
+        return Err(err(
+            ErrorKind::Replay,
+            "WAL ends below the checkpoint index",
+        ));
+    }
+    if let Some(e) = replay_st.failure {
+        return Err(e);
+    }
+    replay_st.flush_batch(&base.mvcc)?;
+    let last = replay_st.expect - 1;
+    let term = replay_st.term;
+    let compacted = replay_st.compacted;
+    drop(replay_st);
+    if last != wal.durable_index().max(base.index) {
+        return Err(err(
+            ErrorKind::Replay,
+            "replay stopped before the durable index",
+        ));
+    }
+    Ok((wal, last - base.index, last, term, compacted))
 }
 
 /// Pre-scrub format check run under the store lock before `rk-wal` prepares or scrubs
 /// any slot: surfaces CRC-valid future `RE` entries as [`ErrorKind::UnsupportedFormat`]
-/// with zero writes.
+/// with zero writes and zero key/value allocations.
 fn check_single_entry_format(rec: RecordRef<'_>) -> Result<()> {
     if rec.kind != WalRecordKind::Entry {
         return Ok(());
     }
-    match LogEntry::decode(rec.data) {
+    match LogEntry::header(rec.data) {
         Err(e) if e.is_unsupported_format() => Err(codec_err(
             ErrorKind::UnsupportedFormat,
             "log entry was written in another on-disk format (a newer RustKube); refusing \
@@ -1804,19 +1837,6 @@ fn check_single_entry_format(rec: RecordRef<'_>) -> Result<()> {
             e,
         )),
         _ => Ok(()),
-    }
-}
-
-fn replay_one(mvcc: &MvccCacher, st: &mut ReplayState<'_>, rec: RecordRef<'_>) -> ControlFlow<()> {
-    match replay_record(mvcc, st, rec) {
-        Ok(()) => {
-            st.expect += 1;
-            ControlFlow::Continue(())
-        }
-        Err(e) => {
-            st.failure = Some(e);
-            ControlFlow::Break(())
-        }
     }
 }
 
@@ -1847,10 +1867,19 @@ fn replay_record(mvcc: &MvccCacher, st: &mut ReplayState<'_>, rec: RecordRef<'_>
         return_prev: false,
         return_current: false,
     };
-    apply_entry(mvcc, &entry.kind, flags)?;
-    st.ttls.apply_kind(&entry.kind, st.now_ms);
-    if let EntryKind::Compact { compacted_rev } = entry.kind {
-        st.compacted = st.compacted.max(compacted_rev);
+    if let Some(ce) = to_committed_entry(&entry.kind, flags) {
+        st.ttls.apply_kind(&entry.kind, st.now_ms);
+        st.batch.push(ce);
+        if st.batch.len() >= MAX_REPLAY_BATCH {
+            st.flush_batch(mvcc)?;
+        }
+    } else {
+        st.flush_batch(mvcc)?;
+        apply_entry(mvcc, &entry.kind, flags)?;
+        st.ttls.apply_kind(&entry.kind, st.now_ms);
+        if let EntryKind::Compact { compacted_rev } = entry.kind {
+            st.compacted = st.compacted.max(compacted_rev);
+        }
     }
     Ok(())
 }

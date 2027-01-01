@@ -66,9 +66,9 @@ use rk_store_api::{KvEntry, Revision};
 use rk_wal::crc32c_append;
 
 use crate::checkpoint::{
-    CHECKPOINT_MAGIC, Checkpoint, CheckpointMeta, CheckpointStore, ScannedCheckpoint,
-    check_checkpoint_format, decode_checkpoint, decode_checkpoint_reader, encode_checkpoint_stream,
-    scan_checkpoint_reader, verify_checkpoint_format_reader,
+    CHECKPOINT_MAGIC, Checkpoint, CheckpointMeta, CheckpointStore, FormatFastCheck,
+    ScannedCheckpoint, check_checkpoint_format, decode_checkpoint, decode_checkpoint_reader,
+    encode_checkpoint_stream, scan_checkpoint_reader, verify_checkpoint_format_fast_reader,
 };
 use crate::codec::CodecError;
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
@@ -417,10 +417,14 @@ pub(crate) fn encode_bounded_with_ttls(
     })
 }
 
-pub(crate) fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
+pub(crate) fn envelope_with_payload_crc(
+    meta: &HaSnapMeta,
+    raw_len: u64,
+    payload_crc: u32,
+    z: &[u8],
+) -> Vec<u8> {
     let mut out = Vec::with_capacity(z.len() + 128);
     let offsets = encode_rkhs_header_placeholder(meta, &mut out);
-    let payload_crc = rk_wal::crc32c(z);
     finalize_rkhs_header(
         &mut out,
         offsets,
@@ -430,6 +434,11 @@ pub(crate) fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
     );
     out.extend_from_slice(z);
     out
+}
+
+pub(crate) fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
+    let payload_crc = rk_wal::crc32c(z);
+    envelope_with_payload_crc(meta, raw_len, payload_crc, z)
 }
 
 /// Re-seals a verified envelope with replica-local `wal_floor`,
@@ -1158,13 +1167,19 @@ pub(crate) fn decode_rkhs_reader(
     )))
 }
 
-/// Fully decodes and verifies a snapshot, decompressing at most `max_raw` bytes via a
-/// streaming zstd decoder (never materializing the full uncompressed `raw` buffer).
-pub fn decode_snapshot(
+/// Decodes and verifies a snapshot, also returning `(raw_len, payload_crc, payload)` so
+/// callers that re-seal the envelope locally (`prepare_snapshot_install`) reuse the
+/// already-verified payload CRC instead of re-hashing the compressed payload.
+pub(crate) fn decode_snapshot_with_payload(
     buf: &[u8],
     max_raw: u64,
-) -> core::result::Result<(HaSnapMeta, Checkpoint), CodecError> {
+) -> core::result::Result<(HaSnapMeta, u64, u32, &[u8], Checkpoint), CodecError> {
     let (meta, raw_len, payload) = decode_snapshot_meta(buf)?;
+    let payload_off = buf.len().saturating_sub(payload.len());
+    let payload_crc = buf
+        .get(payload_off.saturating_sub(8)..payload_off.saturating_sub(4))
+        .and_then(read_u32_le)
+        .ok_or(CodecError::Truncated)?;
     if raw_len > max_raw {
         return Err(CodecError::TooLarge);
     }
@@ -1180,6 +1195,16 @@ pub fn decode_snapshot(
             "snapshot header differs from its checkpoint",
         ));
     }
+    Ok((meta, raw_len, payload_crc, payload, ck))
+}
+
+/// Fully decodes and verifies a snapshot, decompressing at most `max_raw` bytes via a
+/// streaming zstd decoder (never materializing the full uncompressed `raw` buffer).
+pub fn decode_snapshot(
+    buf: &[u8],
+    max_raw: u64,
+) -> core::result::Result<(HaSnapMeta, Checkpoint), CodecError> {
+    let (meta, _, _, _, ck) = decode_snapshot_with_payload(buf, max_raw)?;
     Ok((meta, ck))
 }
 
@@ -1585,11 +1610,8 @@ fn check_snapshot_format(bytes: &[u8], max_raw: u64) -> core::result::Result<(),
     }
     let mut dec = zstd::stream::read::Decoder::new(io::Cursor::new(payload))
         .map_err(|_zstd| CodecError::Invalid("zstd"))?;
-    let total = verify_checkpoint_format_reader(&mut dec, raw_len)
+    let _ = verify_checkpoint_format_fast_reader(&mut dec, raw_len)
         .map_err(|_zstd| CodecError::Invalid("zstd"))??;
-    if total != raw_len {
-        return Err(CodecError::Invalid("snapshot raw length"));
-    }
     Ok(())
 }
 
@@ -1629,10 +1651,10 @@ fn check_older_snapshot_stream(
         if file_len > max_raw {
             return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
         }
-        match verify_checkpoint_format_reader(&mut chained, max_raw)
+        match verify_checkpoint_format_fast_reader(&mut chained, max_raw)
             .map_err(|e| io_err("read snapshot", e))?
         {
-            Ok(_) => return Ok(()),
+            Ok(FormatFastCheck::SupportedHeader) => return Ok(()),
             Err(CodecError::TooLarge) => {
                 return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
             }
@@ -1678,7 +1700,10 @@ fn check_older_snapshot_stream(
     let Ok(mut dec) = zstd::stream::read::Decoder::new(pr) else {
         return Ok(());
     };
-    let fmt_res = verify_checkpoint_format_reader(&mut dec, hdr.raw_len);
+    let fmt_res = verify_checkpoint_format_fast_reader(&mut dec, hdr.raw_len);
+    if matches!(fmt_res, Ok(Ok(FormatFastCheck::SupportedHeader))) {
+        return Ok(());
+    }
     let pr = dec.finish().into_inner();
     match pr
         .finish(hdr.payload_crc)
@@ -1688,7 +1713,6 @@ fn check_older_snapshot_stream(
         Err(_bad_crc_or_len) => return Ok(()),
     }
     match fmt_res {
-        Ok(Ok(total)) if total == hdr.raw_len => Ok(()),
         Ok(Err(CodecError::TooLarge)) => {
             Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"))
         }
@@ -2640,5 +2664,110 @@ mod tests {
             assert_eq!(dck.entries.len(), 2);
             assert_eq!(total_len, blob.bytes.len() as u64);
         }
+    }
+
+    #[test]
+    fn scan_snapshots_streaming_skips_decompressing_older_supported_snapshots() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct CountingReader {
+            data: Vec<u8>,
+            pos: usize,
+            bytes_read: Rc<RefCell<usize>>,
+        }
+        impl io::Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let rem = self.data.len().saturating_sub(self.pos);
+                let n = rem.min(buf.len());
+                if n > 0 {
+                    buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+                    self.pos += n;
+                    *self.bytes_read.borrow_mut() += n;
+                }
+                Ok(n)
+            }
+        }
+        struct CountingCkptStore {
+            inner: MemCheckpointStore,
+            per_index: BTreeMap<u64, Rc<RefCell<usize>>>,
+        }
+        impl CheckpointStore for CountingCkptStore {
+            fn bind(&mut self, owner: u64) {
+                self.inner.bind(owner);
+            }
+            fn bound_owner(&self) -> u64 {
+                self.inner.bound_owner()
+            }
+            fn list(&mut self) -> io::Result<Vec<u64>> {
+                self.inner.list()
+            }
+            fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
+                self.inner.read(index, max_len)
+            }
+            fn open_read(
+                &mut self,
+                index: u64,
+                max_len: u64,
+            ) -> io::Result<(Box<dyn io::Read>, u64)> {
+                let data = self.inner.read(index, max_len)?;
+                let len = data.len() as u64;
+                let counter = Rc::clone(self.per_index.entry(index).or_default());
+                Ok((
+                    Box::new(CountingReader {
+                        data,
+                        pos: 0,
+                        bytes_read: counter,
+                    }),
+                    len,
+                ))
+            }
+            fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+                self.inner.publish(index, bytes)
+            }
+            fn remove(&mut self, index: u64) -> io::Result<()> {
+                self.inner.remove(index)
+            }
+        }
+
+        // Build two sizable snapshots with incompressible payloads so the compressed file
+        // spans many zstd blocks (> 256 KiB).
+        let m = MvccCacher::new();
+        for i in 0..400u32 {
+            let mut val = vec![0u8; 1024];
+            let mut x = i.wrapping_mul(0x9E37_79B9) ^ 0xA5A5_5A5A;
+            for b in &mut val {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *b = x.to_le_bytes()[0];
+            }
+            m.txn_sync(TxnRequest::put(format!("/k/{i:04}"), val))
+                .unwrap();
+        }
+        let snap = m.snapshot();
+        let older = encode_snapshot(&lmeta(10), snap.revision(), Revision(0), &snap, 1).unwrap();
+        let newer = encode_snapshot(&lmeta(20), snap.revision(), Revision(0), &snap, 1).unwrap();
+        assert!(older.bytes.len() > 256 * 1024);
+
+        let mut store = CountingCkptStore {
+            inner: MemCheckpointStore::default(),
+            per_index: BTreeMap::new(),
+        };
+        store.publish(10, &older.bytes).unwrap();
+        store.publish(20, &newer.bytes).unwrap();
+
+        let scanned = scan_snapshots_streaming(&mut store, 7, 1 << 30, 1 << 30).unwrap();
+        assert_eq!(scanned.latest.as_ref().unwrap().0.index, 20);
+        assert_eq!(scanned.latest.as_ref().unwrap().1.entries.len(), 400);
+
+        let newest_read = *store.per_index[&20].borrow();
+        let older_read = *store.per_index[&10].borrow();
+        assert_eq!(newest_read, newer.bytes.len());
+        assert!(
+            older_read < older.bytes.len() / 2,
+            "older supported snapshot should not be fully read/decompressed: read {older_read} of {} bytes",
+            older.bytes.len()
+        );
     }
 }
