@@ -930,8 +930,7 @@ class TwoNodeFailClosedTest(unittest.TestCase):
         self.assertEqual((out / "PENDING_CLEANUP").read_text().strip(), "abcd1234")
         self.assertIn("STILL PENDING", r.stdout)
 
-    def test_e2e_client_gets_the_suite_and_nothing_else(self):
-        # RK_2N_E2E_CLIENT: ginkgo and its results move to a host that is not a node; the cluster stays on the nodes.
+    def stub_venue(self):
         b = self.d / "home/.local/bin"
         (b / "systemctl").write_text("#!/bin/bash\n[ \"$1\" != cat ]\n")  # no guarded unit here
         (b / "ssh").write_text(f"""#!/bin/bash
@@ -956,6 +955,29 @@ case "${{@: -1}}" in *:*) ;; *) d=$(mktemp -d); echo '<testsuites/>' > $d/junit_
         for n in ("rustkube-server-single", "rustkube", "rustkube-anchor", "rustkube-rt", "rustkube-launch"):
             (bins / n).write_text(n)
         subprocess.run("sha256sum * > S && mv S SHA256SUMS", shell=True, cwd=bins, check=True)
+        return bins
+
+    def test_failed_up_preserves_bounded_diagnostics_without_live_kubectl(self):
+        bins = self.stub_venue()
+        harness = self.d / "tools/two-node-cluster/run.sh"
+        harness.write_text("""#!/bin/bash
+if [ "$1" = up ]; then
+  printf '[two-node-cluster] FAIL schedule-nodeselector: ImagePullBackOff %09000d\n' 0
+  exit 1
+fi
+""")
+        r = self.run2n("--bin-dir", str(bins), "--sha", "HEAD", "--focus", "x", "--no-rerun",
+                       extra_env={"RK_NIGHTLY_GUARD": "0", "RK_2N_DEBUG_CAPTURE": "1"})
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("cluster-up-failed", r.stdout)
+        capture = next((self.d / "nh" / "nightly").glob("*/debug/cluster.txt")).read_bytes()
+        self.assertIn(b"ImagePullBackOff", capture)
+        self.assertLessEqual(len(capture), 8192)
+        self.assertFalse(any("--kubeconfig" in call for call in self.calls()))
+
+    def test_e2e_client_gets_the_suite_and_nothing_else(self):
+        # RK_2N_E2E_CLIENT: ginkgo and its results move to a host that is not a node; the cluster stays on the nodes.
+        bins = self.stub_venue()
         for client, where in (("", "venue-a"), ("venue-c", "venue-c")):
             with self.subTest(client=client):
                 self.log.unlink(missing_ok=True)

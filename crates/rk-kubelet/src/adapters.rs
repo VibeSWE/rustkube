@@ -20,8 +20,8 @@ use rustkube_oci::{
 
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
-    ImageAccess, ImageRef, ImageService, NetworkAttachment, PodIps, PodNetwork, RegistryAuth,
-    TeardownHold,
+    ImageAccess, ImageRef, ImageService, ListedImage, NetworkAttachment, PodIps, PodNetwork,
+    RegistryAuth, TeardownHold,
 };
 
 /// `IP/prefix` → `IP`.
@@ -1122,6 +1122,18 @@ pub struct OciImageService {
     store_root: PathBuf,
     pulled: Mutex<HashMap<String, ImageRef>>,
     journal: Arc<PullJournal>,
+    /// Node registry credentials read at every pull ([`Self::with_kubelet_root`]).
+    node_auth_file: Option<PathBuf>,
+    /// The store belongs to another process ([`Self::sharing_store`]).
+    shared_store: bool,
+}
+
+/// Repository of a canonical image reference, without tag and digest.
+fn reference_repo(reference: &str) -> &str {
+    let repo = reference.split_once('@').map_or(reference, |(r, _)| r);
+    repo.rsplit_once(':')
+        .filter(|(_, tag)| !tag.contains('/'))
+        .map_or(repo, |(r, _)| r)
 }
 
 impl core::fmt::Debug for OciImageService {
@@ -1142,13 +1154,7 @@ fn oci_err(op: &str, e: &rustkube_oci::Error) -> crate::error::Error {
 pub fn image_ref_from_pulled(p: &PulledImage) -> ImageRef {
     let cfg = p.config.config.clone().unwrap_or_default();
     let reference = p.reference.to_string();
-    let repo = reference
-        .split_once('@')
-        .map_or(reference.as_str(), |(r, _)| r);
-    let repo = repo
-        .rsplit_once(':')
-        .filter(|(_, tag)| !tag.contains('/'))
-        .map_or(repo, |(r, _)| r);
+    let repo = reference_repo(&reference);
     ImageRef {
         image: reference.clone(),
         image_id: format!("{repo}@{}", p.manifest_digest),
@@ -1431,6 +1437,8 @@ impl OciImageService {
             journal: Arc::new(PullJournal::load(store_root.clone())),
             store_root,
             pulled: Mutex::new(HashMap::new()),
+            node_auth_file: None,
+            shared_store: false,
         })
     }
 
@@ -1596,6 +1604,7 @@ fn image_ref_matches_in_use(
 fn reclaim_oci_store_unused(
     store_root: &std::path::Path,
     in_use: &std::collections::HashSet<String>,
+    only: Option<&std::collections::HashSet<String>>,
 ) -> Result<(usize, Vec<String>)> {
     use std::collections::HashSet;
     let in_use_canonical: HashSet<String> = in_use
@@ -1652,12 +1661,14 @@ fn reclaim_oci_store_unused(
             continue;
         };
         let manifest_digest = extract_json_string(&text, "manifest_digest");
-        if image_ref_matches_in_use(
-            &reference,
-            manifest_digest.as_deref(),
-            in_use,
-            &in_use_canonical,
-        ) {
+        if only.is_some_and(|only| !only.contains(&reference))
+            || image_ref_matches_in_use(
+                &reference,
+                manifest_digest.as_deref(),
+                in_use,
+                &in_use_canonical,
+            )
+        {
             collect_sha256_hex(&text, &mut referenced_hex);
         } else if std::fs::remove_file(&path).is_ok() {
             collect_sha256_hex(&text, &mut candidate_hex);
@@ -1691,14 +1702,7 @@ fn reclaim_oci_store_unused(
 
 impl ImageService for OciImageService {
     async fn image_status(&self, image: &str) -> Result<Option<ImageRef>> {
-        let cached = self
-            .pulled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(image)
-            .cloned();
-        if let Some(mut r) = cached {
-            r.access = self.journal.access_of(&r.image_id);
+        if let Some(r) = self.cached(image) {
             return Ok(Some(r));
         }
         // Not pulled by this process: the on-disk store survives restarts.
@@ -1720,16 +1724,19 @@ impl ImageService for OciImageService {
         // No record (or a corrupt journal) ⇒ `Unknown`: never served to a
         // pod without a fresh, authenticated pull.
         r.access = self.journal.access_of(&r.image_id);
-        self.pulled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(image.to_owned(), r.clone());
+        self.remember(image, &r);
         Ok(Some(r))
     }
 
     async fn pull_image(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Result<ImageRef> {
+        // Unchanged credentials keep the shared puller (and its singleflight).
+        let on_disk = match self.node_auth() {
+            std::borrow::Cow::Owned(auth) => Some(self.puller.with_node_auth(auth)),
+            std::borrow::Cow::Borrowed(_) => None,
+        };
+        let puller = on_disk.as_ref().unwrap_or(&self.puller);
         let (pulled, outcome) = if pull_secrets.is_empty() {
-            self.puller
+            puller
                 .pull_with_auth_outcome(image)
                 .await
                 .map_err(|e| oci_err("pull", &e))?
@@ -1743,7 +1750,7 @@ impl ImageService for OciImageService {
                     .map_err(|e| oci_err("imagePullSecrets", &e))?;
                 auth.merge(one);
             }
-            let puller = self.puller.with_pod_auth(auth);
+            let puller = puller.with_pod_auth(auth);
             Box::pin(puller.pull_with_auth_outcome(image))
                 .await
                 .map_err(|e| oci_err("pull", &e))?
@@ -1754,49 +1761,63 @@ impl ImageService for OciImageService {
         // anonymous pull never credits an unused Secret.
         let used = outcome_credential_ids(&outcome);
         let mut r = image_ref_from_pulled(&pulled);
+        if self.shared_store {
+            return Ok(r);
+        }
         let journal = Arc::clone(&self.journal);
         let image_id = r.image_id.clone();
         r.access = tokio::task::spawn_blocking(move || journal.record(&image_id, &used))
             .await
             .map_err(|e| err(ErrorKind::Image, format!("pull record task: {e}")))??;
-        self.pulled
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .insert(image.to_owned(), r.clone());
+        self.remember(image, &r);
         Ok(r)
     }
 
     fn credential_ids(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Vec<String> {
-        oci_credential_ids(&self.puller.client().config().auth, image, pull_secrets)
+        oci_credential_ids(&self.node_auth(), image, pull_secrets)
     }
 
     fn registry_auth(&self, image: &str, pull_secrets: &[Vec<u8>]) -> Option<RegistryAuth> {
-        oci_registry_auth(&self.puller.client().config().auth, image, pull_secrets)
+        oci_registry_auth(&self.node_auth(), image, pull_secrets)
     }
 
     async fn reclaim_unused(&self, in_use: &std::collections::HashSet<String>) -> Result<usize> {
+        self.reclaim(in_use, None).await
+    }
+
+    async fn reclaim_images(
+        &self,
+        images: &std::collections::HashSet<String>,
+        in_use: &std::collections::HashSet<String>,
+    ) -> Result<usize> {
+        self.reclaim(in_use, Some(images)).await
+    }
+
+    async fn list_images(&self) -> Result<Vec<ListedImage>> {
         let root = self.store_root.clone();
-        let in_use_owned = in_use.clone();
-        let (removed, removed_refs) =
-            tokio::task::spawn_blocking(move || reclaim_oci_store_unused(&root, &in_use_owned))
-                .await
-                .map_err(|e| err(ErrorKind::Image, format!("reclaim unused images task: {e}")))??;
-        let mut pulled = self.pulled.lock().unwrap_or_else(PoisonError::into_inner);
-        pulled.retain(|k, v| {
-            in_use.contains(k)
-                || in_use.contains(&v.image)
-                || in_use.contains(&v.image_id)
-                || !removed_refs.iter().any(|r| r == &v.image)
-        });
-        Ok(removed)
+        let records = tokio::task::spawn_blocking(move || ImageStore::open(root)?.list_records())
+            .await
+            .map_err(|e| err(ErrorKind::Image, format!("image store task: {e}")))?
+            .map_err(|e| oci_err("list images", &e))?;
+        Ok(records
+            .into_iter()
+            .map(|r| ListedImage {
+                image_id: format!("{}@{}", reference_repo(&r.reference), r.manifest_digest),
+                image: r.reference,
+            })
+            .collect())
     }
 }
+
+mod kubelet_root;
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rustkube_oci::RegistryCredentials;
     use std::time::Duration;
+
+    mod kubelet_root;
 
     #[test]
     fn dual_stack_cni_filters_host_and_duplicate_family_addresses() {

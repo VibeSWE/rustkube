@@ -456,8 +456,12 @@ pub fn cpu_offered_blocker(fs: &impl ControlFiles, dir: &Path) -> Option<CpuBloc
 }
 
 /// Leaf limits written by `rustkube-launch` before it joins the leaf.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct LeafLimits {
+    /// `cpuset.cpus` list (`None`: every CPU of the parent).
+    pub cpuset_cpus: Option<String>,
+    /// Leave memory.oom.group disabled for single-process OOM kills.
+    pub single_process_oom_kill: bool,
     /// `memory.max` (0 = unlimited).
     pub memory_max: u64,
     /// `pids.max` (0 = unlimited).
@@ -469,22 +473,6 @@ pub struct LeafLimits {
     /// Cgroup v1-scale CPU shares (`2..=262144`, `0` = unset), converted to
     /// cgroup v2 `cpu.weight` (`1..=10000`) via [`cpu_shares_to_weight`].
     pub cpu_shares: u64,
-}
-
-/// Bits reported back in `Launched.aux`.
-pub mod applied {
-    /// Joined a cgroup leaf.
-    pub const LEAF: u32 = 1 << 7;
-    /// `memory.max` written (+ `memory.oom.group = 1`, `memory.swap.max = 0`).
-    pub const MEMORY_MAX: u32 = 1 << 8;
-    /// `pids.max` written.
-    pub const PIDS_MAX: u32 = 1 << 9;
-    /// `cpu.max` written.
-    pub const CPU_MAX: u32 = 1 << 10;
-    /// `cpu.weight` written.
-    pub const CPU_WEIGHT: u32 = 1 << 11;
-    /// Default-deny device program attached (F-301, [`crate::devcg`]).
-    pub const DEVICES: u32 = 1 << 19;
 }
 
 /// Minimum cgroup v2 `cpu.max` period / quota in microseconds (kernel `1ms`).
@@ -501,6 +489,13 @@ pub const MIN_CPU_SHARES: u64 = 2;
 /// (`cpu_shares == 0`): upstream `MinShares` converted, never the kernel
 /// default `100` (see [`UnsetShares::BestEffortFloor`]).
 pub const BEST_EFFORT_CPU_WEIGHT: u64 = 1;
+
+/// Bits reported back in `Launched.aux`.
+pub mod applied;
+mod cpuset;
+
+pub use cpuset::update_cpuset;
+use cpuset::write_cpuset;
 
 /// What `cpu_shares == 0` ("no CPU request") means for the cgroup written.
 ///
@@ -689,7 +684,8 @@ fn weight_plan(dir: &std::fs::File, l: &LeafLimits, unset: UnsetShares) -> io::R
 ///
 /// `memory.oom.group = 1` makes an OOM kill take down the whole container (pid 1
 /// included), so the exit is `SIGKILL` + `oom_kill > 0` → `OOMKilled`, matching
-/// upstream kubelet semantics on cgroup v2. `memory.swap.max = 0` keeps the limit hard.
+/// upstream kubelet semantics on cgroup v2. The default NoSwap policy also
+/// applies to containers without a memory limit, including BestEffort pods.
 /// `cpu_shares == 0` gets the best-effort floor ([`UnsetShares::BestEffortFloor`]).
 ///
 /// Every CPU file (quota and weight) is probed **before** the first write, so
@@ -708,11 +704,25 @@ pub fn apply_limits_at(dir: &std::fs::File, l: &LeafLimits) -> io::Result<u32> {
     }
     let weight = weight_plan(dir, l, UnsetShares::BestEffortFloor)?;
     let mut f = 0;
+    // Kernels without swap accounting omit the knob. If it exists, a failed
+    // write must not silently launch the container with unlimited swap.
+    match write_at(dir, "memory.swap.max", "0") {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     if l.memory_max > 0 {
         write_at(dir, "memory.max", &l.memory_max.to_string())?;
-        drop(write_at(dir, "memory.swap.max", "0"));
-        drop(write_at(dir, "memory.oom.group", "1"));
+        let group = if l.single_process_oom_kill { "0" } else { "1" };
+        if let Err(e) = write_at(dir, "memory.oom.group", group) {
+            if e.kind() != io::ErrorKind::NotFound {
+                return Err(e);
+            }
+        }
         f |= applied::MEMORY_MAX;
+    }
+    if let Some(cpus) = &l.cpuset_cpus {
+        write_cpuset(dir, cpus)?;
     }
     if l.pids_max > 0 {
         write_at(dir, "pids.max", &l.pids_max.to_string())?;
@@ -1034,8 +1044,12 @@ pub fn self_cgroup() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    mod no_swap;
+
     use super::*;
     use proptest::prelude::*;
+
+    mod policy;
 
     #[test]
     fn memory_events_parse() {

@@ -5,7 +5,7 @@
 #   FORGE_HOME=/path scripts/install-forge.sh <version> <host> [fork|upstream]
 #
 # Source defaults to RUSTKUBE_FORGE_SOURCE, then FORGE_SOURCE, then "fork":
-#   fork     VibeSWE/forge v0.3.0-rk1 (Stage 2 PGO on ubuntu-22.04(-arm), glibc <= 2.35, and macOS Apple Silicon)
+#   fork     VibeSWE/forge v0.3.0-rk2 on Linux x86-64, v0.3.0-rk1 on Linux ARM64 and macOS Apple Silicon
 #   upstream 0xtlt/forge v0.3.0       (requires glibc >= 2.39 on Linux, SHA-256 + SSH signature)
 set -euo pipefail
 umask 077
@@ -15,21 +15,25 @@ source=${3:-${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}}
 
 case "$source" in
     fork)
-        case "$version" in
-            v0.3.0|v0.3.0-rk1) version=v0.3.0-rk1 ;;
-            *) echo "install-forge.sh (fork) only knows the digests for v0.3.0-rk1" >&2; exit 2 ;;
-        esac
         repo=VibeSWE/forge
         verify_sig=0
-        # SHA-256 digests for VibeSWE/forge v0.3.0-rk1 (aaf29f6c, Stage 2 PGO on Linux & macOS).
-        case "$host" in
-            x86_64-unknown-linux-gnu)
+        if [[ $version == v0.3.0 ]]; then
+            case "$host" in
+                x86_64-unknown-linux-gnu) version=v0.3.0-rk2 ;;
+                *) version=v0.3.0-rk1 ;;
+            esac
+        fi
+        # Each digest is bound to both a release tag and its host.
+        case "$version/$host" in
+            v0.3.0-rk2/x86_64-unknown-linux-gnu)
+                digest=bd61043ee5c356358560f2eaf233428ea8870af4e861600af038f22d5a2a5ae7 ;;
+            v0.3.0-rk1/x86_64-unknown-linux-gnu)
                 digest=397eb291fae029ea041e468cf25fb5ebed205aa3dd206dfce09e7645571bbff9 ;;
-            aarch64-unknown-linux-gnu)
+            v0.3.0-rk1/aarch64-unknown-linux-gnu)
                 digest=f2e5988a37f17502a598cb048edf4ac6ca807f0741ffcad7d728c2c37231bfa6 ;;
-            aarch64-apple-darwin)
+            v0.3.0-rk1/aarch64-apple-darwin)
                 digest=20a23b8ce603b386799c6d8daeb7219f57094260022000474624fea7b0ffb621 ;;
-            *) echo "install-forge.sh (fork) has no pinned build for $host" >&2; exit 2 ;;
+            *) echo "install-forge.sh (fork) has no pinned build for $version on $host" >&2; exit 2 ;;
         esac
         ;;
     upstream)

@@ -4,6 +4,21 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// Decode one YAML or JSON kubelet configuration document for typed deserialization.
+///
+/// # Errors
+/// Rejects malformed YAML and streams containing multiple documents.
+pub fn configuration_json(raw: &str) -> crate::error::Result<Vec<u8>> {
+    let mut docs = crate::static_pod_yaml::yaml_or_json_to_json_docs(raw)?;
+    if docs.len() != 1 {
+        return Err(crate::error::err(
+            crate::error::ErrorKind::Config,
+            "expected one kubelet configuration document",
+        ));
+    }
+    Ok(docs.pop().unwrap_or_default())
+}
+
 /// Upstream defaults.
 pub mod defaults {
     use std::time::Duration;
@@ -38,8 +53,9 @@ pub mod defaults {
     pub const VOLUME_REFRESH: Duration = Duration::from_secs(60);
     /// First retry delay of a failed pod cleanup (doubles up to [`CLEANUP_RETRY_MAX`]).
     pub const CLEANUP_RETRY_INITIAL: Duration = Duration::from_secs(1);
-    /// Max retry delay of a failed pod cleanup.
-    pub const CLEANUP_RETRY_MAX: Duration = Duration::from_secs(30);
+    /// Max retry delay of a failed pod cleanup (upstream `backOffPeriod`): how
+    /// long a pod may outlive a runtime outage.
+    pub const CLEANUP_RETRY_MAX: Duration = Duration::from_secs(10);
     /// Max retry delay of the Lease heartbeat after failures.
     pub const LEASE_RETRY_MAX: Duration = Duration::from_secs(7);
     /// Kubelet HTTPS port.
@@ -114,6 +130,19 @@ pub struct NodeInfoSpec {
     pub kubelet_version: String,
     /// `amd64` / `arm64`.
     pub architecture: String,
+    /// Whether the kubelet runs in a user namespace (Linux only).
+    pub running_in_user_namespace: Option<bool>,
+}
+
+/// Explicit serving identity. The agent uses its normal CSR flow when absent.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServingFiles {
+    /// PEM certificate chain, leaf first.
+    pub cert: PathBuf,
+    /// Matching private key.
+    pub key: PathBuf,
+    /// Optional inbound client CA, independent of API server trust.
+    pub client_ca: Option<PathBuf>,
 }
 
 /// Kubelet configuration.
@@ -223,6 +252,30 @@ pub struct KubeletConfig {
     /// without an explicit pod/container `seccompProfile` default to
     /// `RuntimeDefault` instead of `Unconfined`.
     pub seccomp_default: bool,
+    /// Opt out of cgroup-wide OOM kills on Linux.
+    pub single_process_oom_kill: bool,
+    /// Portion of reserved memory attributed to kubeReserved.
+    pub kube_reserved_memory: i64,
+    /// Portion of reserved CPU (millicores) attributed to kubeReserved.
+    pub kube_reserved_cpu_millis: i64,
+    /// File-backed kubelet HTTPS identity.
+    pub serving_files: Option<ServingFiles>,
+    /// `imageMaximumGCAge`: collect an image no pod used for longer than
+    /// this (zero, the default: only under disk pressure).
+    pub image_maximum_gc_age: Duration,
+    /// `cpuManagerPolicy: static` ([`crate::cpu_manager`]; off by default).
+    pub cpu_manager_static: bool,
+    /// `cpuManagerReconcilePeriod`.
+    pub cpu_manager_reconcile_period: Duration,
+    /// `reservedSystemCPUs`: never exclusive, and exactly the CPU reservation
+    /// when set.
+    pub reserved_system_cpus: crate::cpu_manager::CpuSet,
+    /// CPU topology override (tests; `None` reads the host's).
+    pub cpu_topology: Option<crate::cpu_manager::Topology>,
+    /// `featureGates` this kubelet was configured with (`/configz`).
+    pub feature_gates: BTreeMap<String, bool>,
+    /// Fallback interval for scanning static pod manifests.
+    pub file_check_frequency: Duration,
     /// Optional static pod manifest directory or file (`--pod-manifest-path` /
     /// `KubeletConfiguration.staticPodPath`). `None` disables static pod
     /// ingestion (and omits `staticPodPath` from `/configz`).
@@ -259,6 +312,7 @@ impl KubeletConfig {
                 kubelet_version: default_kubelet_version(),
                 container_runtime_version: "rustkube-rt://0.0.1".to_owned(),
                 architecture: host_arch().to_owned(),
+                running_in_user_namespace: crate::host_probe::running_in_user_namespace(),
                 ..NodeInfoSpec::default()
             },
             kubelet_port: defaults::KUBELET_PORT,
@@ -295,6 +349,17 @@ impl KubeletConfig {
             allowed_unsafe_sysctls: Vec::new(),
             apparmor_enabled: None,
             seccomp_default: false,
+            single_process_oom_kill: false,
+            kube_reserved_memory: 0,
+            kube_reserved_cpu_millis: 0,
+            serving_files: None,
+            image_maximum_gc_age: Duration::ZERO,
+            cpu_manager_static: false,
+            cpu_manager_reconcile_period: Duration::from_secs(10),
+            reserved_system_cpus: crate::cpu_manager::CpuSet::default(),
+            cpu_topology: None,
+            feature_gates: BTreeMap::new(),
+            file_check_frequency: Duration::from_millis(250),
             static_pod_path: None,
             volume_plugin_dir: PathBuf::from(defaults::VOLUME_PLUGIN_DIR),
             enable_system_log_query: false,

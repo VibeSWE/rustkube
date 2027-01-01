@@ -1505,6 +1505,8 @@ impl CriPodRuntime {
             pod_uid: sb.labels.get(LABEL_POD_UID).cloned().unwrap_or(meta.uid),
             name: meta.name,
             namespace: meta.namespace,
+            // `CreateContainer` identifies the sandbox by its own labels only.
+            labels: std::collections::BTreeMap::new(),
             hostname: ann(ANNOTATION_HOSTNAME).unwrap_or_default().to_owned(),
             host_network: ann(ANNOTATION_HOST_NETWORK) == Some("true"),
             share_pid: ann(ANNOTATION_SHARE_PID) == Some("true"),
@@ -2277,6 +2279,7 @@ impl CriPodRuntime {
             linux: (!self.client.endpoint().is_windows_pipe()).then(|| LinuxContainerConfig {
                 resources: Some(LinuxContainerResources {
                     oom_score_adj: i64::from(cfg.oom_score_adj.unwrap_or(0)),
+                    cpuset_cpus: cfg.cpuset_cpus.clone(),
                     ..linux_resources(&cfg.resources)
                 }),
                 security_context: Some(security_context(&cfg.security, ctr_ns)),
@@ -2767,6 +2770,32 @@ impl PodRuntime for CriPodRuntime {
         })
     }
 
+    /// A CRI runtime leaves `memory.oom.group` at the kernel's default, off:
+    /// what the setting asks for.
+    async fn single_process_oom_support(&self) -> Option<bool> {
+        Some(true)
+    }
+
+    async fn cpuset_support(&self) -> Option<bool> {
+        Some(!self.client.endpoint().is_windows_pipe())
+    }
+
+    /// Zero limits in the update mean "unchanged" to a CRI runtime.
+    async fn set_container_cpuset(&self, id: &str, cpus: &str) -> Result<()> {
+        let cri_id = self
+            .cri_id(id)
+            .await?
+            .ok_or_else(|| kerr(ErrorKind::NotFound, format!("container {id} not found")))?;
+        let linux = LinuxContainerResources {
+            cpuset_cpus: cpus.to_owned(),
+            ..LinuxContainerResources::default()
+        };
+        self.client
+            .update_container_resources(&cri_id, linux)
+            .await
+            .map_err(|e| kerr(ErrorKind::Runtime, format!("set_container_cpuset: {e}")))
+    }
+
     fn supports_pid_target(&self) -> bool {
         !self.client.endpoint().is_windows_pipe()
     }
@@ -2955,6 +2984,8 @@ pub fn cri_router<D: PodRuntime>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod sandbox;
 
     /// Astra R4 P1-1: the modes a Pod's container is verified against are
     /// exactly the ones its sandbox was requested with, for every
@@ -3214,51 +3245,6 @@ mod tests {
         assert!(image_matches(&img, ""));
     }
 
-    #[test]
-    fn user_namespace_round_trips_and_reaches_namespace_options() {
-        let m = UserNamespaceMapping {
-            uids: vec![IdMapping {
-                host_id: 65_536,
-                container_id: 0,
-                length: 65_536,
-            }],
-            gids: vec![IdMapping {
-                host_id: 131_072,
-                container_id: 0,
-                length: 65_536,
-            }],
-        };
-        let enc = encode_user_namespace(&m);
-        assert_eq!(enc, "uids=0:65536:65536;gids=0:131072:65536");
-        assert_eq!(decode_user_namespace(&enc), Some(m.clone()));
-        for bad in [
-            "",
-            "uids=0:1:1",
-            "uids=x:1:1;gids=0:1:1",
-            "gids=0:1:1;uids=0:1:1",
-        ] {
-            assert_eq!(decode_user_namespace(bad), None, "{bad:?}");
-        }
-        let cfg = SandboxConfig {
-            user_namespace: Some(m),
-            ..SandboxConfig::default()
-        };
-        let ns = pod_namespace_options(&cfg).userns_options.expect("userns");
-        assert_eq!(ns.mode, NamespaceMode::Pod as i32);
-        assert_eq!(
-            (
-                ns.uids.first().map(|u| u.host_id),
-                ns.gids.first().map(|g| g.host_id)
-            ),
-            (Some(65_536), Some(131_072))
-        );
-        assert!(
-            pod_namespace_options(&SandboxConfig::default())
-                .userns_options
-                .is_none()
-        );
-    }
-
     /// `hostPort` forwards map 1:1 onto CRI `PortMapping`s and survive the
     /// sandbox annotation round trip exactly; anything malformed decodes to
     /// nothing (never a widened or guessed forward).
@@ -3363,30 +3349,6 @@ mod tests {
         assert_eq!(
             RuntimeConfigResponse::decode(newer.as_slice()).expect("decode newer"),
             resp(Some(CgroupDriver::Cgroupfs as i32))
-        );
-    }
-
-    #[test]
-    fn cgroup_parent_follows_the_runtime_cgroup_driver() {
-        use crate::proto::LinuxRuntimeConfiguration;
-
-        let resp = |d: Option<i32>| RuntimeConfigResponse {
-            linux: d.map(|cgroup_driver| LinuxRuntimeConfiguration { cgroup_driver }),
-        };
-        assert_eq!(
-            cgroup_parent_for_runtime_config(resp(Some(0))),
-            Ok("kubepods.slice")
-        );
-        assert_eq!(cgroup_parent_for_runtime_config(resp(Some(1))), Ok(""));
-        assert_eq!(cgroup_parent_for_runtime_config(resp(None)), Ok(""));
-        assert_eq!(cgroup_parent_for_runtime_config(resp(Some(9))), Err(9));
-        // containerd `getCgroupsPath`: a parent whose base ends in `.slice`
-        // becomes `<base>:cri-containerd:<id>` (runc's systemd form).
-        assert!(
-            std::path::Path::new(SYSTEMD_DEFAULT_CGROUP_PARENT)
-                .file_name()
-                .and_then(|b| b.to_str())
-                .is_some_and(|b| b.ends_with(".slice") && !b.contains('/'))
         );
     }
 }

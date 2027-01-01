@@ -1138,6 +1138,9 @@ struct PodState {
     /// file name (`<container>.<attempt>`), recorded when its config was
     /// built (the kubelet then skipped its own termination-message bind).
     term_sources: HashMap<String, TermVolume>,
+    /// Init containers of a static pod the runtime has listed since this
+    /// worker started.
+    listed_inits: HashSet<String>,
     /// When a log-fallback message was first read while the runtime still
     /// drained the container's output, by runtime container id.
     term_drain_since: HashMap<String, Instant>,
@@ -1627,10 +1630,70 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// The cgroup limits of `c`: a container on its own CPUs has no quota to
+    /// throttle it there (upstream `DisableCPUQuotaWithExclusiveCPUs`).
+    fn container_limits(
+        &self,
+        c: &v1::Container,
+        pod: &v1::Pod,
+    ) -> Result<crate::runtime::ResourceLimits> {
+        let mut limits = container_resource_limits(c, pod.spec.resources.as_deref())?;
+        let cpus = self.sh.cpus.as_ref();
+        if cpus.is_some_and(|m| m.exclusive(&self.uid, &c.name).is_some()) {
+            limits.cpu_quota_us = 0;
+        }
+        Ok(limits)
+    }
+
+    /// The pod cgroup limits to write for `limits`, for the same reason
+    /// without a quota when a container of the pod has its own CPUs.
+    fn pod_limits(
+        &self,
+        mut limits: crate::runtime::ResourceLimits,
+    ) -> crate::runtime::ResourceLimits {
+        if self.sh.cpus.as_ref().is_some_and(|m| m.pins(&self.uid)) {
+            limits.cpu_quota_us = 0;
+        }
+        limits
+    }
+
+    /// [`Self::admit_devices`], then the static CPU manager: a pod that does
+    /// not get its exclusive CPUs never counts against other pods either.
+    async fn admit_resources(&self) -> std::result::Result<PodAlloc, AdmitError> {
+        let alloc = self.admit_devices().await?;
+        if self.sh.cpus.is_none() {
+            return Ok(alloc);
+        }
+        let pod = Arc::clone(&self.api_pod);
+        let admitted = self
+            .sh
+            .blocking(move |sh| {
+                let r = sh.cpus.as_ref().map_or(Ok(()), |c| c.admit(&pod));
+                if matches!(r, Err(crate::cpu_manager::CpuAdmitError::Rejected(..))) {
+                    if let Some(d) = &sh.devices {
+                        d.deactivate(&pod.metadata.uid);
+                    }
+                    sh.alloc.deactivate(&pod.metadata.uid);
+                }
+                r
+            })
+            .await;
+        match admitted {
+            Ok(()) => Ok(alloc),
+            Err(crate::cpu_manager::CpuAdmitError::Rejected(reason, message)) => {
+                Err(AdmitError::Rejected(crate::allocation::Rejection {
+                    reason,
+                    message,
+                }))
+            }
+            Err(crate::cpu_manager::CpuAdmitError::Persist(msg)) => Err(AdmitError::Persist(msg)),
+        }
+    }
+
     /// Upstream device-manager admit handler (F-300), after the fit: a pod
     /// whose plugin devices cannot be allocated never counts against other
     /// pods. The allocation is checkpointed before this returns `Ok`.
-    async fn admit_resources(&self) -> std::result::Result<PodAlloc, AdmitError> {
+    async fn admit_devices(&self) -> std::result::Result<PodAlloc, AdmitError> {
         let Some(dm) = &self.sh.devices else {
             return self.admit_fit_and_apparmor().await;
         };
@@ -7657,7 +7720,7 @@ impl<E: KubeletEnv> Worker<E> {
             mounts,
             devices: all_devices,
             security: self.build_container_security(c, image, sources)?,
-            resources: container_resource_limits(c, pod.spec.resources.as_deref())?,
+            resources: self.container_limits(c, pod)?,
             log_path: log_path(&self.sh.config.log_root, pod, &c.name, attempt),
             stdin: c.stdin,
             stdin_once: c.stdin_once,
@@ -7665,6 +7728,12 @@ impl<E: KubeletEnv> Worker<E> {
             pid_target: self.st.pid_targets.get(&c.name).cloned(),
             pod_namespaces: Some(pod_namespace_modes(pod)),
             stop_signal: resolve_stop_signal(c, image),
+            single_process_oom_kill: self.sh.config.single_process_oom_kill,
+            cpuset_cpus: self
+                .sh
+                .cpus
+                .as_ref()
+                .map_or_else(String::new, |m| m.cpus_of(&self.uid, &c.name).to_string()),
             oom_score_adj: Some(container_oom_score_adj(
                 pod,
                 c,
@@ -8400,6 +8469,9 @@ impl<E: KubeletEnv> Worker<E> {
             // on a second recovery without a persistent journal.
             inc = Incarnations::default();
         }
+        if self.static_init_unlisted(groups, c) {
+            inc = Incarnations::default();
+        }
         let (last_state_carried, quiet_previous) = self.prior_termination(&mut inc, c);
         let current_carried = None;
         let running = inc.current.as_ref().filter(|x| x.is_running());
@@ -8862,6 +8934,73 @@ impl<E: KubeletEnv> Worker<E> {
             .map(|(_, status)| status)
     }
 
+    /// Whether `c` is a regular init container of a static pod that the
+    /// runtime no longer lists although it lists an app container. Its
+    /// status is then the one this kubelet process already reported, or
+    /// upstream's inferred completion; the journal only decides that it is
+    /// not run again.
+    fn static_init_unlisted(
+        &self,
+        groups: &HashMap<String, Incarnations>,
+        c: &v1::Container,
+    ) -> bool {
+        !is_sidecar(c)
+            && !groups.contains_key(&c.name)
+            && find_spec(&self.pod, &c.name).is_some_and(|(_, init)| init)
+            && self.sh.mirrors.is_static_uid(&self.uid)
+            && app_containers(&self.pod)
+                .iter()
+                .any(|a| groups.contains_key(&a.name))
+            && self.st.journal.get(&c.name).is_none_or(|e| {
+                e.current.phase == Phase::Exited
+                    && !e.decided
+                    && e.info(&self.uid).exit.is_some_and(|x| x.code == 0)
+            })
+    }
+
+    /// Records the init containers of a static pod the runtime listed.
+    fn note_listed_inits(&mut self, groups: &HashMap<String, Incarnations>) {
+        if !self.sh.mirrors.is_static_uid(&self.uid) {
+            return;
+        }
+        for c in &self.pod.spec.init_containers {
+            if groups.contains_key(&c.name) && !self.st.listed_inits.contains(&c.name) {
+                self.st.listed_inits.insert(c.name.clone());
+            }
+        }
+    }
+
+    /// `prev` without the init containers of a static pod that were gone
+    /// from the runtime before this kubelet process first listed it; `None`:
+    /// there are none. Upstream starts from the manifest's empty status
+    /// after a restart, so it never repeats what the mirror pod says about a
+    /// container it cannot see. The rest of the mirror's status is kept
+    /// (readiness and restart counts must not flip).
+    fn without_unseen_inits(
+        &self,
+        prev: &v1::PodStatus,
+        groups: &HashMap<String, Incarnations>,
+    ) -> Option<Arc<v1::PodStatus>> {
+        let unseen: Vec<&str> = self
+            .pod
+            .spec
+            .init_containers
+            .iter()
+            .filter(|c| {
+                !self.st.listed_inits.contains(&c.name) && self.static_init_unlisted(groups, c)
+            })
+            .map(|c| c.name.as_str())
+            .collect();
+        if unseen.is_empty() {
+            return None;
+        }
+        let mut status = prev.clone();
+        status
+            .init_container_statuses
+            .retain(|s| !unseen.contains(&s.name.as_str()));
+        Some(Arc::new(status))
+    }
+
     /// F-330 r3 (R2-4): the sandbox readiness and pod IPs a status reports.
     /// Once this worker set the sandbox up, its own record. Before that (a
     /// kubelet restart, or setup still blocked), a read-only observation of
@@ -8935,7 +9074,11 @@ impl<E: KubeletEnv> Worker<E> {
             self.capture_evidence(groups);
         }
         let pod = Arc::clone(&self.pod);
+        self.note_listed_inits(groups);
         let eff_status = self.effective_status();
+        let eff_status = self
+            .without_unseen_inits(eff_status.as_deref().unwrap_or(&pod.status), groups)
+            .or(eff_status);
         let prev_status = eff_status.as_deref().unwrap_or(&pod.status);
         let (sandbox_ready, pod_ips) = self.status_network(prev_status, terminating).await;
         let mut input = PodStatusInput {
@@ -8946,6 +9089,10 @@ impl<E: KubeletEnv> Worker<E> {
             start_time: self.st.start_time,
             terminating,
             failed: self.st.failed.clone(),
+            reinitializing: !terminating
+                && !self.st.initialized
+                && observed_init_progress(&pod, groups) < pod.spec.init_containers.len()
+                && self.st.init_progress < pod.spec.init_containers.len(),
             ..PodStatusInput::default()
         };
         for c in &pod.spec.init_containers {
@@ -9167,6 +9314,8 @@ impl<E: KubeletEnv> Worker<E> {
                 if let Some(d) = &sh.devices {
                     d.deactivate(&uid);
                 }
+                // A failed write is retried by the final release.
+                let _retried = sh.release_cpus(&uid);
                 // Only clear the restart deferral once stopped devices are free.
                 sh.alloc.deactivate(&uid);
             })
@@ -10478,6 +10627,7 @@ fn sandbox_config(uid: &str, pod: &v1::Pod, runtime_handler: String) -> SandboxC
         pod_uid: uid.to_owned(),
         name: pod.metadata.name.clone(),
         namespace: pod.metadata.namespace.clone(),
+        labels: pod.metadata.labels.clone().unwrap_or_default(),
         hostname: pod_hostname(pod),
         host_network: pod.spec.host_network,
         share_pid: pod.spec.share_process_namespace.unwrap_or(false),

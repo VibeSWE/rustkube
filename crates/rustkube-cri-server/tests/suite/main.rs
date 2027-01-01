@@ -12,6 +12,7 @@
 
 #![allow(clippy::too_many_lines)]
 
+mod isolated;
 mod list_streaming;
 mod uds_dst;
 
@@ -65,6 +66,11 @@ async fn cri_readonly_server_interop_and_security_invariants() {
         pod_uid: "pod-uid-123".to_owned(),
         name: "web-0".to_owned(),
         namespace: "default".to_owned(),
+        labels: [
+            ("test".to_owned(), "lifecycle".to_owned()),
+            ("io.kubernetes.pod.uid".to_owned(), "wrong".to_owned()),
+        ]
+        .into(),
         ..SandboxConfig::default()
     };
     rt.create_sandbox(&sb_cfg).await.expect("create sandbox");
@@ -108,12 +114,36 @@ async fn cri_readonly_server_interop_and_security_invariants() {
     let conds = status.status.expect("RuntimeStatus").conditions;
     assert!(conds.iter().any(|c| c.r#type == "RuntimeReady" && c.status));
 
+    // The socket stays up while the runtime is down: a new client must see
+    // that in `Version`, `Status` reports it.
+    rt.set_healthy(false);
+    let down = client.version().await.expect_err("runtime down");
+    assert!(down.to_string().contains("not running"), "{down}");
+    let status = client.status(false).await.expect("Status RPC");
+    let conds = status.status.expect("RuntimeStatus").conditions;
+    assert!(
+        conds
+            .iter()
+            .any(|c| c.r#type == "RuntimeReady" && !c.status)
+    );
+    rt.set_healthy(true);
+    client.version().await.expect("runtime back");
+
     let pods = client
         .list_pod_sandbox(None)
         .await
         .expect("ListPodSandbox RPC");
     assert_eq!(pods.len(), 1);
     assert_eq!(pods[0].id, "pod-uid-123");
+    assert_eq!(pods[0].labels["io.kubernetes.pod.uid"], "pod-uid-123");
+    let selected = client
+        .list_pod_sandbox(Some(cri::PodSandboxFilter {
+            label_selector: [("test".to_owned(), "lifecycle".to_owned())].into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("sandbox label selector");
+    assert_eq!(selected, pods);
     assert_eq!(pods[0].metadata.as_ref().expect("meta").name, "web-0");
 
     let sb_status = client
@@ -280,6 +310,12 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
             attempt: 0,
         }),
         hostname: "demo-pod".to_owned(),
+        labels: [
+            ("app".to_owned(), "demo".to_owned()),
+            // Never in place of the sandbox's own identity.
+            ("io.kubernetes.pod.uid".to_owned(), "forged".to_owned()),
+        ]
+        .into(),
         ..cri::PodSandboxConfig::default()
     };
     let sb_id = client
@@ -287,6 +323,19 @@ async fn cri_rw_lifecycle_hardening_and_exec_sync_gates() {
         .await
         .expect("RunPodSandbox RPC");
     assert_eq!(sb_id, "rw-pod-uid-1");
+    for (key, value, hits) in [
+        ("app", "demo", 1),
+        ("app", "other", 0),
+        ("io.kubernetes.pod.uid", "rw-pod-uid-1", 1),
+        ("io.kubernetes.pod.uid", "forged", 0),
+    ] {
+        let filter = cri::PodSandboxFilter {
+            label_selector: [(key.to_owned(), value.to_owned())].into(),
+            ..cri::PodSandboxFilter::default()
+        };
+        let found = client.list_pod_sandbox(Some(filter)).await.expect("list");
+        assert_eq!(found.len(), hits, "{key}={value}");
+    }
 
     // 4. Hardening: refuse privileged sandbox, hostNetwork, hostPID, hostIPC.
     let mut priv_sb = sb_cfg.clone();

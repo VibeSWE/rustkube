@@ -14,6 +14,7 @@
 mod apparmor_adopt;
 mod async_responsiveness;
 mod harness;
+mod isolated_cases;
 mod kill_grace;
 mod kill_together;
 

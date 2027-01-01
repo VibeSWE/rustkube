@@ -14,10 +14,12 @@ publish.workspace = true
 bytes.workspace = true
 rk-csi-node.workspace = true
 rk-kubelet.workspace = true
+rk-kubelet-streaming.workspace = true
 rustix = { workspace = true, features = ["fs", "process", "std"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
+rk-api-core.workspace = true
 rustkube-cri-client.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread", "sync", "time"] }

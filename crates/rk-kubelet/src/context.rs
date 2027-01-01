@@ -144,6 +144,21 @@ impl PodRegistry {
         self.changed.notify_waiters();
     }
 
+    /// Reports a change the stages do not show (a worker's update was marked
+    /// `removed`) to [`Self::read_then_wait_change`].
+    pub(crate) fn touch(&self) {
+        self.changed.notify_waiters();
+    }
+
+    /// Runs `read`, then waits for the first change after it started.
+    pub(crate) async fn read_then_wait_change(&self, read: impl FnOnce()) {
+        let notified = self.changed.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        read();
+        notified.await;
+    }
+
     /// Removes a worker.
     pub fn remove(&self, uid: &str) {
         self.inner
@@ -571,6 +586,8 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) alloc: crate::allocation::AllocationManager,
     /// Device-plugin allocations (`None` without device plugins).
     pub(crate) devices: Option<crate::devices::DeviceManager>,
+    /// Static CPU manager (`None` under the `none` policy).
+    pub(crate) cpus: Option<crate::cpu_manager::CpuManager>,
     /// DRA kubelet claim manager (`None` without DRA plugins).
     pub(crate) dra: Option<crate::dra::DraManager>,
     /// The device-plugin service, run while the runtime can create device
@@ -662,12 +679,19 @@ impl<E: KubeletEnv> Shared<E> {
             .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
     }
 
-    /// Forgets `uid`'s device allocations (`true` when there are none left
-    /// to forget or the checkpoint write succeeded).
+    /// Forgets `uid`'s device and exclusive CPU allocations (`true` when
+    /// there are none left to forget or the checkpoint writes succeeded).
     pub(crate) fn release_devices(&self, uid: &str) -> bool {
-        self.devices
-            .as_ref()
-            .is_none_or(|d| d.remove_pod(uid).is_ok())
+        self.release_cpus(uid)
+            && self
+                .devices
+                .as_ref()
+                .is_none_or(|d| d.remove_pod(uid).is_ok())
+    }
+
+    /// Gives back `uid`'s exclusive CPUs once its containers are gone.
+    pub(crate) fn release_cpus(&self, uid: &str) -> bool {
+        self.cpus.as_ref().is_none_or(|c| c.release(uid))
     }
 
     /// Pod UIDs holding checkpointed device-plugin allocations or DRA claim

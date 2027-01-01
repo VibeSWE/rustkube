@@ -139,6 +139,14 @@ async fn registers_node_with_capacity_labels_conditions_and_taints() {
     );
     assert!(n.status.addresses.iter().any(|a| a.type_ == "Hostname"));
     assert_eq!(n.status.node_info.kubelet_version, "v1.38.0-rustkube");
+    assert_eq!(
+        n.status.node_info.running_in_user_namespace,
+        rk_kubelet::host_probe::running_in_user_namespace()
+    );
+    assert_eq!(
+        n.status.node_info.running_in_user_namespace.is_some(),
+        cfg!(target_os = "linux")
+    );
     #[cfg(target_os = "linux")]
     {
         assert!(

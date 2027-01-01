@@ -6295,6 +6295,162 @@ mod preemption_dra_integration {
         assert_eq!(req.victims[0].name, "victim");
     }
 
+    const FAKE_CPU: &str = "example.com/fakecpu";
+
+    /// The API server and the preemption / bind tasks of a [`SchedulerCore`]:
+    /// every outcome succeeds at once and comes back as a Pod watch event.
+    struct PreemptionWorld {
+        core: SchedulerCore<Arc<FakeClock>>,
+        clock: Arc<FakeClock>,
+        pods: BTreeMap<String, Pod>,
+    }
+
+    impl PreemptionWorld {
+        fn add(&mut self, mut p: Pod, priority: i32) {
+            p.spec.priority = Some(priority);
+            let one = qmap(&[(FAKE_CPU, "1")]);
+            let c = p.spec.containers.as_mut().unwrap().first_mut().unwrap();
+            c.resources.requests = Some(one.clone());
+            c.resources.limits = Some(one);
+            self.core.on_pod_event(&added(PodObject(p.clone())));
+            self.pods.insert(p.metadata.name.clone(), p);
+        }
+
+        fn update(&mut self, name: &str, change: impl FnOnce(&mut Pod)) -> u64 {
+            let p = self.pods.get_mut(name).unwrap();
+            let old = Arc::new(PodObject(p.clone()));
+            change(p);
+            p.metadata.resource_version = next_rv();
+            let new = Arc::new(PodObject(p.clone()));
+            let rv = p.metadata.resource_version.parse().unwrap();
+            self.core
+                .on_pod_event(&InformerEvent::Modified { old, new });
+            rv
+        }
+
+        fn remove(&mut self, name: &str) {
+            let p = self.pods.remove(name).unwrap();
+            self.core.on_pod_event(&deleted(PodObject(bump(p))));
+        }
+
+        /// Runs cycles until every pod is bound or parked, over enough
+        /// rounds for backoff to end.
+        fn settle(&mut self) {
+            for _ in 0..8 {
+                self.clock.advance(Duration::from_secs(60));
+                while let Some(outcome) = self.core.schedule_one() {
+                    self.apply(outcome);
+                }
+            }
+        }
+
+        fn apply(&mut self, outcome: CycleOutcome) {
+            match outcome {
+                CycleOutcome::Bind(b) => {
+                    let name = b.pod.0.metadata.name.clone();
+                    self.update(&name, |p| p.spec.node_name.clone_from(&b.node));
+                    self.core
+                        .on_bind_result(&b.key, &b.uid, b.attempt, BindOutcome::Bound);
+                }
+                CycleOutcome::Preempt(r) => {
+                    for v in &r.victims {
+                        self.update(&v.name, |p| {
+                            p.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1));
+                            p.status.conditions.push(PodCondition {
+                                type_: "DisruptionTarget".to_owned(),
+                                status: "True".to_owned(),
+                                reason: rk_scheduler::REASON_PREEMPTION_BY_SCHEDULER.to_owned(),
+                                ..PodCondition::default()
+                            });
+                        });
+                    }
+                    for n in &r.clear_nominees {
+                        self.update(&n.name, |p| p.status.nominated_node_name.clear());
+                    }
+                    let name = r.pod.0.metadata.name.clone();
+                    let rv = self.update(&name, |p| {
+                        p.status.nominated_node_name.clone_from(&r.nominated_node);
+                    });
+                    self.core.on_preemption_done(
+                        &r.key,
+                        &r.uid,
+                        r.attempt_id,
+                        &r.nominated_node,
+                        &rk_scheduler::PreemptionResult::Nominated { ack_rv: Some(rv) },
+                    );
+                }
+                CycleOutcome::Unschedulable(r) if r.clear_nominated_node => {
+                    let name = r.pod.0.metadata.name.clone();
+                    self.update(&name, |p| p.status.nominated_node_name.clear());
+                }
+                CycleOutcome::Unschedulable(_) | CycleOutcome::Skipped(_) => {}
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
+
+        fn count(&self, prefix: &str, is: impl Fn(&Pod) -> bool) -> usize {
+            self.pods
+                .values()
+                .filter(|p| p.metadata.name.starts_with(prefix) && is(p))
+                .count()
+        }
+    }
+
+    /// Upstream e2e "validates various priority Pods preempt expectedly with
+    /// the async preemption": medium pods preempt every low one, which then
+    /// takes its time to stop. High pods created meanwhile find nothing left
+    /// to evict, must still be nominated, and win the room from the medium
+    /// pods that were nominated first.
+    #[test]
+    fn preemption_high_pods_overtake_nominated_medium_ones_while_victims_terminate() {
+        const NODES: usize = 2;
+        let clock = FakeClock::new();
+        let mut w = PreemptionWorld {
+            core: SchedulerCore::new(&opts_preempt_dra(), Arc::clone(&clock)),
+            clock,
+            pods: BTreeMap::new(),
+        };
+        for n in 0..NODES {
+            let mut node = node(&format!("n{n}"), "64", "64Gi");
+            node.status
+                .allocatable
+                .get_or_insert_with(Default::default)
+                .insert(FAKE_CPU.to_owned(), q("10"));
+            w.core.on_node_event(&added(NodeObject(node)));
+            for j in 0..10 {
+                let low = pod("ns", &format!("low-{n}-{j}"), "1", "1Gi");
+                w.add(on_node(low, &format!("n{n}")), 1);
+            }
+        }
+        for j in 0..10 * NODES {
+            w.add(pod("ns", &format!("medium-{j:02}"), "1", "1Gi"), 100);
+        }
+        w.settle();
+        let terminating = |p: &Pod| p.metadata.deletion_timestamp.is_some();
+        assert_eq!(w.count("low", terminating), 10 * NODES, "all preempted");
+
+        for j in 0..5 * NODES {
+            w.add(pod("ns", &format!("high-{j:02}"), "1", "1Gi"), 1000);
+        }
+        w.settle();
+        assert_eq!(
+            w.count("high", |p| !p.status.nominated_node_name.is_empty()),
+            5 * NODES,
+            "every high pod is nominated although no victim is left to evict"
+        );
+        let bound = |p: &Pod| !p.spec.node_name.is_empty();
+        assert_eq!(w.count("high", bound) + w.count("medium", bound), 0);
+
+        for n in 0..NODES {
+            for j in 0..10 {
+                w.remove(&format!("low-{n}-{j}"));
+            }
+        }
+        w.settle();
+        assert_eq!(w.count("high", bound), 5 * NODES);
+        assert_eq!(w.count("medium", bound), 5 * NODES, "only the room left");
+    }
+
     fn mk_taint_rule(
         name: &str,
         pool: &str,

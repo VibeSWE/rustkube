@@ -10,8 +10,9 @@
 # --nodes: the control plane + N-1 workers (default 2), all of them schedulable.
 # --ssh: run an SSH server (and sudo) on every node and give e2e.test a key with --provider=local, for the specs that
 # stop a node's kubelet and the ones that compare a node's journal.
-# --features: what the features tier needs and a plain kind cluster lacks: resource.k8s.io/v1beta2 and the kubelet's
-# log queries (as in upstream's own test/e2e/dra/kind.yaml), and cloud-provider-kind for LoadBalancer Services.
+# --features: implies --ssh for the sinceTime journal comparison. Enable kubelet log queries, the v1.38
+# optional DRA v1beta2 API (removed in v1.39), cloud-provider-kind for LoadBalancer Services, and the
+# --terminated-pod-gc-threshold=100 that the PodGarbageCollector spec expects.
 # --setup-cmd runs once the cluster is Ready (bash -c, KUBECONFIG + kubectl on PATH), e.g. a driver
 # install; --e2e-arg appends one e2e.test flag (repeatable), e.g. --storage.testdriver=<file>.
 # Needs docker and sudo-less access to it (GitHub-hosted ubuntu runners). Pinned, sha256-verified
@@ -35,7 +36,7 @@ while [ $# -gt 0 ]; do
     --timeout-min) TM=$2; shift 2 ;;
     --nodes) NODES=$2; shift 2 ;;
     --ssh) SSH=1; shift ;;
-    --features) FEATURES=1; shift ;;
+    --features) FEATURES=1; SSH=1; shift ;;
     --setup-cmd) SETUP_CMD=$2; shift 2 ;;
     --e2e-arg) E2E_EXTRA+=("$2"); shift 2 ;;
     -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -112,6 +113,12 @@ kubeadmConfigPatches:
   apiVersion: kubelet.config.k8s.io/v1beta1
   enableSystemLogHandler: true
   enableSystemLogQuery: true
+- |
+  kind: ClusterConfiguration
+  controllerManager:
+    extraArgs:
+      - name: terminated-pod-gc-threshold
+        value: "100"
 EOF
 fi
 # A node container has only the device nodes the host had when it started, and the nodes share the host's loop
@@ -125,8 +132,17 @@ kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kube
 k() { kubectl --kubeconfig "$KC" "$@"; }
 k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
 k wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
+if [[ ${RK_EMULATE_LOCAL_SSD:-0} == 1 ]] && grep -qF gce-localssd-scsi-fs "${FOCUS_FILE%.focus}.txt"; then
+  nodes=$(kind get nodes --name "$NAME")
+  [[ $(wc -w <<< "$nodes") == "$NODES" ]] || exit 4
+  for n in $nodes; do
+    docker exec -i "$n" bash -s -- --disposable-node < "$(dirname "$0")/guest-local-volume.sh" || exit 4
+  done
+fi
 CPK_PID=""
 if [ "$FEATURES" = 1 ]; then
+  kcm=$(k -n kube-system get pods -l component=kube-controller-manager -o jsonpath='{.items[*].spec.containers[*].command}')
+  [[ "$kcm" == *--terminated-pod-gc-threshold=100* ]] || { echo "kube-controller-manager lacks the pod GC threshold"; exit 4; }
   say "cloud-provider-kind $CPK_VER"
   # The control plane runs test pods here, so it must be a load balancer target too, as the RustKube server node is.
   k label nodes --all node.kubernetes.io/exclude-from-external-load-balancers- >/dev/null

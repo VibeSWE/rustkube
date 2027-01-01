@@ -29,6 +29,8 @@ pub struct CriReadOnlyHandler<R, I> {
     runtime_version: String,
     image_fs_root: Option<PathBuf>,
     pub(crate) access_mode: AccessMode,
+    pub(crate) pods: Option<rk_kubelet::KubeletPodLookup>,
+    pub(crate) metrics: Option<crate::MetricsSource>,
 }
 
 impl<R, I> CriReadOnlyHandler<R, I> {
@@ -68,6 +70,8 @@ impl<R, I> CriReadOnlyHandler<R, I> {
             runtime_version,
             image_fs_root,
             access_mode,
+            pods: None,
+            metrics: None,
         }
     }
 }
@@ -99,8 +103,24 @@ fn now_unix_nanos() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
 }
 
-fn sandbox_labels(sb: &SandboxInfo) -> BTreeMap<String, String> {
-    let mut labels = BTreeMap::new();
+fn sandbox_labels(
+    sb: &SandboxInfo,
+    recorded: Option<BTreeMap<String, String>>,
+    pods: Option<&rk_kubelet::KubeletPodLookup>,
+) -> BTreeMap<String, String> {
+    // Creation-time labels, as CRI defines them. The live pod only stands in
+    // for a sandbox created before labels were recorded.
+    let mut labels = recorded
+        .or_else(|| {
+            let lookup = pods?;
+            let (pod, _) = lookup.pod_and_status(&sb.namespace, &sb.name)?;
+            if lookup.runtime_uid(&pod.0.metadata.uid) != sb.pod_uid {
+                return None;
+            }
+            pod.0.metadata.labels.clone()
+        })
+        .unwrap_or_default();
+    // The runtime's identity always wins over user-provided labels.
     labels.insert(LABEL_POD_NAME.to_owned(), sb.name.clone());
     labels.insert(LABEL_POD_NAMESPACE.to_owned(), sb.namespace.clone());
     labels.insert(LABEL_POD_UID.to_owned(), sb.pod_uid.clone());
@@ -117,7 +137,27 @@ pub(crate) fn map_rt_err(op: &str, e: &rk_kubelet::Error) -> Status {
     Status::new(Code::Internal, format!("{op}: {e}"))
 }
 
-fn sandbox_to_proto(sb: &SandboxInfo) -> proto::PodSandbox {
+fn image_to_proto(image: String, image_id: String, username: String) -> proto::Image {
+    proto::Image {
+        id: image_id.clone(),
+        repo_tags: vec![image.clone()],
+        repo_digests: if image_id.contains('@') {
+            vec![image_id.clone()]
+        } else {
+            Vec::new()
+        },
+        size: 0,
+        username,
+        spec: Some(proto::ImageSpec {
+            image,
+            image_ref: image_id,
+            ..proto::ImageSpec::default()
+        }),
+        pinned: false,
+    }
+}
+
+fn sandbox_to_proto(sb: &SandboxInfo, labels: BTreeMap<String, String>) -> proto::PodSandbox {
     proto::PodSandbox {
         id: sb.pod_uid.clone(),
         metadata: Some(proto::PodSandboxMetadata {
@@ -128,7 +168,7 @@ fn sandbox_to_proto(sb: &SandboxInfo) -> proto::PodSandbox {
         }),
         state: to_cri_sandbox_state(sb.ready),
         created_at: ns_to_i64(sb.created_ns),
-        labels: sandbox_labels(sb),
+        labels,
         annotations: BTreeMap::new(),
         runtime_handler: sb.runtime_handler.clone().unwrap_or_default(),
     }
@@ -203,7 +243,10 @@ fn container_stats_to_proto(lc: &LabelledContainer) -> proto::ContainerStats {
     }
 }
 
-fn sandbox_stats_to_proto(sb: &SandboxInfo) -> proto::PodSandboxStats {
+fn sandbox_stats_to_proto(
+    sb: &SandboxInfo,
+    labels: BTreeMap<String, String>,
+) -> proto::PodSandboxStats {
     proto::PodSandboxStats {
         attributes: Some(proto::PodSandboxAttributes {
             id: sb.pod_uid.clone(),
@@ -213,13 +256,42 @@ fn sandbox_stats_to_proto(sb: &SandboxInfo) -> proto::PodSandboxStats {
                 namespace: sb.namespace.clone(),
                 attempt: 0,
             }),
-            labels: sandbox_labels(sb),
+            labels,
             annotations: BTreeMap::new(),
         }),
     }
 }
 
 impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
+    async fn labels_of(&self, sb: &SandboxInfo) -> BTreeMap<String, String> {
+        let recorded = self.runtime.sandbox_labels(&sb.pod_uid).await;
+        sandbox_labels(sb, recorded, self.pods.as_ref())
+    }
+
+    /// Sandboxes passing `keep` and the label selector, with their labels.
+    async fn select_sandboxes(
+        &self,
+        keep: impl Fn(&SandboxInfo) -> bool,
+        selector: &BTreeMap<String, String>,
+    ) -> Result<Vec<(SandboxInfo, BTreeMap<String, String>)>, Status> {
+        let mut out = Vec::new();
+        for sb in self
+            .runtime
+            .list_sandboxes()
+            .await
+            .map_err(|e| map_rt_err("list_sandboxes", &e))?
+        {
+            if !keep(&sb) {
+                continue;
+            }
+            let labels = self.labels_of(&sb).await;
+            if labels_match(&labels, selector) {
+                out.push((sb, labels));
+            }
+        }
+        Ok(out)
+    }
+
     /// The socket's access policy for `method`, unary or streaming.
     fn check_access(&self, method: &str) -> Result<(), Status> {
         match classify_method(self.access_mode, method) {
@@ -237,8 +309,17 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         }
     }
 
+    /// `Unavailable` while the runtime is down: clients validate a new
+    /// connection with this call (cri-client `NewRemoteRuntimeService`), and
+    /// this socket outlives the runtime behind it.
     async fn handle_version(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
         let _req: proto::VersionRequest = decode_request(&raw)?;
+        if !self.runtime.runtime_ready().await {
+            return Err(Status::new(
+                Code::Unavailable,
+                "the container runtime is not running".to_owned(),
+            ));
+        }
         let resp = proto::VersionResponse {
             version: "0.1.0".to_owned(),
             runtime_name: self.runtime_name.clone(),
@@ -282,28 +363,20 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         raw: &[u8],
     ) -> Result<Vec<proto::PodSandbox>, Status> {
         let req: proto::ListPodSandboxRequest = decode_request(raw)?;
-        let sandboxes = self
-            .runtime
-            .list_sandboxes()
-            .await
-            .map_err(|e| map_rt_err("list_sandboxes", &e))?;
-        Ok(sandboxes
-            .iter()
-            .filter(|sb| {
-                let Some(f) = &req.filter else {
-                    return true;
-                };
-                if !f.id.is_empty() && sb.pod_uid != f.id {
-                    return false;
-                }
-                if let Some(sv) = &f.state {
-                    if to_cri_sandbox_state(sb.ready) != sv.state {
-                        return false;
-                    }
-                }
-                f.label_selector.is_empty() || labels_match(&sandbox_labels(sb), &f.label_selector)
-            })
-            .map(sandbox_to_proto)
+        let f = req.filter.unwrap_or_default();
+        Ok(self
+            .select_sandboxes(
+                |sb| {
+                    (f.id.is_empty() || sb.pod_uid == f.id)
+                        && f.state
+                            .as_ref()
+                            .is_none_or(|sv| to_cri_sandbox_state(sb.ready) == sv.state)
+                },
+                &f.label_selector,
+            )
+            .await?
+            .into_iter()
+            .map(|(sb, labels)| sandbox_to_proto(&sb, labels))
             .collect())
     }
 
@@ -357,7 +430,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             state: to_cri_sandbox_state(sb.ready),
             created_at: ns_to_i64(sb.created_ns),
             network,
-            labels: sandbox_labels(&sb),
+            labels: self.labels_of(&sb).await,
             annotations: BTreeMap::new(),
             runtime_handler: sb.runtime_handler.unwrap_or_default(),
         };
@@ -477,7 +550,7 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             ));
         };
         Ok(proto::PodSandboxStatsResponse {
-            stats: Some(sandbox_stats_to_proto(&sb)),
+            stats: Some(sandbox_stats_to_proto(&sb, self.labels_of(&sb).await)),
         }
         .encode_to_vec())
     }
@@ -487,23 +560,15 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         raw: &[u8],
     ) -> Result<Vec<proto::PodSandboxStats>, Status> {
         let req: proto::ListPodSandboxStatsRequest = decode_request(raw)?;
-        let sandboxes = self
-            .runtime
-            .list_sandboxes()
-            .await
-            .map_err(|e| map_rt_err("list_sandboxes", &e))?;
-        Ok(sandboxes
-            .iter()
-            .filter(|sb| {
-                let Some(f) = &req.filter else {
-                    return true;
-                };
-                if !f.id.is_empty() && sb.pod_uid != f.id {
-                    return false;
-                }
-                f.label_selector.is_empty() || labels_match(&sandbox_labels(sb), &f.label_selector)
-            })
-            .map(sandbox_stats_to_proto)
+        let f = req.filter.unwrap_or_default();
+        Ok(self
+            .select_sandboxes(
+                |sb| f.id.is_empty() || sb.pod_uid == f.id,
+                &f.label_selector,
+            )
+            .await?
+            .into_iter()
+            .map(|(sb, labels)| sandbox_stats_to_proto(&sb, labels))
             .collect())
     }
 
@@ -513,28 +578,12 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
         if image_name.is_empty() {
             return Err(Status::new(Code::InvalidArgument, "image is required"));
         }
-        let found = self
+        let image = self
             .images
             .image_status(image_name)
             .await
-            .map_err(|e| map_rt_err("image_status", &e))?;
-        let image = found.map(|img| proto::Image {
-            id: img.image_id.clone(),
-            repo_tags: vec![img.image.clone()],
-            repo_digests: if img.image_id.contains('@') {
-                vec![img.image_id.clone()]
-            } else {
-                Vec::new()
-            },
-            size: 0,
-            username: img.user,
-            spec: Some(proto::ImageSpec {
-                image: img.image,
-                image_ref: img.image_id,
-                ..proto::ImageSpec::default()
-            }),
-            pinned: false,
-        });
+            .map_err(|e| map_rt_err("image_status", &e))?
+            .map(|img| image_to_proto(img.image, img.image_id, img.user));
         Ok(proto::ImageStatusResponse {
             image,
             info: BTreeMap::new(),
@@ -544,40 +593,29 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
 
     pub(crate) async fn image_items(&self, raw: &[u8]) -> Result<Vec<proto::Image>, Status> {
         let req: proto::ListImagesRequest = decode_request(raw)?;
-        let mut images = Vec::new();
-        if let Some(name) = req
+        let name = req
             .filter
-            .as_ref()
-            .and_then(|f| f.image.as_ref())
-            .map(|s| s.image.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            if let Some(img) = self
+            .and_then(|f| f.image)
+            .map(|s| s.image)
+            .unwrap_or_default();
+        if name.is_empty() {
+            return Ok(self
                 .images
-                .image_status(name)
+                .list_images()
                 .await
-                .map_err(|e| map_rt_err("image_status", &e))?
-            {
-                images.push(proto::Image {
-                    id: img.image_id.clone(),
-                    repo_tags: vec![img.image.clone()],
-                    repo_digests: if img.image_id.contains('@') {
-                        vec![img.image_id.clone()]
-                    } else {
-                        Vec::new()
-                    },
-                    size: 0,
-                    username: img.user,
-                    spec: Some(proto::ImageSpec {
-                        image: img.image,
-                        image_ref: img.image_id,
-                        ..proto::ImageSpec::default()
-                    }),
-                    pinned: false,
-                });
-            }
+                .map_err(|e| map_rt_err("list_images", &e))?
+                .into_iter()
+                .map(|img| image_to_proto(img.image, img.image_id, String::new()))
+                .collect());
         }
-        Ok(images)
+        Ok(self
+            .images
+            .image_status(&name)
+            .await
+            .map_err(|e| map_rt_err("image_status", &e))?
+            .map(|img| image_to_proto(img.image, img.image_id, img.user))
+            .into_iter()
+            .collect())
     }
 
     async fn handle_image_fs_info(&self, raw: Bytes) -> Result<Vec<u8>, Status> {
@@ -602,6 +640,40 @@ impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
             }
         }
         Ok(proto::ImageFsInfoResponse { image_filesystems }.encode_to_vec())
+    }
+}
+
+impl<R: PodRuntime, I: ImageService> CriReadOnlyHandler<R, I> {
+    /// The methods that change something, already admitted by
+    /// [`Self::check_access`].
+    async fn call_write(&self, method: &str, request: Bytes) -> Result<Vec<u8>, Status> {
+        match method {
+            "/runtime.v1.RuntimeService/RunPodSandbox" => {
+                self.handle_run_pod_sandbox(request).await
+            }
+            "/runtime.v1.RuntimeService/StopPodSandbox" => {
+                self.handle_stop_pod_sandbox(request).await
+            }
+            "/runtime.v1.RuntimeService/RemovePodSandbox" => {
+                self.handle_remove_pod_sandbox(request).await
+            }
+            "/runtime.v1.RuntimeService/CreateContainer" => {
+                self.handle_create_container(request).await
+            }
+            "/runtime.v1.RuntimeService/StartContainer" => {
+                self.handle_start_container(request).await
+            }
+            "/runtime.v1.RuntimeService/StopContainer" => self.handle_stop_container(request).await,
+            "/runtime.v1.RuntimeService/RemoveContainer" => {
+                self.handle_remove_container(request).await
+            }
+            "/runtime.v1.ImageService/PullImage" => self.handle_pull_image(request).await,
+            "/runtime.v1.RuntimeService/ExecSync" => self.handle_exec_sync(request).await,
+            _ => Err(Status::new(
+                Code::Unimplemented,
+                format!("CRI method {method} is not supported"),
+            )),
+        }
     }
 }
 
@@ -639,37 +711,19 @@ impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
                 let stats = self.pod_sandbox_stats_items(&request).await?;
                 Ok(proto::ListPodSandboxStatsResponse { stats }.encode_to_vec())
             }
+            "/runtime.v1.RuntimeService/ListMetricDescriptors" => {
+                self.handle_metric_descriptors(&request)
+            }
+            "/runtime.v1.RuntimeService/ListPodSandboxMetrics" => {
+                self.handle_pod_sandbox_metrics(&request).await
+            }
             "/runtime.v1.ImageService/ImageStatus" => self.handle_image_status(request).await,
             "/runtime.v1.ImageService/ListImages" => {
                 let images = self.image_items(&request).await?;
                 Ok(proto::ListImagesResponse { images }.encode_to_vec())
             }
             "/runtime.v1.ImageService/ImageFsInfo" => self.handle_image_fs_info(request).await,
-            "/runtime.v1.RuntimeService/RunPodSandbox" => {
-                self.handle_run_pod_sandbox(request).await
-            }
-            "/runtime.v1.RuntimeService/StopPodSandbox" => {
-                self.handle_stop_pod_sandbox(request).await
-            }
-            "/runtime.v1.RuntimeService/RemovePodSandbox" => {
-                self.handle_remove_pod_sandbox(request).await
-            }
-            "/runtime.v1.RuntimeService/CreateContainer" => {
-                self.handle_create_container(request).await
-            }
-            "/runtime.v1.RuntimeService/StartContainer" => {
-                self.handle_start_container(request).await
-            }
-            "/runtime.v1.RuntimeService/StopContainer" => self.handle_stop_container(request).await,
-            "/runtime.v1.RuntimeService/RemoveContainer" => {
-                self.handle_remove_container(request).await
-            }
-            "/runtime.v1.ImageService/PullImage" => self.handle_pull_image(request).await,
-            "/runtime.v1.RuntimeService/ExecSync" => self.handle_exec_sync(request).await,
-            _ => Err(Status::new(
-                Code::Unimplemented,
-                format!("CRI method {method} is not supported"),
-            )),
+            _ => self.call_write(method, request).await,
         }
     }
 
@@ -680,5 +734,51 @@ impl<R: PodRuntime, I: ImageService> GrpcHandler for CriReadOnlyHandler<R, I> {
     async fn call_streaming(&self, method: &str, request: Bytes) -> Result<MessageStream, Status> {
         self.check_access(method)?;
         self.stream_list(method, &request).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A sandbox from before labels were recorded takes those of its live
+    /// pod; recorded ones win; the runtime's identity wins over both.
+    #[test]
+    fn live_pod_labels_only_stand_in_for_missing_ones() {
+        let mut pod = rk_api_core::core_v1::Pod::default();
+        pod.metadata.uid = "u1".to_owned();
+        pod.metadata.name = "web".to_owned();
+        pod.metadata.namespace = "ns".to_owned();
+        pod.metadata.labels = Some(
+            [
+                ("from".to_owned(), "api".to_owned()),
+                (LABEL_POD_UID.to_owned(), "wrong".to_owned()),
+            ]
+            .into(),
+        );
+        let pods = rk_kubelet::KubeletPodLookup::from_pods(vec![pod]);
+        let mut sb = SandboxInfo {
+            pod_uid: "u1".to_owned(),
+            name: "web".to_owned(),
+            namespace: "ns".to_owned(),
+            ready: true,
+            created_ns: 0,
+            runtime_handler: None,
+            user_namespace: None,
+            user_ns: None,
+            host_pid: None,
+            host_ipc: None,
+            share_pid: None,
+            host_network: None,
+        };
+        let labels = sandbox_labels(&sb, None, Some(&pods));
+        assert_eq!(labels.get("from").map(String::as_str), Some("api"));
+        assert_eq!(labels.get(LABEL_POD_UID).map(String::as_str), Some("u1"));
+        let recorded = BTreeMap::from([("from".to_owned(), "disk".to_owned())]);
+        let labels = sandbox_labels(&sb, Some(recorded), Some(&pods));
+        assert_eq!(labels.get("from").map(String::as_str), Some("disk"));
+        // Another pod of the same name.
+        "u2".clone_into(&mut sb.pod_uid);
+        assert!(!sandbox_labels(&sb, None, Some(&pods)).contains_key("from"));
     }
 }

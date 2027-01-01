@@ -11,13 +11,14 @@
 //! - `--cri-socket-allow-exec` strictly requires `--cri-socket-rw`.
 //! - Validates absolute Unix socket paths (`<= 107` bytes, no `.`/`..`/NUL).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "cri-server")]
 use std::sync::{Mutex, PoisonError};
 #[cfg(feature = "cri-server")]
 use std::time::Duration;
 
+use rustkube_server_single::node_metrics::UsageMode;
 use rustkube_server_single::{NodeImageService, NodePodRuntime};
 
 use super::{AgentConfig, AgentError};
@@ -159,28 +160,58 @@ impl CriSocketGuard {
         cfg: &AgentConfig,
         runtime: Arc<NodePodRuntime>,
         images: Arc<NodeImageService>,
+        pods: Option<rk_kubelet::KubeletPodLookup>,
     ) -> Result<Self, AgentError> {
-        let Some(socket_path) = &cfg.cri_server.socket_path else {
+        let usage = super::AgentKubelet::usage_mode(cfg);
+        Self::start(
+            &cfg.cri_server,
+            &cfg.data_dir,
+            &usage,
+            runtime,
+            images,
+            pods,
+        )
+    }
+
+    /// [`Self::maybe_start`] for the image store under `data_dir` and the
+    /// container cgroups of `usage`.
+    pub(super) fn start(
+        cfg: &ExposeCriSocketConfig,
+        data_dir: &Path,
+        usage: &UsageMode,
+        runtime: Arc<NodePodRuntime>,
+        images: Arc<NodeImageService>,
+        pods: Option<rk_kubelet::KubeletPodLookup>,
+    ) -> Result<Self, AgentError> {
+        let Some(socket_path) = &cfg.socket_path else {
             return Ok(Self::none());
         };
         #[cfg(feature = "cri-server")]
         {
             let mut srv_cfg = rustkube_cri_server::CriServerConfig::new(socket_path.clone());
+            srv_cfg.pods = pods;
+            let (metered, usage) = (Arc::clone(&runtime), usage.clone());
+            srv_cfg.metrics = Some(rustkube_cri_server::MetricsSource::new(
+                rustkube_server_single::runtime_cadvisor_descriptors(),
+                move || {
+                    let (runtime, usage) = (Arc::clone(&metered), usage.clone());
+                    async move {
+                        rustkube_server_single::runtime_cadvisor_families(&runtime, &usage).await
+                    }
+                },
+            ));
             srv_cfg.socket_mode = cfg
-                .cri_server
                 .socket_mode
                 .unwrap_or(rustkube_cri_server::DEFAULT_SOCKET_MODE);
-            srv_cfg.access_mode = if cfg.cri_server.read_write {
+            srv_cfg.access_mode = if cfg.read_write {
                 rustkube_cri_server::AccessMode::ReadWrite {
-                    allow_exec: cfg.cri_server.allow_exec,
+                    allow_exec: cfg.allow_exec,
                 }
             } else {
                 rustkube_cri_server::AccessMode::ReadOnly
             };
-            srv_cfg
-                .allowed_uids
-                .clone_from(&cfg.cri_server.allowed_uids);
-            srv_cfg.image_fs_root = Some(cfg.data_dir.join("images"));
+            srv_cfg.allowed_uids.clone_from(&cfg.allowed_uids);
+            srv_cfg.image_fs_root = Some(data_dir.join("images"));
             let handle =
                 rustkube_cri_server::serve_cri(&srv_cfg, runtime, images).map_err(|e| {
                     super::agent_err(format!("expose CRI socket {}: {e}", socket_path.display()))
@@ -191,7 +222,7 @@ impl CriSocketGuard {
         }
         #[cfg(not(feature = "cri-server"))]
         {
-            let _ = (socket_path, runtime, images);
+            let _ = (socket_path, data_dir, usage, runtime, images, pods);
             Err(super::agent_err(
                 "--expose-cri-socket requires a build with --features cri-server",
             ))

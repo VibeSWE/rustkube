@@ -185,6 +185,50 @@ class PlanTest(unittest.TestCase):
             self.assertFalse(plan.in_features_tier(n + " [Alpha]"))
             self.assertFalse(plan.in_disruptive_tier(n))
 
+    def test_every_linux_feature_runs_or_says_what_it_lacks(self):
+        outside = [n for n in self.names if plan._base_exclusion(plan.tags(n)) is None
+                   and not any(plan.in_tier(n, t) for t in plan.TIERS)]
+        selinux = [n for n in outside if "[Feature:SELinux]" in n]
+        self.assertEqual(len(selinux), 41)
+        rest = [t[len("Feature:"):] for n in outside if n not in selinux for t in plan.tags(n) if t.startswith("Feature:")]
+        self.assertEqual(len(rest), len(outside) - 41)
+        self.assertEqual(len(rest), 9)
+        self.assertEqual(set(rest), set(plan.FEATURE_DEFERRED))
+        self.assertFalse(set(plan.FEATURE_DEFERRED) & (plan.FEATURE_ALLOW | plan.FEATURE_PROBES))
+        self.assertTrue(all(plan.FEATURE_DEFERRED.values()))
+
+    def test_uncovered_linux_features_are_probed(self):
+        f = [n for n in self.names if plan.in_tier(n, "features")]
+        for feat, count in {"Example": 3, "HostAccess": 1, "RuntimeHandler": 2, "ComprehensiveNamespaceDraining": 1,
+                            "SchedulerAsyncPreemption": 1, "KubeletInUserNamespace": 1, "PodGarbageCollector": 1,
+                            "ExperimentalResourceUsageTracking": 1}.items():
+            self.assertEqual(sum(f"[Feature:{feat}]" in n for n in f), count, feat)
+
+    def test_pod_gc_spec_has_a_cluster_of_its_own(self):
+        gc = next(n for n in self.names if "[Feature:PodGarbageCollector]" in n)
+        self.assertTrue(plan.ALONE_FEATURES <= plan.FEATURE_PROBES)
+        for shards in (1, 6, 10):
+            p = plan.build_plan(self.names, "features", shards)
+            self.assertEqual([s["names"] for s in p["shards"] if gc in s["names"]], [[gc]])
+            self.assertEqual(len(p["shards"]), shards + 1)
+            self.assertEqual(len({s["id"] for s in p["shards"]}), shards + 1)
+            got = sorted(n for s in p["shards"] for n in s["names"])
+            self.assertEqual(got, sorted(n for n in self.names if plan.in_tier(n, "features")))
+        only = plan.build_plan(self.names, "features", 1, only="PodGarbageCollector")
+        self.assertEqual([s["names"] for s in only["shards"]], [[gc]])
+        self.assertEqual(len(plan.build_plan(self.names, "default", 6)["shards"]), 6)
+
+    def test_linux_feature_rechecks_stay_visible(self):
+        features = [name for name in self.names if plan.in_tier(name, "features")]
+        self.assertEqual(sum("with v1beta2 API" in n for n in features), 2)
+        self.assertEqual(sum("Feature:NodeLogQuery" in n and "Windows" not in n for n in features), 6)
+        for part in ("change the type and ports of a UDP service", "load balancer cleanup finalizer",
+                     "only allow access from service loadbalancer source ranges"):
+            self.assertEqual(sum(part in n for n in features), 1)
+        default = [name for name in self.names if plan.in_tier(name, "all")]
+        self.assertEqual(sum("SelfSubjectReview testing SSR in different API groups" in n for n in default), 3)
+        self.assertTrue(any("TCP CLOSE_WAIT timeout" in n for n in default))
+
     def test_zones_tier(self):
         z = {n for n in self.names if plan.in_tier(n, "zones")}
         self.assertLess(z, {n for n in self.names if plan.in_tier(n, "all")})
@@ -324,6 +368,19 @@ def junit(path, cases):
 
 
 class CompareTest(unittest.TestCase):
+    def test_storage_coverage_keeps_both_in_tree_sides(self):
+        spec = "[sig-storage] In-tree Volumes [Driver: iscsi] case"
+        with tempfile.TemporaryDirectory() as d:
+            rows, _, _ = compare.compare([spec], {spec: "skip"}, {})
+            compare.write_storage_coverage(d, rows, {spec: "Requires 3 zones"}, {})
+            with open(os.path.join(d, "storage-coverage.tsv")) as report:
+                _, rk, up = report.read().splitlines()
+            self.assertIn("rustkube\tiscsi\tskip\tmulti-zone topology\tRequires 3 zones", rk)
+            self.assertIn("upstream\tiscsi\tmissing\t\tno matching JUnit result", up)
+            self.assertEqual(compare.prerequisite(spec, "skipping test until flakiness is resolved"),
+                             "upstream-disabled")
+
+
     def test_skip_parity_requires_evidence_and_never_counts_a_pass(self):
         name = "[sig-network] example"
         cases = [(name, "skip")]
@@ -428,6 +485,10 @@ class CompareTest(unittest.TestCase):
         x, y = "[sig-a] x", "[sig-a] y"
         for rk, up, want in (
             ([(x, "pass")], [(x, "pass")], 0),
+            ([], [], 1),
+            ([], [(x, "skip")], 1),
+            ([], [(x, "fail")], 1),
+            ([(x, "skip")], [(x, "skip")], 0),
             ([(x, "fail")], [(x, "fail")], 0),  # the venue, not RustKube
             ([(x, "fail")], [(x, "pass")], 1),
             ([(x, "skip")], [(x, "pass")], 1),
@@ -587,13 +648,14 @@ class PinsTest(unittest.TestCase):
                 self.assertEqual(key.read_text(), data)
                 self.assertEqual(key.stat().st_mode & 0o777, 0o600)
 
-    def test_features_tier_can_pass_upstream(self):
+    def test_features_tier_configures_both_venues(self):
         # Without these, nine of its specs failed on both sides, so the diff said nothing about RustKube.
         with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
             kind = f.read()
         for part in ('resource.k8s.io/v1beta2: "true"', "enableSystemLogHandler: true", "enableSystemLogQuery: true",
                      "exclude-from-external-load-balancers- ", "cloud-provider-kind --gateway-channel disabled"):
             self.assertIn(part, kind)
+        self.assertIn("--features) FEATURES=1; SSH=1;", kind)
         # Only this tier: the others run on a plain cluster, and a dead provider ends the shard.
         self.assertEqual(kind.count('if [ "$FEATURES" = 1 ]; then'), 3)
         self.assertLess(kind.index("--timeout=180s >/dev/null \\\n    || { tail -40 \"$OUT/cloud-provider-kind.log"), kind.index('"$T/ginkgo" --procs'))
@@ -603,6 +665,21 @@ class PinsTest(unittest.TestCase):
         self.assertIn("${FEATURES:+--features}", wf)
         self.assertIn("RK_2N_RUNTIME_CONFIG: ${{ needs.resolve.outputs.tier == 'features' && 'resource.k8s.io/v1beta2=true' || '' }}", wf)
         self.assertIn("RK_2N_NODE_LOG_QUERY: ${{ needs.resolve.outputs.tier == 'features' && '1' || '' }}", wf)
+        # The PodGarbageCollector spec waits for exactly 100 terminated pods; both defaults are 12500.
+        self.assertIn('name: terminated-pod-gc-threshold\n        value: "100"', kind)
+        self.assertIn("RK_2N_POD_GC_THRESHOLD: ${{ needs.resolve.outputs.tier == 'features' && '100' || '' }}", wf)
+        with open(os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh")) as f:
+            self.assertIn('${POD_GC:+--terminated-pod-gc-threshold "$POD_GC"}', f.read())
+
+    def test_pod_gc_threshold_is_validated_and_never_qualifies(self):
+        import subprocess
+        sh = ["bash", os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh"), "--server-node", "a", "--agent-node", "b"]
+        for env, why in (({"RK_2N_POD_GC_THRESHOLD": "0"}, "bad RK_2N_POD_GC_THRESHOLD"),
+                         ({"RK_2N_POD_GC_THRESHOLD": "1;x"}, "bad RK_2N_POD_GC_THRESHOLD"),
+                         ({"RK_2N_POD_GC_THRESHOLD": "100", "RK_RC_MANIFEST": "/nonexistent"}, "RK_2N_POD_GC_THRESHOLD is refused")):
+            r = subprocess.run(sh, env=dict(os.environ, **env), capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stdout)
 
     def test_features_tier_runs_from_outside_the_cluster(self):
         with open(WORKFLOW) as f:
@@ -690,7 +767,9 @@ class PinsTest(unittest.TestCase):
     def test_workflow_wires_the_tools(self):
         with open(WORKFLOW) as f:
             wf = f.read()
-        self.assertIn('extra+=(--fail-on-incomplete --fail-on-regression)', wf)
+        self.assertIn('extra+=(--fail-on-incomplete)', wf)
+        self.assertIn("EXPECT_UPSTREAM: ${{ github.event_name == 'schedule' || inputs.upstream }}", wf)
+        self.assertIn('extra+=(--baseline "$base" --fail-on-regression)', wf)
         self.assertIn('if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap)', wf)
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
                        "tools/e2e-extended/run-upstream-kind.sh", "tools/e2e-extended/run-upstream-host.sh",
@@ -698,6 +777,17 @@ class PinsTest(unittest.TestCase):
                        "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29",
                        "empty focus", 'RK_2N_LOCAL_CSI: "1"', 'RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"'):
             self.assertIn(needle, wf)
+
+    def test_every_schedule_picks_a_tier_with_its_own_queue(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        crons = re.findall(r'- cron: "([^"]+)"', wf)
+        tiers = dict(re.findall(r"github\.event\.schedule == '([^']+)' && '([\w-]+)'", wf))
+        self.assertEqual(sorted(crons), sorted(tiers))
+        # ipv6-egress needs public IPv6, which the runners lack.
+        self.assertEqual(sorted(tiers.values()), sorted(set(plan.TIERS) - {"all", "ipv6-egress"}))
+        group, = re.findall(r"^  group: (.*)$", wf, re.M)
+        self.assertTrue(group.endswith("-${{ inputs.tier || github.event.schedule || 'default' }}"), group)
 
 
 class ExtendedFocusTest(unittest.TestCase):

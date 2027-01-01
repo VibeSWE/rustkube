@@ -998,3 +998,136 @@ async fn static_pod_uses_config_hash_uid_and_recreates_after_transient_unmount_f
     .await;
     h.kubelet.shutdown().await;
 }
+
+/// Upstream `mirror_pod_grace_period_test.go:158-300`: a static pod deleted
+/// while the runtime cannot stop its containers counts as an orphan that is
+/// terminating and keeps its mirror pod, until the runtime is back.
+#[tokio::test(start_paused = true)]
+async fn a_static_pod_deleted_in_a_runtime_outage_keeps_its_mirror() {
+    use rk_metrics::{PodCounts, PodLifecycle};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = config();
+    cfg.static_pod_path = Some(dir.path().to_path_buf());
+    let h = Harness::start_with(cfg).await;
+    let mirror_name = format!("outage-{NODE}");
+    write_trunc_manifest(
+        dir.path(),
+        NS,
+        "outage",
+        &simple_static_yaml(NS, "outage", "registry.local/nginx:1", "Always"),
+    );
+    wait_until("mirror running", Duration::from_secs(10), || {
+        h.pod(&mirror_name)
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let mut running = PodCounts::default();
+    running.add(true, false, PodLifecycle::Sync);
+    running.mirror = 1;
+    assert_eq!(h.kubelet.pod_counts(), running);
+
+    // Every stop fails until the outage is over.
+    h.rt.fail_stops("test", u32::MAX);
+    std::fs::remove_file(manifest_file(dir.path(), NS, "outage")).expect("remove manifest");
+    let mut orphan = PodCounts::default();
+    orphan.add(true, true, PodLifecycle::Terminating);
+    orphan.mirror = 1;
+    wait_until("orphan terminating", Duration::from_secs(30), || {
+        h.kubelet.pod_counts() == orphan
+    })
+    .await;
+    for _ in 0..19 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(h.kubelet.pod_counts(), orphan);
+        assert_eq!(h.pod(&mirror_name).expect("mirror").status.phase, "Running");
+    }
+
+    h.rt.fail_stops("test", 0);
+    wait_until("mirror gone", Duration::from_secs(120), || {
+        h.pod(&mirror_name).is_none() && h.kubelet.pod_counts() == PodCounts::default()
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Upstream `[sig-node] MirrorPod ... when the static pod has init container
+/// should be ready after init container is removed and kubelet restarts
+/// [NodeConformance]`: the restarted kubelet cannot see the init container any
+/// more, so the mirror says that its completion was inferred, and nothing in
+/// the pod runs again. Until the restart the observed exit stands.
+#[tokio::test(start_paused = true)]
+async fn a_removed_init_container_of_a_static_pod_is_inferred_after_a_restart() {
+    const INFERRED: &str = "Unable to get init container status";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = config();
+    cfg.static_pod_path = Some(dir.path().to_path_buf());
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "init",
+        ContainerScript::exits_after(Duration::from_millis(10), 0),
+    );
+    let mirror_name = format!("static-init-{NODE}");
+    let manifest = format!(
+        "apiVersion: v1\nkind: Pod\nmetadata:\n  name: static-init\n  namespace: {NS}\n\
+         spec:\n  initContainers:\n  - name: init\n    image: registry.local/busybox:1\n\
+         \x20 containers:\n  - name: main\n    image: registry.local/pause:1\n"
+    );
+    write_trunc_manifest(dir.path(), NS, "static-init", &manifest);
+    wait_until("mirror running", Duration::from_secs(20), || {
+        h.pod(&mirror_name)
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let before = h.pod(&mirror_name).expect("mirror");
+    let exit = before.status.init_container_statuses[0]
+        .state
+        .terminated
+        .clone()
+        .expect("init exited");
+    assert_eq!((exit.exit_code, exit.reason.as_str()), (0, "Completed"));
+    assert!(!exit.container_id.is_empty());
+    let main_id = before.status.container_statuses[0].container_id.clone();
+    let created = h.ops_matching("create_container").len();
+
+    let init_id =
+        h.rt.containers()
+            .into_iter()
+            .find(|c| c.name == "init")
+            .expect("init container")
+            .id;
+    rk_kubelet::runtime::PodRuntime::remove_container(&*h.rt, &init_id)
+        .await
+        .expect("remove init");
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    let kept = h.pod(&mirror_name).expect("mirror");
+    assert_eq!(
+        kept.status.init_container_statuses[0]
+            .state
+            .terminated
+            .as_ref(),
+        Some(&exit)
+    );
+
+    h.restart_kubelet().await;
+    let inferred = || {
+        h.pod(&mirror_name).is_some_and(|p| {
+            p.status.init_container_statuses[0]
+                .state
+                .terminated
+                .as_ref()
+                .is_some_and(|t| {
+                    t.exit_code == 0 && t.reason == "Completed" && t.message.contains(INFERRED)
+                })
+        })
+    };
+    wait_until("completion inferred", Duration::from_secs(60), inferred).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert!(inferred(), "the inferred completion stays");
+    let after = h.pod(&mirror_name).expect("mirror");
+    assert_eq!(after.metadata.uid, before.metadata.uid);
+    assert_eq!(after.status.phase, "Running");
+    assert_eq!(after.status.container_statuses[0].container_id, main_id);
+    assert_eq!(h.ops_matching("create_container").len(), created);
+    h.kubelet.shutdown().await;
+}

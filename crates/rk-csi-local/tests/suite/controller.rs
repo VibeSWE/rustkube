@@ -1860,6 +1860,33 @@ fn raw_block_images_keep_mode_and_data_across_restore_and_restart() {
         req
     };
     d.create_volume(&block("source")).unwrap();
+    let mut mixed = block("mixed");
+    mixed.volume_capabilities.push(cap());
+    assert_eq!(
+        d.create_volume(&mixed).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let capacity = d
+        .get_capacity(&GetCapacityRequest {
+            volume_capabilities: mixed.volume_capabilities,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(capacity.available_capacity, 0);
+    for required_bytes in [MIB, 2 * MIB] {
+        let error = d
+            .controller_expand_volume(&ControllerExpandVolumeRequest {
+                volume_id: "source".into(),
+                volume_capability: Some(cap()),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: i64::try_from(required_bytes).unwrap(),
+                    limit_bytes: 0,
+                }),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+    }
     let image = d.volume("source").unwrap().path.join("disk.raw");
     assert_eq!(image.metadata().unwrap().len(), MIB);
     let mut f = std::fs::OpenOptions::new()

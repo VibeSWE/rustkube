@@ -719,6 +719,7 @@ mod tests {
             host_path: "/dev/null".to_owned(),
             container_path: "/dev/null".to_owned(),
             permissions: "rw".to_owned(),
+            node: None,
         });
         assert!(validate_container_for_endpoint(true, &dev_c, false, false, true).is_err());
     }

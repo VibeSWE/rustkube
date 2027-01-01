@@ -21,6 +21,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use super::*;
 
+mod file_identity;
 mod token_authn;
 
 type Tls = tokio_rustls::client::TlsStream<TcpStream>;
@@ -526,6 +527,18 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
         .unwrap();
     assert_eq!(code, 200, "{body}");
 
+    // The default endpoint serves the placeholder, even for an empty query.
+    let (code, body) = request(
+        addr,
+        name.clone(),
+        as_api(),
+        &get_head(addr, "/logs/?query"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "{body}");
+    assert!(!body.contains("may not be empty"), "{body}");
+
     // A Pod on the agent: logs directly and through the API server; exec
     // through the API server (WebSocket v5, relayed to this endpoint).
     admin
@@ -634,7 +647,8 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
     );
 
     // Restart: the persisted pair is reused (no new CSR); the new port is
-    // published.
+    // published. Opt into log queries on the restarted worker.
+    cfg.enable_system_log_query = true;
     let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
     let addr2 = serving(&agent).await;
     let (code, body) = request(addr2, name.clone(), as_api(), &get_head(addr2, "/healthz"))
@@ -646,6 +660,13 @@ async fn agent_kubelet_endpoint_serves_logs_and_exec_with_its_own_serving_certif
         1,
         "the persisted serving certificate must be reused"
     );
+    for uri in ["/logs/?query", "/logs/?query="] {
+        let (code, body) = request(addr2, name.clone(), as_api(), &get_head(addr2, uri))
+            .await
+            .unwrap();
+        assert_eq!(code, 400, "{body}");
+        assert!(body.contains("may not be empty"), "{body}");
+    }
     let port2 = i32::from(addr2.port());
     eventually("restarted endpoint port published", WAIT, || async {
         let n: Kube<Node> = get(&admin, None, NODE).await.ok()?;

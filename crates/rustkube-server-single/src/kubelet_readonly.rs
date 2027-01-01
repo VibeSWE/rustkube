@@ -32,7 +32,7 @@ use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
-use rk_kubelet_streaming::cadvisor::{self, CadvisorStatsSource};
+use rk_kubelet_streaming::cadvisor::CadvisorStatsSource;
 use rk_kubelet_streaming::stats::{self, ResourceStatsSource};
 use rk_kubelet_streaming::summary::{
     CollectCtx, Summary, SummaryError, SummaryOptions, SummarySource, encode_summary, unix_now,
@@ -333,10 +333,11 @@ async fn handle_request(
         }
         ReadOnlyRoute::MetricsCadvisor => {
             serve_blocking_scrape(state, is_head, PROMETHEUS_CONTENT_TYPE, |st| {
-                let snap = st.cadvisor.cadvisor_snapshot();
-                let mut out = String::new();
-                cadvisor::encode(&snap, &mut out);
-                Ok(out.into_bytes())
+                let text = st.cadvisor.cadvisor_text().map_err(|e| {
+                    crate::log::warn("kubelet", "cadvisor_source_unavailable", e.to_string());
+                    SummaryError::Unavailable
+                })?;
+                Ok(text.into_bytes())
             })
             .await
         }
@@ -411,6 +412,12 @@ async fn serve_blocking_scrape(
             StatusCode::SERVICE_UNAVAILABLE,
             "text/plain; charset=utf-8",
             Bytes::from_static(b"scrape timed out\n"),
+            None,
+        ),
+        Ok(Ok(Err(SummaryError::Unavailable))) => text_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "text/plain; charset=utf-8",
+            Bytes::from_static(b"metrics source unavailable\n"),
             None,
         ),
         Ok(Ok(Err(SummaryError::TooLarge))) => text_response(

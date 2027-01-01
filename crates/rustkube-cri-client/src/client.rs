@@ -35,13 +35,15 @@ use crate::proto::{
     CreateContainerResponse, ExecRequest, ExecResponse, ExecSyncRequest, ExecSyncResponse, Image,
     ImageFilter, ImageSpec, ImageStatusRequest, ImageStatusResponse, LinuxContainerResources,
     ListContainersRequest, ListContainersResponse, ListImagesRequest, ListImagesResponse,
-    ListPodSandboxRequest, ListPodSandboxResponse, PodSandbox, PodSandboxConfig, PodSandboxFilter,
-    PodSandboxStatusRequest, PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse,
-    PullImageRequest, PullImageResponse, RemoveContainerRequest, RemoveContainerResponse,
-    RemoveImageRequest, RemoveImageResponse, RemovePodSandboxRequest, RemovePodSandboxResponse,
-    RunPodSandboxRequest, RunPodSandboxResponse, RuntimeConfigRequest, RuntimeConfigResponse,
-    StartContainerRequest, StartContainerResponse, StatusRequest, StatusResponse,
-    StopContainerRequest, StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
+    ListMetricDescriptorsRequest, ListMetricDescriptorsResponse, ListPodSandboxMetricsRequest,
+    ListPodSandboxMetricsResponse, ListPodSandboxRequest, ListPodSandboxResponse, MetricDescriptor,
+    PodSandbox, PodSandboxConfig, PodSandboxFilter, PodSandboxMetrics, PodSandboxStatusRequest,
+    PodSandboxStatusResponse, PortForwardRequest, PortForwardResponse, PullImageRequest,
+    PullImageResponse, RemoveContainerRequest, RemoveContainerResponse, RemoveImageRequest,
+    RemoveImageResponse, RemovePodSandboxRequest, RemovePodSandboxResponse, RunPodSandboxRequest,
+    RunPodSandboxResponse, RuntimeConfigRequest, RuntimeConfigResponse, StartContainerRequest,
+    StartContainerResponse, StatusRequest, StatusResponse, StopContainerRequest,
+    StopContainerResponse, StopPodSandboxRequest, StopPodSandboxResponse,
     UpdateContainerResourcesRequest, UpdateContainerResourcesResponse, VersionRequest,
     VersionResponse, image_service, runtime_service,
 };
@@ -370,6 +372,35 @@ impl CriClient {
     pub async fn runtime_config(&self) -> Result<RuntimeConfigResponse, CriError> {
         self.call(runtime_service::RUNTIME_CONFIG, RuntimeConfigRequest {})
             .await
+    }
+
+    /// `ListMetricDescriptors`: the names, help and label names of the metrics
+    /// in [`Self::list_pod_sandbox_metrics`].
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn list_metric_descriptors(&self) -> Result<Vec<MetricDescriptor>, CriError> {
+        let resp: ListMetricDescriptorsResponse = self
+            .call(
+                runtime_service::LIST_METRIC_DESCRIPTORS,
+                ListMetricDescriptorsRequest {},
+            )
+            .await?;
+        Ok(resp.descriptors)
+    }
+
+    /// `ListPodSandboxMetrics`: the runtime's cAdvisor metrics of every pod.
+    ///
+    /// # Errors
+    /// See [`Self::unary`].
+    pub async fn list_pod_sandbox_metrics(&self) -> Result<Vec<PodSandboxMetrics>, CriError> {
+        let resp: ListPodSandboxMetricsResponse = self
+            .call(
+                runtime_service::LIST_POD_SANDBOX_METRICS,
+                ListPodSandboxMetricsRequest {},
+            )
+            .await?;
+        Ok(resp.pod_metrics)
     }
 
     /// `RunPodSandbox`: returns the sandbox id.

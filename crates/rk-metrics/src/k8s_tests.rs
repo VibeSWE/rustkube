@@ -395,3 +395,51 @@ fn wal_slow_persist_concurrent_max_is_monotonic() {
         .unwrap();
     assert_eq!(snap.count, 200);
 }
+
+/// The families and label sets the upstream `MirrorPodWithGracePeriod` suite
+/// reads: every combination is exposed, zeros included.
+#[test]
+fn pod_counts_expose_every_upstream_series() {
+    let metrics = KubeletMetrics::new();
+    let render = || {
+        let mut body = Vec::new();
+        crate::MetricsEncoder::new()
+            .encode_custom_to_io(&mut body, |w| metrics.pod_counts.encode(w))
+            .expect("encode");
+        let text = String::from_utf8(body).expect("utf8");
+        text.lines()
+            .filter(|l| !l.starts_with('#'))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(render().len(), 2 + 2 + 1 + 15);
+    assert!(render().iter().all(|l| l.ends_with(" 0")));
+
+    let mut counts = PodCounts::default();
+    counts.add(true, false, PodLifecycle::Sync);
+    counts.add(true, true, PodLifecycle::Terminating);
+    counts.add(false, false, PodLifecycle::Terminating);
+    counts.add(false, false, PodLifecycle::Terminated);
+    counts.mirror = 2;
+    metrics.set_pod_counts(&counts);
+    let nonzero: Vec<String> = render()
+        .into_iter()
+        .filter(|l| !l.ends_with(" 0"))
+        .collect();
+    assert_eq!(
+        nonzero,
+        [
+            r#"kubelet_desired_pods{static=""} 2"#,
+            r#"kubelet_desired_pods{static="true"} 1"#,
+            r#"kubelet_active_pods{static=""} 1"#,
+            r#"kubelet_active_pods{static="true"} 1"#,
+            "kubelet_mirror_pods 2",
+            r#"kubelet_working_pods{config="desired",lifecycle="terminating",static=""} 1"#,
+            r#"kubelet_working_pods{config="desired",lifecycle="terminated",static=""} 1"#,
+            r#"kubelet_working_pods{config="desired",lifecycle="sync",static="true"} 1"#,
+            r#"kubelet_working_pods{config="orphan",lifecycle="terminating",static="true"} 1"#,
+        ]
+    );
+    metrics.set_pod_counts(&PodCounts::default());
+    assert!(render().iter().all(|l| l.ends_with(" 0")));
+}

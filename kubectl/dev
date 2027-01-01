@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Independent Rust kubectl (`kctl`) development and PR CI builder. Use ./dev setup on a fresh host.
 #
-#   ./dev [cargo-command ...]   Forge (fork v0.3.0-rk1 by default) for dev, release, clippy, xtask, checks and tests
+#   ./dev [cargo-command ...]   Forge (fork v0.3.0-rk2 on Linux x86-64, rk1 on ARM64) for dev, release, clippy, xtask, checks and tests
 #   ./dev --print-dev-tool      show the builder selected (forge)
 #   ./dev --print-forge-source  show the Forge source (fork or upstream)
 #   ./dev --print-forge-version show the pinned Forge release tag for the active source
@@ -17,8 +17,15 @@ root=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(cd "$root/.." && pwd)
 cd "$root"
 forge_source=${KCTL_FORGE_SOURCE:-${RUSTKUBE_FORGE_SOURCE:-${FORGE_SOURCE:-fork}}}
+# Allow version queries before setup, then prefer rustc's actual host under emulation.
+fork_version() {
+    case "$1" in
+        "Linux x86_64"|x86_64-unknown-linux-gnu) echo v0.3.0-rk2 ;;
+        *) echo v0.3.0-rk1 ;;
+    esac
+}
 case "$forge_source" in
-    fork)     forge_version=v0.3.0-rk1 ;;
+    fork)     forge_version=$(fork_version "$(uname -sm)") ;;
     upstream) forge_version=v0.3.0 ;;
     *) echo "kubectl/dev: FORGE_SOURCE must be fork or upstream (got '$forge_source')" >&2; exit 2 ;;
 esac
@@ -180,6 +187,9 @@ fi
 compiler=$(rustc -vV)
 release=$(sed -n 's/^release: //p' <<<"$compiler")
 host=$(sed -n 's/^host: //p' <<<"$compiler")
+if [[ $forge_source == fork ]]; then
+    forge_version=$(fork_version "$host")
+fi
 case " ${toolchains[*]} " in
     *" $release "*) ;;
     *) die "rustc $release has no Forge $forge_version backend. Select Rust ${toolchains[*]}, or use KCTL_DEV_TOOL=cargo." ;;

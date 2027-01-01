@@ -31,6 +31,14 @@ def run(n: int, conclusion: str = "success") -> dict:
 
 
 class CollectTests(unittest.TestCase):
+    def test_workflows_exist_and_are_listed_once(self) -> None:
+        files = [file for file, _ in collect.WORKFLOWS]
+        self.assertEqual(len(files), len(set(files)))
+        for file in files:
+            self.assertTrue((HERE.parents[1] / ".github" / "workflows" / file).is_file(), file)
+        self.assertLessEqual({"storage-e2e.yml", "kubectl-test-cmd.yml", "clusterloader2.yml", "lb-proof.yml",
+                              "conformance-proof.yml"}, set(files))
+
     def test_latest_first_and_noise_dropped(self) -> None:
         calls: list[str] = []
 

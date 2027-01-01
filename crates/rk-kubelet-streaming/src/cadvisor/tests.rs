@@ -569,3 +569,53 @@ fn reads_live_host_proc_net_dev_and_node_fs_stats() {
     assert!(fs.limit_bytes > 0, "expected positive root fs limit_bytes");
     assert!(fs.device.starts_with("/dev/"), "got device {:?}", fs.device);
 }
+
+/// The catalog describes every sample of any pod, in order, and is the same whether
+/// or not one runs.
+#[test]
+fn the_catalog_covers_every_sample_of_every_pod() {
+    let catalog = pod_catalog();
+    let bare = CadvisorContainerStats::default();
+    let quota = CadvisorContainerStats {
+        cpu_cfs_periods_total: Some(1),
+        cpu_cfs_throttled_periods_total: Some(1),
+        cpu_cfs_throttled_seconds_total: Some(0.5),
+        spec_cpu_quota: Some(50_000),
+        ..CadvisorContainerStats::default()
+    };
+    let disk = CadvisorContainerStats {
+        blkio: vec![CadvisorBlkioDevice::default(); 2],
+        ..CadvisorContainerStats::default()
+    };
+    let net = CadvisorPodNetworkStats {
+        interfaces: vec![CadvisorNetInterfaceStats::default(); 2],
+        ..CadvisorPodNetworkStats::default()
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    for (containers, pod_network) in [
+        (vec![], vec![]),
+        (vec![bare.clone()], vec![]),
+        (vec![], vec![net.clone()]),
+        (vec![bare, quota, disk], vec![net]),
+    ] {
+        let snapshot = CadvisorSnapshot {
+            containers,
+            pod_network,
+            ..CadvisorSnapshot::default()
+        };
+        for f in families(&snapshot) {
+            if f.name == "cadvisor_version_info" {
+                continue;
+            }
+            let d = catalog.iter().find(|d| d.name == f.name);
+            let d = d.unwrap_or_else(|| panic!("{} is not in the catalog", f.name));
+            assert_eq!(d.help, f.help);
+            for s in &f.samples {
+                let keys: Vec<&str> = s.labels.iter().map(|(k, _)| k.as_str()).collect();
+                assert_eq!(d.label_keys, keys, "{}", f.name);
+            }
+            seen.insert(f.name);
+        }
+    }
+    assert_eq!(seen.len(), catalog.len(), "nothing described in vain");
+}

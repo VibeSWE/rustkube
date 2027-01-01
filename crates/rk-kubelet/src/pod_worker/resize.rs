@@ -260,7 +260,10 @@ impl<E: KubeletEnv> Worker<E> {
         }
         let rt = Arc::clone(&self.sh.deps.runtime);
         let supported = rt.supports_resource_update();
-        let accepted = self.allocate_resize(supported).await;
+        // Upstream: exclusive CPUs cannot be resized in place.
+        let resizable = supported
+            && (self.sh.cpus.is_none() || crate::status::qos_class(&self.api_pod) != "Guaranteed");
+        let accepted = self.allocate_resize(resizable).await;
 
         let pod = Arc::clone(&self.pod);
         // Compute effective parent cgroup target strictly from the accepted
@@ -518,7 +521,8 @@ impl<E: KubeletEnv> Worker<E> {
         let Some(pre) = pod_grow_target(pod_actuated, target) else {
             return (None, Some(target), None);
         };
-        match rt.update_pod_resources(&self.uid, &pre).await {
+        let sent = self.pod_limits(pre);
+        match rt.update_pod_resources(&self.uid, &sent).await {
             Ok(()) => {
                 // Defer `set_pod_level_actuated` to `actuate_pod_shrink` (after
                 // container updates/restarts succeed) so containers inheriting
@@ -580,7 +584,7 @@ impl<E: KubeletEnv> Worker<E> {
         let killed = !kills.is_empty();
         self.kill_together(pod, kills).await;
         for (c, cur, desired, eff_desired, _) in updates {
-            let limits = match container_resource_limits(c, pod.spec.resources.as_deref()) {
+            let limits = match self.container_limits(c, pod) {
                 Ok(l) => l,
                 Err(e) => {
                     error = Some(e.detail().to_owned());
@@ -642,7 +646,8 @@ impl<E: KubeletEnv> Worker<E> {
                 .err()
                 .map(|e| e.detail().to_owned());
         }
-        match rt.update_pod_resources(&self.uid, &target).await {
+        let sent = self.pod_limits(target);
+        match rt.update_pod_resources(&self.uid, &sent).await {
             Ok(()) => {
                 let uid = self.uid.clone();
                 let pd_owned = pd.clone();

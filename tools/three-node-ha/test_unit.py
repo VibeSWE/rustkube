@@ -340,6 +340,20 @@ class ConflictReadback(unittest.TestCase):
         self.assertEqual(g.kubectl_get_status(cp([], 1, "", "connection refused")), 0)
         self.assertEqual(g.kubectl_get_status(cp([], 124, "", "timeout")), 0)
 
+    def test_shutdown_finishes_readback_of_the_last_acknowledged_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            c = g.Cluster(root, root / "server", root / "kubectl", None)
+            c.set_up(1, True)
+            c.stop.set()
+            obj = json.dumps(g.probe_cm_manifest("last", "v"))
+            c._api = lambda *args: (200, obj.encode())  # type: ignore[method-assign]
+            c.kubectl = lambda *args: subprocess.CompletedProcess([], 0, obj, "")  # type: ignore[method-assign]
+            self.assertTrue(c._api_read(1, "last", "v"))
+            self.assertTrue(c._kubectl_op(1, "read", "last", "v", ["get"], None))
+            self.assertFalse(c._api_read(1, "last", "wrong"))
+            self.assertEqual(c.api_log.failures[0]["kind"], "api-" + g.STALE_READ)
+
     def test_both_probers_record_a_stale_read_after_a_conflict(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -1,3 +1,4 @@
+# Requires RK_LOCAL_CSI_BLOCK=1 for the PVC deletion block pattern.
 # Separate profile for the two serial performance suites. FromName makes
 # an Immediate class. Neither suite supports WaitForFirstConsumer.
 StorageClass:
@@ -9,7 +10,7 @@ DriverInfo:
   Capabilities:
     persistence: true
     singleNodeVolume: true
-    block: false
+    block: true
   PerformanceTestOptions:
     ProvisioningOptions:
       Count: 16

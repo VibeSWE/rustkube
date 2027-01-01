@@ -51,7 +51,11 @@ if __name__ == "__main__":
     run_id, *args = sys.argv[1:]
     addresses = {}
     if args:
-        kubectl, config, count = args
+        kubectl, config, count, expected = args
         data = subprocess.check_output([kubectl, "--kubeconfig", config, "get", "nodes", "-o", "json"], timeout=60)
         addresses = node_addresses(json.loads(data)["items"], run_id, int(count))
+        if expected:
+            planned = dict(pair.split("=") for pair in expected.split(","))
+            if {name: str(ip) for name, ip in addresses.items()} != planned:
+                raise ValueError("node addresses differ from the cluster plan")
     update_hosts(Path("/etc/hosts"), run_id, addresses)

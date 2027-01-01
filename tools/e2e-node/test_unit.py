@@ -19,6 +19,7 @@ sys.path.insert(0, HERE)
 
 import classify  # noqa: E402
 import plan  # noqa: E402
+import require_pass  # noqa: E402
 
 LIST = os.path.join(HERE, "node-conformance-v1.38.0.tsv")
 WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-node.yml")
@@ -109,12 +110,16 @@ class ListTest(unittest.TestCase):
         ser = plan.build_plan(rows, "serial", 1)
         self.assertEqual(d["selected"], 446)
         self.assertEqual(d["selected"] + s["selected"], a["selected"])
-        self.assertEqual(ser["selected"], 9)
+        self.assertEqual(ser["selected"], 14)
         names = {x for sh in d["shards"] for x in sh["names"]}
         self.assertFalse(any("[Slow]" in x or "[Serial]" in x for x in names))
         ser_names = [x for sh in ser["shards"] for x in sh["names"]]
         self.assertTrue(all("[Serial]" in x and "[NodeConformance]" in x for x in ser_names))
-        self.assertFalse(any("[Disruptive]" in x or "[Flaky]" in x or "[Alpha]" in x or "[Feature:" in x for x in ser_names))
+        self.assertFalse(any("[Disruptive]" in x or "[Flaky]" in x or "[Alpha]" in x or
+                             "[Feature:" in x.replace("[Feature:NodeSwap]", "") for x in ser_names))
+        self.assertEqual(sum("[Feature:NodeSwap]" in x for x in ser_names), 5)
+        self.assertFalse(plan.is_pure_serial("[Serial] [Feature:NodeSwap]"))
+        self.assertFalse(plan.is_pure_serial("[Serial] [NodeConformance] [Feature:NodeSwap]", ("kubelet-config",)))
         self.assertEqual(sum(1 for x in ser_names if "KubeletPSI" in x), 3)
         self.assertTrue(any("/configz" in x for x in ser_names))
         self.assertTrue(any("MirrorPod" in x for x in ser_names))
@@ -131,6 +136,72 @@ class ListTest(unittest.TestCase):
         self.assertTrue(all("kubelet-config" not in needs_by_name[x] for x in p2_names))
         # Specs that write over CRI while the kubelet is down stay out.
         self.assertFalse(any({"cri", "kubelet-restart"} <= set(needs_by_name[x]) for x in p2_names))
+
+    def test_isolated_cases(self):
+        rows = plan.read_list(LIST)
+        owner = {}
+        for tier in ("all", "serial", "phase2", *plan.ISOLATED):
+            for s in plan.build_plan(rows, tier, 5)["shards"]:
+                for n in s["names"]:
+                    # No case runs in two tiers.
+                    self.assertNotIn(n, owner, f"{tier} and {owner.get(n)}")
+                    owner[n] = tier
+        # Together the tiers leave no [NodeConformance] case out.
+        self.assertEqual(set(owner), set(dict(rows)))
+        self.assertEqual({t for n, t in owner.items() if "[Feature:NodeSwap]" in n}, {"serial"})
+        gaps = {n for n, t in owner.items() if t in plan.ISOLATED}
+        self.assertEqual(len(gaps), 25)
+        for tier, count in (("config", 3), ("restart", 3), ("oom", 5), ("tls", 2),
+                            ("cri-write", 6), ("cpu", 2), ("sriov", 1), ("cri-metrics", 1),
+                            ("registry", 1), ("runtime-outage", 1)):
+            shards = plan.build_plan(rows, tier, 1)["shards"]
+            self.assertEqual(len(shards), count)
+            for shard in shards:
+                self.assertEqual(shard["count"], 1)
+                name, = shard["names"]
+                gaps.remove(name)
+                self.assertEqual([n for n, _ in rows if matches(shard["focus"], n)], [name])
+            with self.assertRaises(ValueError):
+                plan.build_plan(rows, tier, 1, registered=set())
+            with self.assertRaises(ValueError):
+                plan.build_plan(rows, tier, 1, limit=1)
+        self.assertEqual(gaps, set())
+
+    def test_only_the_sriov_case_loads_the_device_plugin_image(self):
+        rows = plan.read_list(LIST)
+        loads = []
+        for tier in ("cpu", "sriov"):
+            for shard in plan.build_plan(rows, tier, 1)["shards"]:
+                r = subprocess.run(["bash", "-c", '. "$1"; FOCUS=$2; needs_sriovdp_image', "sh",
+                                    os.path.join(HERE, "common.sh"), shard["focus"]], check=False)
+                loads.append((tier, r.returncode))
+        self.assertEqual(loads, [("cpu", 1), ("cpu", 1), ("sriov", 0)])
+
+    def test_require_pass_checks_each_side(self):
+        selection = {"selected": 1, "shards": [{"id": "s00", "names": ["case"]}]}
+        with tempfile.TemporaryDirectory() as d:
+            roots = [pathlib.Path(d) / side for side in ("rk", "up")]
+            for root in roots:
+                shard = root / "s00"
+                shard.mkdir(parents=True)
+                (shard / "ginkgo.log").write_text("EXIT=0\n")
+                (shard / "host.txt").write_text("side=x\n")
+                junit = shard / "junit_01.xml"
+                for state in ("", "<skipped/>", "<failure/>", "<error/>"):
+                    if state:
+                        junit.write_text(f'<testsuite><testcase name="[It] case">{state}</testcase></testsuite>')
+                    with self.assertRaises(ValueError):
+                        require_pass.require_pass(selection, roots)
+                junit.write_text('<testsuite><testcase name="[It] case"/></testsuite>')
+            require_pass.require_pass(selection, roots)
+            (roots[0] / "s00" / "ginkgo.log").write_text("EXIT=1\n")
+            with self.assertRaises(ValueError):
+                require_pass.require_pass(selection, roots)
+            # A side that never took a fresh host does not count.
+            (roots[0] / "s00" / "ginkgo.log").write_text("EXIT=0\n")
+            (roots[1] / "s00" / "host.txt").unlink()
+            with self.assertRaises(ValueError):
+                require_pass.require_pass(selection, roots)
 
     def test_ordered_containers_stay_in_one_shard(self):
         d = plan.build_plan(plan.read_list(LIST), "default", 3)
@@ -219,18 +290,23 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn(pin, wf)
         with open(os.path.join(HERE, "common.sh")) as f:
             self.assertIn(pin, f.read())
-        self.assertIn("options: [default, slow, all, serial, phase2]", wf)
-        self.assertIn('if [ "$TIER" = "serial" ] || [ "$TIER" = "phase2" ]; then procs=1; fi', wf)
+        # Every tier can be dispatched, and the isolated ones are treated as such.
+        options, = re.findall(r"options: \[(default, .*)\]", wf)
+        self.assertEqual(set(options.split(", ")),
+                         {"default", "slow", "all", "serial", "phase2", *plan.ISOLATED})
+        self.assertIn("serial|phase2) procs=1 ;;", wf)
+        isolated, = re.findall(r"([a-z0-9|-]+)\) procs=1 isolated=true ;;", wf)
+        self.assertEqual(set(isolated.split("|")), set(plan.ISOLATED))
 
     def test_every_schedule_picks_a_tier_and_compares_with_upstream(self):
         with open(WORKFLOW) as f:
             wf = f.read()
         crons = re.findall(r'- cron: "([^"]+)"', wf)
-        tiers = dict(re.findall(r"github\.event\.schedule == '([^']+)' && '(\w+)'", wf))
+        tiers = dict(re.findall(r"github\.event\.schedule == '([^']+)' && '([\w-]+)'", wf))
         self.assertEqual(sorted(crons), sorted(tiers))
-        self.assertEqual(sorted(tiers.values()), ["all", "phase2", "serial"])
+        self.assertEqual(sorted(tiers.values()), sorted({"all", "phase2", "serial", *plan.ISOLATED} - {"sriov"}))
         # `inputs` is empty in a scheduled run.
-        self.assertIn("(github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap)", wf)
+        self.assertIn("(github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap ||", wf)
         self.assertIn("(github.event_name == 'schedule' || inputs.fail_on_gap) && '--fail-on-gap'", wf)
         self.assertNotIn("inputs.tier ==", wf)
 
@@ -368,15 +444,18 @@ class WorkflowTest(unittest.TestCase):
             os.chmod(fake_sc, 0o755)
             unit_a = os.path.join(d, "rustkube-agent-rt.service")
             unit_b = os.path.join(d, "kubelet-rustkube.service")
+            unit_c = os.path.join(d, "rustkube-cri.service")
             script = (
                 "set -euo pipefail\n"
                 f'PATH="{fake_bin}:$PATH"\n'
                 'SRV=""\n'
                 f'RT_UNIT_FILE="{unit_a}"\n'
                 f'UNIT_FILE="{unit_b}"\n'
+                f'CRI_UNIT_FILE="{unit_c}"\n'
                 f"{m.group(1)}\n"
                 'echo "[Unit]" > "$RT_UNIT_FILE"\n'
                 'echo "[Unit]" > "$UNIT_FILE"\n'
+                'echo "[Unit]" > "$CRI_UNIT_FILE"\n'
                 "systemctl daemon-reload\n"
                 "systemctl start rustkube-agent-rt\n"
             )
@@ -384,11 +463,92 @@ class WorkflowTest(unittest.TestCase):
             self.assertNotEqual(r.returncode, 0, "failed start must abort under set -e")
             self.assertFalse(os.path.exists(unit_a), "RT_UNIT_FILE leaked after failure")
             self.assertFalse(os.path.exists(unit_b), "UNIT_FILE leaked after failure")
+            self.assertFalse(os.path.exists(unit_c), "CRI_UNIT_FILE leaked after failure")
             with open(log_file) as f:
                 calls = f.read().splitlines()
             self.assertIn("stop kubelet-rustkube", calls)
             self.assertIn("stop rustkube-agent-rt", calls)
             self.assertGreaterEqual(calls.count("daemon-reload"), 2)
+
+
+class HostTest(unittest.TestCase):
+    """common.sh claim_host: one run per host, on a host that can run the suite."""
+
+    def host(self):
+        root = pathlib.Path(tempfile.mkdtemp())
+        (root / "sys/fs/cgroup").mkdir(parents=True)
+        (root / "sys/fs/cgroup/cgroup.controllers").write_text("cpu memory\n")
+        (root / "run/systemd/system").mkdir(parents=True)
+        return root
+
+    def claim(self, root, side, *binary, machine="x86_64"):
+        r = subprocess.run(
+            ["bash", "-c", 'set -euo pipefail; . "$1"; uname() { if [ "$1" = -m ]; then echo "$MACHINE"; '
+             'else command uname "$@"; fi; }; shift; claim_host "$@"', "_", os.path.join(HERE, "common.sh"),
+             side, str(root / "out" / side), *map(str, binary)],
+            env={**os.environ, "RK_E2E_ROOT": str(root), "RK_E2E_RUNNER": "pool-a", "MACHINE": machine},
+            capture_output=True, text=True, check=False)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_a_host_runs_one_side_once(self):
+        for first, second in (("rustkube", "upstream"), ("upstream", "rustkube"), ("upstream", "upstream")):
+            root = self.host()
+            code, log = self.claim(root, first)
+            self.assertEqual(code, 0, log)
+            facts = dict(x.split("=", 1) for x in (root / "out" / first / "host.txt").read_text().splitlines())
+            self.assertEqual((facts["side"], facts["runner"], facts["arch"]), (first, "pool-a", "x86_64"))
+            self.assertTrue(facts["kernel"])
+            code, log = self.claim(root, second)
+            self.assertEqual(code, 4, log)
+            self.assertIn(f"already ran the suite ({first}", log)
+
+    def test_state_of_another_node_is_refused(self):
+        for left in ("var/lib/rustkube", "var/lib/rustkube-agent", "sys/fs/cgroup/kubepods", "sys/class/net/cni0",
+                     "var/lib/kubelet/pods", "var/lib/containerd/io.containerd.grpc.v1.cri/sandboxes/a"):
+            root = self.host()
+            (root / left).mkdir(parents=True)
+            code, log = self.claim(root, "upstream")
+            self.assertEqual(code, 4, left)
+            self.assertIn("fresh host", log)
+            self.assertFalse((root / "var/lib/rk-node-e2e-host").exists())
+        # What a GitHub-hosted runner has is fine: an empty kubelet root, containerd never used for CRI.
+        root = self.host()
+        (root / "var/lib/kubelet").mkdir(parents=True)
+        (root / "var/lib/containerd/io.containerd.content.v1.content").mkdir(parents=True)
+        self.assertEqual(self.claim(root, "upstream")[0], 0)
+
+    def test_an_incompatible_host_is_refused(self):
+        root = self.host()
+        self.assertEqual(self.claim(root, "upstream", machine="aarch64")[0], 4)
+        broken = root / "rustkube"
+        broken.write_text("#!/bin/sh\necho \"version 'GLIBC_2.39' not found\" >&2\nexit 1\n")
+        broken.chmod(0o755)
+        code, log = self.claim(root, "rustkube", broken)
+        self.assertEqual(code, 4)
+        self.assertIn("GLIBC_2.39", log)
+        broken.write_text("#!/bin/sh\necho rustkube 1\n")
+        for gone in ("sys/fs/cgroup/cgroup.controllers", "run/systemd/system"):
+            root2 = self.host()
+            p = root2 / gone
+            p.rename(root2 / "gone")
+            self.assertEqual(self.claim(root2, "rustkube", broken)[0], 4, gone)
+        # A refused host was not used up.
+        code, log = self.claim(root, "rustkube", broken)
+        self.assertEqual(code, 0, log)
+        self.assertIn("binary=rustkube 1", (root / "out/rustkube/host.txt").read_text())
+
+    def test_both_sides_claim_their_host_first(self):
+        for script in ("run-rustkube.sh", "run-upstream.sh"):
+            with open(os.path.join(HERE, script)) as f:
+                sh = f.read()
+            claim = sh.index("\nclaim_host ")
+            for later in ("\nensure_nfs_client", "\nfetch_suite", "systemctl stop"):
+                self.assertLess(claim, sh.index(later), f"{script} {later}")
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        self.assertIn("runs-on: ${{ needs.resolve.outputs.runner }}", wf)
+        self.assertIn("runs-on: ${{ needs.resolve.outputs.upstream_runner }}", wf)
+        self.assertNotIn("runner ubuntu-24.04,", wf)
 
 
 class PrivacyTest(unittest.TestCase):

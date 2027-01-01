@@ -170,8 +170,7 @@ fn with_plugin(plugin: &Arc<Plugin>) -> rk_kubelet::KubeletConfig {
 
 fn registration_config(dir: &std::path::Path) -> rk_kubelet::KubeletConfig {
     let mut c = config();
-    let host = rk_device_plugin::DevicePluginConfig::new(dir);
-    c.device_plugins = Some(DevicePluginsHandle(Arc::new(host)));
+    c.device_plugins = Some(DevicePluginsHandle::serve_dir(dir));
     c
 }
 
@@ -273,6 +272,7 @@ async fn a_failed_start_recreates_the_container_with_the_checkpointed_devices() 
             host_path: "/dev/g0".to_owned(),
             container_path: "/dev/g0".to_owned(),
             permissions: "rw".to_owned(),
+            node: None,
         }]
     );
     // Plugin envs first; the container's own value wins on a clash, and the

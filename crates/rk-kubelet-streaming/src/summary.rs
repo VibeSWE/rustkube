@@ -357,6 +357,8 @@ pub enum SummaryError {
     DeadlineExceeded,
     /// The encoded response would exceed its byte ceiling (`500`).
     TooLarge,
+    /// Another process that holds the data could not be read (`503`).
+    Unavailable,
 }
 
 impl core::fmt::Display for SummaryError {
@@ -364,6 +366,7 @@ impl core::fmt::Display for SummaryError {
         f.write_str(match self {
             Self::DeadlineExceeded => "stats summary collection timed out",
             Self::TooLarge => "stats summary response exceeds its size limit",
+            Self::Unavailable => "stats source unavailable",
         })
     }
 }

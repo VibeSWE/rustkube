@@ -196,6 +196,20 @@ class StepFailuresAreRecorded(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp)
         self.ctx = make_ctx(self.tmp)
 
+    def test_rollout_status_waits_for_the_restart_generation(self):
+        from skewharness.groups.rollout_scale_events import steps
+        step = next(s for s in steps() if s.id == "status-no-watch")
+        self.assertIn("--watch=false", step.args)
+        self.assertTrue(0 < step.retry <= 30)
+        replies = [Res(0, "Waiting for deployment spec update to be observed...\n"),
+                   Res(0, 'Waiting for deployment "rd1" rollout to finish...\n')]
+        with mock.patch("skewharness.engine._exec_proc", side_effect=replies) as run, \
+                mock.patch("skewharness.engine.time.sleep"):
+            result = run_step(step, self.ctx)
+        self.assertEqual(run.call_count, 2)
+        self.assertEqual(result["status"], "pass")
+        self.assertIn("rd1", self.ctx.raw[step.id])
+
     def test_filter_exception_becomes_fail(self):
         s = py("p", lambda ctx: Res(0, '{"a": 1}', "", data={"a": 1}), parse="json", filter=lambda d: d["missing"])
         rec = run_step(s, self.ctx)

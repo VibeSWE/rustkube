@@ -98,6 +98,16 @@ pub mod names {
     pub const KUBELET_PLEG_RELIST_DURATION_SECONDS: &str = "kubelet_pleg_relist_duration_seconds";
     /// Kubelet currently running pods gauge.
     pub const KUBELET_RUNNING_PODS: &str = "kubelet_running_pods";
+    /// Where the kubelet's pod and container metrics come from (`provider`).
+    pub const KUBELET_METRICS_PROVIDER: &str = "kubelet_metrics_provider";
+    /// Pods the kubelet is told to run (`static`).
+    pub const KUBELET_DESIRED_PODS: &str = "kubelet_desired_pods";
+    /// Pods that count for admission (`static`).
+    pub const KUBELET_ACTIVE_PODS: &str = "kubelet_active_pods";
+    /// Mirror pods of static pods.
+    pub const KUBELET_MIRROR_PODS: &str = "kubelet_mirror_pods";
+    /// Pods with a worker (`config`, `lifecycle`, `static`).
+    pub const KUBELET_WORKING_PODS: &str = "kubelet_working_pods";
     /// Kubelet currently running containers gauge (`container_state`).
     pub const KUBELET_RUNNING_CONTAINERS: &str = "kubelet_running_containers";
     /// Kubelet pod start duration histogram in seconds.
@@ -2343,6 +2353,10 @@ impl WorkqueueMetrics {
 }
 
 mod kubelet_started;
+mod pod_counts;
+
+use pod_counts::PodCountGauges;
+pub use pod_counts::{PodCounts, PodLifecycle};
 
 /// Canonical kubelet Prometheus metrics (`kubelet_*`).
 #[derive(Debug)]
@@ -2351,6 +2365,10 @@ pub struct KubeletMetrics {
     pub pleg_relist_duration_seconds: Histogram64<11>,
     /// `kubelet_running_pods`.
     pub running_pods: Gauge,
+    /// `kubelet_metrics_provider{provider}`: 1 = `cri`, 0 = `cadvisor`.
+    pub metrics_from_cri: Gauge,
+    /// `kubelet_{desired,active,mirror,working}_pods`.
+    pod_counts: PodCountGauges,
     /// `kubelet_running_containers{container_state}`.
     pub running_containers: EnumGaugeTable<ContainerState, 4>,
     /// `kubelet_pod_start_duration_seconds` (inline 64-bit histogram, `0.5..3600`).
@@ -2402,6 +2420,8 @@ impl KubeletMetrics {
         Self {
             pleg_relist_duration_seconds: Histogram64::new(),
             running_pods: Gauge::new(),
+            metrics_from_cri: Gauge::new(),
+            pod_counts: PodCountGauges::new(),
             running_containers: EnumGaugeTable::new(),
             pod_start_duration_seconds: Histogram64::new(),
             runtime_operations_total: LabeledTable::new(
@@ -2430,6 +2450,11 @@ impl KubeletMetrics {
             pod_resources_endpoint_errors_get_allocatable: EnumCounterTable::new(),
             pod_resources_endpoint_errors_get: EnumCounterTable::new(),
         }
+    }
+
+    /// Publishes the pod counts of one pass over the kubelet's workers.
+    pub fn set_pod_counts(&self, counts: &PodCounts) {
+        self.pod_counts.set(counts);
     }
 
     /// Observes a PLEG relist duration (inline `Histogram64`, 0 allocations even on 1st call).
@@ -2533,6 +2558,22 @@ impl KubeletMetrics {
             MetricType::Gauge,
         )?;
         w.write_gauge_sample(names::KUBELET_RUNNING_PODS, &[], self.running_pods.get())?;
+
+        w.write_header(
+            names::KUBELET_METRICS_PROVIDER,
+            "Where pod and container metrics come from: cadvisor (read by the kubelet) or cri.",
+            MetricType::Gauge,
+        )?;
+        let provider = match self.metrics_from_cri.get() {
+            0 => "cadvisor",
+            _ => "cri",
+        };
+        w.write_gauge_sample(
+            names::KUBELET_METRICS_PROVIDER,
+            &[("provider", provider)],
+            1,
+        )?;
+        self.pod_counts.encode(w)?;
 
         w.write_header(
             names::KUBELET_RUNNING_CONTAINERS,

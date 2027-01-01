@@ -78,6 +78,8 @@
 # RK_2N_NODE_LOG_QUERY=1 (needs RK_2N_E2E_SSH=1, so never with an RC manifest): the kubelets serve node log queries.
 # RK_2N_RUNTIME_CONFIG=<group/version=bool,...>: the server's --runtime-config, for specs of an API version that is
 # off by default (resource.k8s.io/v1beta2=true). Refused with an RC manifest.
+# RK_2N_POD_GC_THRESHOLD=<N>: the server's --terminated-pod-gc-threshold; the upstream PodGarbageCollector spec
+# expects 100. Refused with an RC manifest.
 # RK_2N_E2E_CLIENT=<ssh-host>: run ginkgo on this host, which is NOT a node of the cluster, instead of on the server
 # node. The LoadBalancer specs need a client outside the cluster: from a node, a Service address never leaves the
 # host (its own node IP passes a source range check, and a refused UDP packet is a local EPERM). Refused with an RC manifest.
@@ -122,6 +124,9 @@ EN=${RK_2N_E2E_CLIENT:-} # the host that runs ginkgo; the server node when unset
 RUNTIME_CONFIG=${RK_2N_RUNTIME_CONFIG:-}
 [ -z "$RUNTIME_CONFIG" ] || [[ "$RUNTIME_CONFIG" =~ ^[a-z0-9./=,]+$ ]] || { echo "bad RK_2N_RUNTIME_CONFIG '$RUNTIME_CONFIG'"; exit 2; }
 [ -z "$RUNTIME_CONFIG" ] || [ -z "${RK_RC_MANIFEST:-}" ] || { echo "RK_2N_RUNTIME_CONFIG is refused with RK_RC_MANIFEST"; exit 2; }
+POD_GC=${RK_2N_POD_GC_THRESHOLD:-}
+[ -z "$POD_GC" ] || [[ "$POD_GC" =~ ^[1-9][0-9]{0,5}$ ]] || { echo "bad RK_2N_POD_GC_THRESHOLD '$POD_GC'"; exit 2; }
+[ -z "$POD_GC" ] || [ -z "${RK_RC_MANIFEST:-}" ] || { echo "RK_2N_POD_GC_THRESHOLD is refused with RK_RC_MANIFEST"; exit 2; }
 LB_MODE=${RK_2N_LB_MODE:-}
 [ -z "$LB_MODE" ] || [[ "$LB_MODE" =~ ^(off|l2|node-ip)$ ]] || { echo "bad RK_2N_LB_MODE '$LB_MODE'"; exit 2; }
 LB_POOL=${RK_2N_LB_POOL:-}
@@ -270,6 +275,12 @@ debug_capture() { # read-only snapshot of both nodes while the cluster is still 
     ssh "${SSHO[@]}" "$node" "command -v conntrack >/dev/null && sudo -n conntrack -L 2>&1 || cat /proc/net/nf_conntrack 2>&1 || echo 'no conntrack tool or proc file'" > "$dd/$role-conntrack.txt" 2>&1
     ssh "${SSHO[@]}" "$node" "ip -d addr; ip route; ip rule; sysctl net.ipv4.ip_forward net.ipv4.conf.all.route_localnet net.bridge.bridge-nf-call-iptables 2>&1" > "$dd/$role-net.txt" 2>&1
   done
+  # A failed up has already torn down the API. Its pre-teardown pod
+  # diagnostics are in the failed check, not in a live cluster.
+  if [ -z "$KC" ]; then
+    grep -F '[two-node-cluster] FAIL' "$OUT/cluster-up.log" | head -c 8192 > "$dd/cluster.txt"
+    return 0
+  fi
   k="sudo -n $C/upstream/bin/kubectl --kubeconfig $KC"
   ssn "$k get nodes,svc,endpointslices,endpoints,pods -A -o wide; echo; $k get svc,endpointslices -A -o yaml; echo; $k get events -A --sort-by=.lastTimestamp | tail -n 300" > "$dd/cluster.txt" 2>&1
 }
@@ -317,7 +328,7 @@ teardown() {
   "$H/run.sh" teardown --server-host "$SN" --agent-host "$AN" ${XARGS[@]+"${XARGS[@]}"} --run-id "$RID" > "$OUT/cluster-teardown.log" 2>&1
   TD_RC=$?
   if [ -n "$E2E_SSH" ]; then
-    sen "sudo -n python3 -I - $RID" < "$T/ssh_hosts.py" || { say "failed to remove SSH node names on $EN"; TD_RC=1; }
+    sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n python3 -I - $RID" < "$T/ssh_hosts.py" || { say "failed to remove SSH node names on $EN"; TD_RC=1; }
   fi
   say "teardown rc=$TD_RC $(grep -E 'teardown (server|agent):' "$OUT/cluster-teardown.log" | tr '\n' ' ')"
   RID=""
@@ -602,7 +613,7 @@ RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string
   --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" --run-id "$RID" \
   --cni-profile conformance ${RK_2N_DUAL_STACK:+--dual-stack} ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} ${MSS:+--mvcc-stats-secs "$MSS"} \
   ${LOCAL_CSI:+--local-csi} ${ALLOW_INSECURE_APISERVICE_TLS:+--allow-insecure-apiservice-tls} \
-  ${E2E_SSH:+--kubelet-service} ${LOGQ:+--node-log-query} ${RUNTIME_CONFIG:+--runtime-config "$RUNTIME_CONFIG"} ${LB_MODE:+--lb-mode "$LB_MODE"} ${LB_POOL:+--lb-pool "$LB_POOL"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
+  ${E2E_SSH:+--kubelet-service} ${LOGQ:+--node-log-query} ${RUNTIME_CONFIG:+--runtime-config "$RUNTIME_CONFIG"} ${POD_GC:+--terminated-pod-gc-threshold "$POD_GC"} ${LB_MODE:+--lb-mode "$LB_MODE"} ${LB_POOL:+--lb-pool "$LB_POOL"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
 UP_PID=$!
 while kill -0 "$UP_PID" 2>/dev/null; do
   tripped && { say "guard trip during cluster up: killing it (no teardown I/O now)"; kill -KILL "$UP_PID" 2>/dev/null; wait "$UP_PID"; finish stopped 20; }
@@ -634,11 +645,29 @@ if [ ${#CLIENT[@]} != 0 ]; then
     || { say "$EN cannot reach the cluster"; finish setup-failed 4; }
   say "ginkgo runs on $EN, outside the cluster"
 fi
-# NodeExec asks the bastion on the Ginkgo client (sometimes a third node)
-# to resolve Kubernetes node names, which differ from the nspawn hostnames.
+if [ -n "$LOGQ" ]; then
+  # v1.38 NodeExec asks the bastion (the disposable ginkgo guest) to resolve
+  # the Kubernetes node name. Its /etc/hosts initially knows only itself.
+  python3 -I - "$H" "$OUT/cluster-up.json" "$RID" <<'PYHOSTS' > "$OUT/journal.hosts" || finish setup-failed 4
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from two_node_cluster import Plan
+with open(sys.argv[2]) as f:
+    plan = Plan(**json.load(f)["plan"], server_host="", agent_host="")
+if plan.run_id != sys.argv[3]:
+    raise SystemExit("mismatched journal run")
+print(plan.journal_hosts(), end="")
+PYHOSTS
+fi
 if [ -n "$E2E_SSH" ]; then
-  sen "sudo -n python3 -I - $RID $C/upstream/bin/kubectl $EKC ${#NODES[@]}" < "$T/ssh_hosts.py" \
-    || { say "cannot install SSH node names on $EN"; finish setup-failed 4; }
+  # The feature tier runs Ginkgo on a third guest. Check its node list against
+  # the validated cluster plan before installing aliases on that bastion.
+  expected=""
+  if [ -n "$LOGQ" ]; then
+    expected=$(awk '{print $2 "=" $1}' "$OUT/journal.hosts" | paste -sd, -) || finish setup-failed 4
+  fi
+  sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n python3 -I - $RID $C/upstream/bin/kubectl $EKC ${#NODES[@]} '$expected'" < "$T/ssh_hosts.py" \
+    || { say "cannot install SSH node names on disposable client $EN"; finish setup-failed 4; }
 fi
 say "cluster $RID up: $(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; CoreDNS ready"
 guard; tripped && finish stopped 20

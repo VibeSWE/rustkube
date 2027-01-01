@@ -127,6 +127,7 @@ Options:
   --node-name <NAME>           Kubernetes Node name (default: the host name with a real runtime,
                                else rustkube-node)
   --ipv6-node-network <IP,CIDR> Secondary IPv6 node address and routed local pod subnet
+                                  Alternatively pair --node-ip IPv4,IPv6 with --pod-cidr v4CIDR,v6CIDR
   --node-ip <IP>               Node InternalIP (default: the default-route address with a real
                                runtime, else 127.0.0.1)
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
@@ -295,6 +296,9 @@ Options:
   --snapshot-dir <PATH>        Directory for scheduled snapshots (default: <data-dir>/snapshots)
   --snapshot-retention <N>     Number of scheduled snapshots to retain after each save (default: 5)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --terminated-pod-gc-threshold <N>
+                               Terminated pods kept before the oldest are deleted;
+                               <= 0 disables (default: 12500)
   --runtime-config <LIST>      API versions to turn on or off, as GROUP/VERSION[=BOOL],...; the
                                one switchable version is resource.k8s.io/v1beta2 (default: off)
   --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
@@ -746,6 +750,7 @@ fn default_route_ip() -> Option<IpAddr> {
 }
 
 struct ParseState {
+    network: crate::config::NodeNetworkPairs,
     cfg: ServerConfig,
     single_node: bool,
     ha_cluster: bool,
@@ -792,6 +797,7 @@ impl ParseState {
     fn new() -> Self {
         Self {
             cfg: ServerConfig::new(DEFAULT_DATA_DIR),
+            network: crate::config::NodeNetworkPairs::default(),
             single_node: false,
             ha_cluster: false,
             ha_touched: false,
@@ -945,6 +951,13 @@ fn apply_extra_flag(
         f if f.starts_with("--compaction-") => crate::mvcc_compactor::apply(cfg, f, value),
         f if f.starts_with("--snapshot-") => crate::snapshot_scheduler::apply(cfg, f, value),
         "--event-ttl" => Some(parse_duration(flag, value).map(|d| cfg.event_ttl = d)),
+        // Upstream's flag is an int32 whose negative values also disable it.
+        "--terminated-pod-gc-threshold" => Some(
+            value
+                .parse::<i32>()
+                .map(|n| cfg.terminated_pod_gc_threshold = usize::try_from(n).unwrap_or(0))
+                .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}"))),
+        ),
         "--runtime-config" => Some(apply_runtime_config(cfg, flag, value)),
         "--memory-profile" => Some(MemoryProfile::parse(value).map(|p| cfg.memory_profile = p)),
         "--dns-mode" => Some(crate::dns::DnsMode::parse(value).map(|m| cfg.dns_mode = m)),
@@ -1121,30 +1134,9 @@ fn apply_eviction_flag(
     flag: &str,
     value: &str,
 ) -> Result<bool, ServerError> {
-    match flag {
-        "--eviction-hard" => eviction.hard = Some(value.to_owned()),
-        "--eviction-soft" => value.clone_into(&mut eviction.soft),
-        "--eviction-soft-grace-period" => value.clone_into(&mut eviction.soft_grace_period),
-        "--eviction-minimum-reclaim" => value.clone_into(&mut eviction.minimum_reclaim),
-        "--eviction-pressure-transition-period" => {
-            eviction.pressure_transition_period = Some(value.to_owned());
-        }
-        "--eviction-max-pod-grace-period" => {
-            let secs = value
-                .parse::<i64>()
-                .ok()
-                .filter(|s| *s >= 0)
-                .ok_or_else(|| {
-                    err_config(format!("invalid --eviction-max-pod-grace-period {value:?}"))
-                })?;
-            eviction.max_pod_grace_period = Some(secs);
-        }
-        "--eviction-monitoring-period" => eviction.monitoring_interval = Some(value.to_owned()),
-        "--eviction-psi-accelerate" => eviction.psi_accelerate = Some(value.to_owned()),
-        "--eviction-psi-min" => eviction.psi_min = Some(value.to_owned()),
-        _ => return Ok(false),
-    }
-    Ok(true)
+    eviction
+        .apply(flag, value)
+        .map_err(|e| err_config(e.to_string()))
 }
 
 /// `--shutdown-grace-period*`; `false` when `flag` is none of them.
@@ -1266,6 +1258,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
             state.cfg.ipv6_node_network = Some(value.parse().map_err(err_config)?);
         }
         "--node-ip" => {
+            let value = state.network.node_ip(value).map_err(err_config)?;
             state.cfg.node_ip = value
                 .parse::<IpAddr>()
                 .map_err(|e| err_config(format!("invalid --node-ip {value:?}: {e}")))?;
@@ -1304,7 +1297,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .parse::<rk_apiserver::alloc::NodePortRange>()
                 .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}")))?;
         }
-        "--pod-cidr" => state.cfg.pod_cidr = value.parse::<Ipv4Cidr>()?,
+        "--pod-cidr" => state.cfg.pod_cidr = state.network.pod_cidr(value).parse::<Ipv4Cidr>()?,
 
         "--node-cidr-mask-size" => {
             state.cfg.node_cidr_mask_size = Some(value.parse::<u8>().map_err(|e| {
@@ -1692,6 +1685,10 @@ where
         i += 1;
     }
 
+    state.cfg.ipv6_node_network = state
+        .network
+        .resolve(state.cfg.ipv6_node_network)
+        .map_err(err_config)?;
     apply_quickstart_defaults(&mut state, &seen, &mut spawn_runtime, reseal);
     // An explicit `--cni-conf-dir` already cleared it.
     state.cfg.cni.default_config &= default_cni;
@@ -3742,6 +3739,35 @@ mod tests {
             assert!(
                 parse(bad).is_err(),
                 "expected error for invalid --event-ttl {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminated_pod_gc_threshold_reaches_the_controller_config() {
+        let threshold = |args: &[&str]| {
+            let args = ["server", "--single-node"]
+                .into_iter()
+                .chain(args.iter().copied());
+            parse_args(args).map(|c| match c {
+                Command::RunSingleNode(cfg) => {
+                    crate::server::pod_gc_config(&cfg).terminated_pod_gc_threshold
+                }
+                other => panic!("expected RunSingleNode, got {other:?}"),
+            })
+        };
+        assert_eq!(threshold(&[]).unwrap(), 12_500, "upstream's default");
+        for (value, want) in [("100", 100), ("0", 0), ("-1", 0)] {
+            assert_eq!(
+                threshold(&["--terminated-pod-gc-threshold", value]).unwrap(),
+                want,
+                "{value}"
+            );
+        }
+        for bad in ["", "many", "1.5", "2147483648"] {
+            assert!(
+                threshold(&["--terminated-pod-gc-threshold", bad]).is_err(),
+                "{bad:?}"
             );
         }
     }

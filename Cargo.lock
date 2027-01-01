@@ -2791,6 +2791,7 @@ dependencies = [
  "rk-kubelet",
  "rk-kubelet-streaming",
  "rk-lb",
+ "rk-metrics",
  "rk-proxy",
  "rk-raft-store",
  "rk-raft-store-snapshot",
@@ -2861,8 +2862,10 @@ name = "rustkube-cri-server"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "rk-api-core",
  "rk-csi-node",
  "rk-kubelet",
+ "rk-kubelet-streaming",
  "rustix 1.1.6",
  "rustkube-cri-client",
  "tempfile",
@@ -2878,6 +2881,7 @@ dependencies = [
  "rustix 1.1.6",
  "rustkube-oci",
  "rustkube-rt",
+ "serde_json",
  "tokio",
 ]
 

@@ -1237,7 +1237,7 @@ impl LocalDriver {
         let want = capacity_of(req.capacity_range.as_ref())?;
         let _g = self.inner.begin(&[vol_key(&req.volume_id)])?;
         self.recorded_publication(&req.volume_id, &req.volume_path)?;
-        let rec = self.expand_locked(&req.volume_id, want)?;
+        let rec = self.expand_locked(&req.volume_id, want, req.volume_capability.as_ref())?;
         Ok(NodeExpandVolumeResponse {
             capacity_bytes: i64_of(rec.capacity_bytes),
         })

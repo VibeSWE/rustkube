@@ -98,15 +98,20 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc;
 
 pub mod composefs;
+mod device_nodes;
 mod home_env;
 #[cfg(test)]
 mod legacy_log_symlink_tests;
+mod offline;
 mod pod_memory;
 #[cfg(test)]
 mod rro_tests;
+mod sandbox_labels;
 mod stops;
 pub mod sysctl;
 pub use composefs::RootfsBackend;
+pub use device_nodes::device_specs;
+use device_nodes::{MADE_DEVICES_DIR, open_device_nodes};
 
 /// File inside `<state_dir>/containers/<id>/` recording the owning pod UID.
 pub const ROOTFS_POD_MARKER: &str = "pod-uid";
@@ -206,17 +211,16 @@ fn pinned_dir_flags() -> rustix::fs::OFlags {
     OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC
 }
 
-/// `pod-<uid>`: a single path component (never `/`, `.` or `..`).
-fn pod_cgroup_name(uid: &PodUid) -> Result<String> {
-    let name = format!("pod-{}", uid.as_str());
-    if name.contains('/') || name.contains('\0') || name.contains("..") {
-        return Err(err(
-            ErrorKind::Invalid,
-            "pod cgroup",
-            &format!("{name:?} is not a single path component"),
-        ));
+/// The cgroup of pod `uid` below the pinned runtime cgroup root, under either name
+/// the runtime gives one ([`rustkube_rt::ids::pod_cgroup_names`]; a [`PodUid`] is a
+/// single path component). `None` without one.
+fn open_pod_cgroup_at(root: BorrowedFd<'_>, uid: &PodUid) -> io::Result<Option<OwnedFd>> {
+    for name in rustkube_rt::ids::pod_cgroup_names(uid) {
+        if let Some(fd) = open_dir_at(root, &name)? {
+            return Ok(Some(fd));
+        }
     }
-    Ok(name)
+    Ok(None)
 }
 
 /// `openat(parent, name, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`; `None`
@@ -255,8 +259,9 @@ fn working_set(dir: BorrowedFd<'_>) -> Option<u64> {
 
 /// Memory / process usage of pod `uid` for the kubelet's eviction manager,
 /// read from the pod's own cgroup below the PINNED runtime cgroup root:
-/// `pod-<uid>/memory.current`, `memory.stat`, `pids.current`, and for each
-/// of `containers` (container names) the leaf of its latest attempt.
+/// `memory.current`, `memory.stat`, `pids.current`, and for each of
+/// `containers` (container names) the leaf of its latest attempt, in
+/// every layout of [`rustkube_rt::ids::container_leaf_candidates`].
 ///
 /// Every open is `openat(.., O_NOFOLLOW)` relative to the pinned root /
 /// the pod directory fd — no pathname is resolved, nothing is written.
@@ -268,8 +273,7 @@ pub fn pod_cgroup_usage(
     uid: &str,
     containers: &[&str],
 ) -> Option<rk_kubelet::eviction::PodUsage> {
-    let name = pod_cgroup_name(&pod_uid(uid).ok()?).ok()?;
-    let pod = open_dir_at(root.fd(), &name).ok()??;
+    let pod = open_pod_cgroup_at(root.fd(), &pod_uid(uid).ok()?).ok()??;
     let memory_working_set = working_set(pod.as_fd())?;
     let processes = read_at(pod.as_fd(), "pids.current")
         .and_then(|s| s.trim().parse().ok())
@@ -277,14 +281,17 @@ pub fn pod_cgroup_usage(
     let leaves = subdir_names(&pod).unwrap_or_default();
     let mut per_container = Vec::new();
     for c in containers {
-        // `ctr-k<hash>-<attempt>`: the newest attempt that still has a leaf.
+        // `[ctr-]k<hash>-<attempt>`: the newest attempt that still has a leaf.
         let id0 = rk_kubelet::runtime::container_id(uid, c, 0);
-        let Some(prefix) = id0.strip_suffix('0').map(|p| format!("ctr-{p}")) else {
+        let Some(prefix) = id0.strip_suffix('0') else {
             continue;
         };
         let newest = leaves
             .iter()
-            .filter_map(|l| Some((l.strip_prefix(&prefix)?.parse::<u32>().ok()?, l)))
+            .filter_map(|l| {
+                let id = l.strip_prefix(rustkube_rt::ids::LEAF_PREFIX).unwrap_or(l);
+                Some((id.strip_prefix(prefix)?.parse::<u32>().ok()?, l))
+            })
             .max_by_key(|(attempt, _)| *attempt);
         let Some((_, leaf)) = newest else { continue };
         if let Some(used) = open_dir_at(pod.as_fd(), leaf)
@@ -2185,79 +2192,6 @@ fn legacy_staging_pass(
     }
 }
 
-/// F-300: the rt device mappings of `cfg.devices`, in order, each with no
-/// node named: rt resolves the kind and numbers from the `O_PATH` fd of its
-/// `host_path` ([`open_device_nodes`]), passed after the mount source fds.
-/// At most [`rustkube_rt::api::MAX_DEVICES`], each with a non-empty `rwm`
-/// subset (rt checks the paths and duplicates again).
-///
-/// # Errors
-/// [`ErrorKind::Invalid`] for too many devices, a relative container path or
-/// bad permissions.
-pub fn device_specs(cfg: &ContainerConfig) -> Result<Vec<rustkube_rt::api::DeviceSpec>> {
-    if cfg.devices.len() > rustkube_rt::api::MAX_DEVICES {
-        return Err(err(
-            ErrorKind::Invalid,
-            "devices",
-            &format!(
-                "{} device nodes, at most {}",
-                cfg.devices.len(),
-                rustkube_rt::api::MAX_DEVICES
-            ),
-        ));
-    }
-    cfg.devices
-        .iter()
-        .map(|d| {
-            let access = rustkube_rt::api::device_access_of(&d.permissions).ok_or_else(|| {
-                err(
-                    ErrorKind::Invalid,
-                    "devices",
-                    &format!("{}: permissions {:?}", d.container_path, d.permissions),
-                )
-            })?;
-            if !d.container_path.starts_with('/') {
-                return Err(err(
-                    ErrorKind::Invalid,
-                    "devices",
-                    &format!("container path {:?} is not absolute", d.container_path),
-                ));
-            }
-            Ok(rustkube_rt::api::DeviceSpec {
-                container_path: d.container_path.clone(),
-                access,
-                ..rustkube_rt::api::DeviceSpec::default()
-            })
-        })
-        .collect()
-}
-
-/// F-300: an `O_PATH` fd of each device's `host_path`, opened at create and
-/// passed at once (nothing holds them afterwards; rt keeps its own until
-/// start). rt refuses a fd that is not a device node.
-///
-/// # Errors
-/// [`ErrorKind::Runtime`] when a node cannot be opened.
-fn open_device_nodes(devices: &[DeviceMapping]) -> Result<Vec<OwnedFd>> {
-    devices
-        .iter()
-        .map(|d| {
-            rustix::fs::open(
-                d.host_path.as_str(),
-                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
-                rustix::fs::Mode::empty(),
-            )
-            .map_err(|e| {
-                err(
-                    ErrorKind::Runtime,
-                    "open device node",
-                    &format!("{}: {e}", d.host_path),
-                )
-            })
-        })
-        .collect()
-}
-
 /// Maps a kubelet container request onto the Phase-1 `ContainerSpec`
 /// (`rootfs` is filled in once the overlay is mounted).
 ///
@@ -2362,6 +2296,8 @@ fn container_spec_inner(cfg: &ContainerConfig, open_mounts: bool) -> Result<Cont
         apparmor_profile,
         devices: device_specs(cfg)?,
         stop_signal: rustkube_rt::api::canonical_stop_signal(cfg.stop_signal).map(i32::from),
+        single_process_oom_kill: cfg.single_process_oom_kill,
+        cpuset_cpus: cfg.cpuset_cpus.clone(),
         oom_score_adj: rustkube_rt::api::canonical_oom_score_adj(cfg.oom_score_adj),
     })
 }
@@ -2689,6 +2625,37 @@ impl Inner {
         Some(creates)
     }
 
+    /// Refuses `spec` when the connected rt cannot run it on its CPUs or with its
+    /// OOM policy. Asked at every launch, since the kubelet may have started while
+    /// the rt was down and the rt may have been replaced: one that predates a
+    /// setting drops the connection without saying why. No answer is an error too,
+    /// for the next sync to retry; the container is never created without it.
+    fn check_launch_support(&self, spec: &ContainerSpec) -> Result<()> {
+        type Ask = fn(&mut Client) -> io::Result<bool>;
+        let wanted: [(bool, Ask, &str); 2] = [
+            (
+                !spec.cpuset_cpus.is_empty(),
+                Client::cpuset_support,
+                "the container runtime cannot pin containers to CPUs (static CPU manager \
+                 policy): it is too old or has no cpuset cgroup controller",
+            ),
+            (
+                spec.single_process_oom_kill,
+                Client::single_process_oom_support,
+                "the container runtime is too old for singleProcessOOMKill",
+            ),
+        ];
+        for (_, ask, refusal) in wanted.into_iter().filter(|(wanted, ..)| *wanted) {
+            let supported = connect(&self.cfg.socket)
+                .and_then(|mut c| ask(&mut c))
+                .map_err(|e| rt_err("ask for container runtime capabilities", &e))?;
+            if !supported {
+                return Err(err(ErrorKind::Unsupported, "create container", refusal));
+            }
+        }
+        Ok(())
+    }
+
     /// F-303: the `AppArmor` label of running container `id`'s init process,
     /// read between two status calls that name the same running pid (a pid
     /// reused by another process in between is never reported as its label).
@@ -2983,13 +2950,20 @@ impl Inner {
         info
     }
 
-    /// Runs `f` on a pooled connection with receive timeout `timeout`.
+    /// Runs `f` on a pooled connection with receive timeout `timeout`. `f`
+    /// may not run twice, so a connection the runtime dropped while it was
+    /// idle is replaced before it is used.
     fn call<T>(
         &self,
         timeout: Duration,
         f: impl FnOnce(&mut Client) -> io::Result<T>,
     ) -> io::Result<T> {
-        let pooled = lock(&self.pool).pop();
+        let pooled = {
+            let mut pool = lock(&self.pool);
+            // All of them died with one runtime.
+            pool.retain(Client::is_idle_and_open);
+            pool.pop()
+        };
         let mut client = match pooled {
             Some(c) => c,
             None => connect(&self.cfg.socket)?,
@@ -3730,8 +3704,11 @@ impl Inner {
         }
         spec.mounts = mount_specs;
         // F-300: one node fd per device, after the mount source fds.
-        let device_fds = open_device_nodes(devices)?;
         spec.rootfs = self.prepare_rootfs(&id, pod.as_ref(), layers)?;
+        let made = self.container_dir(&id).join(MADE_DEVICES_DIR);
+        let device_fds = open_device_nodes(devices, &made).inspect_err(|_e| {
+            self.release_rootfs(&id).ok();
+        })?;
         home_env::apply_default_home(&mut spec);
         let borrowed: Vec<BorrowedFd<'_>> = mount_fds
             .iter()
@@ -3857,231 +3834,6 @@ impl Inner {
             }
         }
         first.map_or(Ok(()), Err)
-    }
-
-    /// Pod UIDs with a sandbox directory (pinned namespaces) under
-    /// `<run_dir>/sandboxes`, read WITHOUT the runtime.
-    fn offline_sandbox_uids(&self) -> Result<Vec<String>> {
-        let dir = self.cfg.run_dir.join("sandboxes");
-        let rd = match std::fs::read_dir(&dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(rt_err("list sandbox dirs", &e)),
-        };
-        let mut out = Vec::new();
-        for entry in rd {
-            let entry = entry.map_err(|e| rt_err("list sandbox dirs", &e))?;
-            if let Ok(name) = entry.file_name().into_string() {
-                if PodUid::new(&name).is_some() {
-                    out.push(name);
-                }
-            }
-        }
-        out.sort();
-        Ok(out)
-    }
-
-    /// `<pod_cgroup_parent>/pod-<uid>`, if the parent is configured.
-    fn offline_pod_cgroup(&self, uid: &PodUid) -> Result<PathBuf> {
-        let Some(parent) = &self.cfg.pod_cgroup_parent else {
-            return Err(err(
-                ErrorKind::Unsupported,
-                "offline pod kill",
-                "the runtime's cgroup parent is unknown",
-            ));
-        };
-        rustkube_rt::ids::pod_cgroup(parent, uid)
-            .map_err(|e| err(ErrorKind::Invalid, "pod cgroup", e))
-    }
-
-    /// `cgroup.kill` of the pod cgroup, then waits (bounded by
-    /// [`OFFLINE_KILL_WAIT`]) for `cgroup.events: populated 0`.
-    fn kill_pod_offline(&self, uid: &PodUid) -> Result<()> {
-        if let Some(root) = &self.cfg.pod_cgroup_root {
-            return self.kill_pod_offline_pinned(root, uid);
-        }
-        let cg = self.offline_pod_cgroup(uid)?;
-        match std::fs::symlink_metadata(&cg) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(rt_err("stat pod cgroup", &e)),
-            Ok(m) if !m.is_dir() => {
-                return Err(err(
-                    ErrorKind::Runtime,
-                    "offline pod kill",
-                    &format!("{} is not a directory", cg.display()),
-                ));
-            }
-            Ok(_) => {}
-        }
-        if cg.join("cgroup.kill").exists() {
-            match rustkube_rt::cgroup::kill_all(&cg) {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(rt_err("cgroup.kill pod cgroup", &e)),
-            }
-        }
-        let deadline = Instant::now() + OFFLINE_KILL_WAIT;
-        loop {
-            match rustkube_rt::cgroup::read_cgroup_events(&cg) {
-                Ok(ev) if !ev.populated => return Ok(()),
-                Ok(_) => {}
-                // Gone, or not a cgroupfs directory (no interface files).
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(rt_err("read pod cgroup.events", &e)),
-            }
-            if Instant::now() >= deadline {
-                return Err(err(
-                    ErrorKind::Runtime,
-                    "offline pod kill",
-                    &format!(
-                        "{} still populated after {}ms",
-                        cg.display(),
-                        OFFLINE_KILL_WAIT.as_millis()
-                    ),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// [`Self::kill_pod_offline`] through the pinned cgroup root:
-    /// `pod-<uid>` is opened with `openat(root_fd, O_DIRECTORY | O_NOFOLLOW |
-    /// O_CLOEXEC)`, its `cgroup.kill` with `openat(pod_fd, O_WRONLY |
-    /// O_NOFOLLOW | O_CLOEXEC)` and `cgroup.events` relative to the same
-    /// `pod_fd` — no pathname is ever resolved.
-    fn kill_pod_offline_pinned(&self, root: &PinnedDir, uid: &PodUid) -> Result<()> {
-        use rustix::fs::{Mode, OFlags};
-        let name = pod_cgroup_name(uid)?;
-        let shown = self.cfg.pod_cgroup_parent.as_ref().map_or_else(
-            || format!("<pinned cgroup root>/{name}"),
-            |p| p.join(&name).display().to_string(),
-        );
-        let pod = match open_dir_at(root.fd(), &name) {
-            Ok(Some(fd)) => fd,
-            Ok(None) => return Ok(()),
-            Err(e) => return Err(rt_err(&format!("open pod cgroup {shown}"), &e)),
-        };
-        match rustix::fs::openat(
-            &pod,
-            "cgroup.kill",
-            OFlags::WRONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        ) {
-            Ok(kill) => match std::fs::File::from(kill).write_all(b"1") {
-                Ok(()) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(rt_err(&format!("cgroup.kill {shown}"), &e)),
-            },
-            // Not a cgroupfs directory (or already removed).
-            Err(rustix::io::Errno::NOENT) => {}
-            Err(e) => {
-                return Err(rt_err(&format!("open {shown}/cgroup.kill"), &e.into()));
-            }
-        }
-        let deadline = Instant::now() + OFFLINE_KILL_WAIT;
-        loop {
-            let events = match rustix::fs::openat(
-                &pod,
-                "cgroup.events",
-                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(f) => f,
-                // Gone, or not a cgroupfs directory (no interface files).
-                Err(rustix::io::Errno::NOENT) => return Ok(()),
-                Err(e) => {
-                    return Err(rt_err(&format!("open {shown}/cgroup.events"), &e.into()));
-                }
-            };
-            let mut raw = String::new();
-            match std::fs::File::from(events)
-                .take(4096)
-                .read_to_string(&mut raw)
-            {
-                Ok(_) => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(rt_err(&format!("read {shown}/cgroup.events"), &e)),
-            }
-            match rustkube_rt::cgroup::parse_cgroup_events(&raw) {
-                Some(ev) if !ev.populated => return Ok(()),
-                Some(_) => {}
-                None => {
-                    return Err(err(
-                        ErrorKind::Runtime,
-                        "offline pod kill",
-                        &format!("{shown}/cgroup.events is malformed"),
-                    ));
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err(err(
-                    ErrorKind::Runtime,
-                    "offline pod kill",
-                    &format!(
-                        "{shown} still populated after {}ms",
-                        OFFLINE_KILL_WAIT.as_millis()
-                    ),
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    /// Unpins the sandbox namespaces, releases every rootfs of the pod and
-    /// removes its (killed, empty) pod cgroup — all without the runtime.
-    /// Every step is attempted; the first error wins.
-    fn release_pod_offline(&self, uid: &PodUid) -> Result<()> {
-        let mut first: Option<Error> = None;
-        match rustkube_rt::ids::sandbox_dir(&self.cfg.run_dir, uid) {
-            Ok(dir) => {
-                rustkube_rt::launch::unpin_sandbox(&dir);
-                match std::fs::remove_dir(&dir) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => {
-                        first.get_or_insert(rt_err("remove sandbox dir (netns pin)", &e));
-                    }
-                }
-            }
-            Err(e) => {
-                first.get_or_insert(err(ErrorKind::Invalid, "sandbox dir", e));
-            }
-        }
-        if let Err(e) = self.release_pod_rootfs(uid, &[]) {
-            first.get_or_insert(e);
-        }
-        if let Some(root) = &self.cfg.pod_cgroup_root {
-            // Relative to the PINNED root fd only: never the pathname.
-            match pod_cgroup_name(uid) {
-                Ok(name) => {
-                    if let Err(e) = release_pod_cgroup_at(root.fd(), &name, &mut |_| {}) {
-                        first.get_or_insert(rt_err("remove pod cgroup", &e));
-                    }
-                }
-                Err(e) => {
-                    first.get_or_insert(e);
-                }
-            }
-        } else if self.cfg.pod_cgroup_parent.is_some() {
-            match self.offline_pod_cgroup(uid) {
-                Ok(cg) => {
-                    if let Err(e) = remove_cgroup_tree(&cg) {
-                        first.get_or_insert(rt_err("remove pod cgroup", &e));
-                    }
-                }
-                Err(e) => {
-                    first.get_or_insert(e);
-                }
-            }
-        }
-        if let Some(e) = first {
-            return Err(e);
-        }
-        // Last, and only once everything else is released: a retried offline
-        // teardown still finds the host-network marker (Astra R1 BLOCKER #2:
-        // never a CNI `DEL` on the retry).
-        self.remove_sandbox_handler(uid);
-        Ok(())
     }
 
     fn exec(&self, id: ContainerId, cmd: Vec<String>, timeout: Duration) -> Result<ExecResult> {
@@ -4369,6 +4121,7 @@ impl PodRuntime for RtPodRuntime {
         // dispatch is actually implemented in `rustkube-rt`.
         let spec = sandbox_spec(cfg)?;
         let handler = cfg.runtime_handler.clone();
+        let labels = cfg.labels.clone();
         let sysctls = sysctl::plan(&cfg.sysctls, cfg.host_network, cfg.host_ipc)?;
         let user_namespace = spec.user_ns.is_some();
         let modes = namespace_modes(&spec);
@@ -4379,6 +4132,7 @@ impl PodRuntime for RtPodRuntime {
             } else {
                 i.write_sandbox_pod_network(&uid)?;
             }
+            i.write_sandbox_labels(&uid, &labels)?;
             if !sysctls.is_empty() {
                 i.write_sandbox_sysctls_pending(&uid)?;
             }
@@ -4557,6 +4311,26 @@ impl PodRuntime for RtPodRuntime {
             .map_err(|e| rt_err("pod sandbox meta", &io::Error::other(e)))
     }
 
+    async fn sandbox_labels(
+        &self,
+        pod: &str,
+    ) -> Option<std::collections::BTreeMap<String, String>> {
+        let uid = pod_uid(pod).ok()?;
+        self.blocking(move |i| Ok(i.read_sandbox_labels(&uid)))
+            .await
+            .ok()
+            .flatten()
+    }
+
+    async fn container_image(&self, pod: &str, name: &str) -> Option<String> {
+        let uid = pod_uid(pod).ok()?;
+        let name = name.to_owned();
+        self.blocking(move |i| Ok(i.read_container_image(&uid, &name)))
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
         let inner = &self.inner;
         let need_probe = !inner.capabilities_probed.load(Ordering::Acquire);
@@ -4598,12 +4372,15 @@ impl PodRuntime for RtPodRuntime {
         let mut spec = container_spec_inner(cfg, false)?;
         require_layers(&cfg.image.layers)?;
         let layers = cfg.image.layers.clone();
+        let image = cfg.image.image.clone();
+        let owner = pod_uid(&cfg.pod_uid).ok();
         let mounts = cfg.mounts.clone();
         let devices = cfg.devices.clone();
         let profile = cfg.security.apparmor_profile.clone();
         let privileged = cfg.security.privileged;
         let cname = cfg.name.clone();
         self.blocking(move |i| {
+            i.check_launch_support(&spec)?;
             // F-289: the default profile only for an rt that applies it
             // (an adopted rc11 rt drops the create): [`rt_apparmor_profile_gated`].
             spec.apparmor_profile = rt_apparmor_profile_gated(
@@ -4627,6 +4404,9 @@ impl PodRuntime for RtPodRuntime {
             if let Some(name) = spec.apparmor_profile.as_deref() {
                 rustkube_rt::apparmor::ensure_default_loaded(name)
                     .map_err(|m| err(ErrorKind::Unsupported, "appArmorProfile", &m))?;
+            }
+            if let Some(owner) = &owner {
+                i.write_container_image(owner, &cname, &image);
             }
             i.create_container(spec, &mounts, &devices, &layers)
         })
@@ -4747,6 +4527,37 @@ impl PodRuntime for RtPodRuntime {
                 )
             })
             .map_err(|e| rt_err("update container resources", &e))
+        })
+        .await
+    }
+
+    async fn cpuset_support(&self) -> Option<bool> {
+        self.blocking(|i| {
+            Ok(connect(&i.cfg.socket)
+                .and_then(|mut c| c.cpuset_support())
+                .ok())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn single_process_oom_support(&self) -> Option<bool> {
+        self.blocking(|i| {
+            Ok(connect(&i.cfg.socket)
+                .and_then(|mut c| c.single_process_oom_support())
+                .ok())
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+
+    async fn set_container_cpuset(&self, id: &str, cpus: &str) -> Result<()> {
+        let (id, cpus) = (cid(id)?, cpus.to_owned());
+        self.blocking(move |i| {
+            i.call(REQUEST_TIMEOUT, |c| c.set_container_cpuset(id, &cpus))
+                .map_err(|e| rt_err("set container cpuset", &e))
         })
         .await
     }
@@ -4874,6 +4685,12 @@ mod tests {
     /// list, and every unscoped list fails, as rustkube-rt answers it) and
     /// a `Ready` `rb-b`.
     fn f340_scripted_rt(dir: &Path) -> PathBuf {
+        scripted_rt(dir, Some(rustkube_rt::api::CAP_SANDBOX_UNKNOWN))
+    }
+
+    /// [`f340_scripted_rt`] with capabilities `bits`; `None`: it predates the
+    /// request and drops the connection.
+    fn scripted_rt(dir: &Path, bits: Option<u64>) -> PathBuf {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
         use rustkube_rt::api::{self as rapi, ErrorCode, Frame, Request, Response};
         let sock = dir.join("rt.sock");
@@ -4930,12 +4747,10 @@ mod tests {
                                     resource_update: false,
                                 },
                             ),
-                            Request::Capabilities => (
-                                ver,
-                                Response::Capabilities {
-                                    bits: rapi::CAP_SANDBOX_UNKNOWN,
-                                },
-                            ),
+                            Request::Capabilities => {
+                                let Some(bits) = bits else { return };
+                                (ver, Response::Capabilities { bits })
+                            }
                             Request::ListSandboxesV3 => (
                                 ver,
                                 Response::SandboxesV2 {
@@ -4973,6 +4788,63 @@ mod tests {
             }
         });
         sock
+    }
+
+    /// A container that needs a CPU set or an OOM policy is only sent to an rt
+    /// that has it. The refusal names the setting; an rt that is down is an error
+    /// to retry, never a container without it.
+    #[test]
+    fn a_launch_policy_is_never_sent_to_an_rt_without_it() {
+        use rustkube_rt::api::{CAP_CPUSET, CAP_SANDBOX_UNKNOWN, CAP_SINGLE_PROCESS_OOM};
+        let pinned = ContainerSpec {
+            cpuset_cpus: "0,2".into(),
+            ..ContainerSpec::default()
+        };
+        let oom = ContainerSpec {
+            single_process_oom_kill: true,
+            ..ContainerSpec::default()
+        };
+        for (tag, bits, pins, spares) in [
+            ("predates", None, false, false),
+            ("older", Some(CAP_SANDBOX_UNKNOWN | CAP_CPUSET), true, false),
+            ("nocpuset", Some(CAP_SINGLE_PROCESS_OOM), false, true),
+            (
+                "both",
+                Some(CAP_CPUSET | CAP_SINGLE_PROCESS_OOM),
+                true,
+                true,
+            ),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("rk-krt-policy-{tag}-{}", std::process::id()));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::create_dir_all(&dir).expect("dir");
+            let rt = RtPodRuntime::new(RtRuntimeConfig {
+                socket: scripted_rt(&dir, bits),
+                state_dir: dir.clone(),
+                ..RtRuntimeConfig::default()
+            });
+            for (spec, supported, setting) in [
+                (&pinned, pins, "CPUs"),
+                (&oom, spares, "singleProcessOOMKill"),
+            ] {
+                match rt.inner.check_launch_support(spec) {
+                    Ok(()) => assert!(supported, "{tag} {setting}"),
+                    Err(e) => {
+                        assert!(!supported, "{tag}: {e}");
+                        assert_eq!(e.kind(), ErrorKind::Unsupported, "{tag}: {e}");
+                        assert!(e.to_string().contains(setting), "{tag}: {e}");
+                    }
+                }
+            }
+            std::fs::remove_dir_all(&dir).ok();
+            // Now it is gone: undecided, but nothing is asked for a plain container.
+            let e = rt.inner.check_launch_support(&oom).expect_err("down");
+            assert_ne!(e.kind(), ErrorKind::Unsupported, "{e}");
+            rt.inner
+                .check_launch_support(&ContainerSpec::default())
+                .expect("no policy");
+        }
     }
 
     /// F340-R3-10: one sandbox whose state cannot be established (`rb-a`)
@@ -5321,6 +5193,15 @@ mod tests {
         // No cgroup, or a UID that is not a single safe component: nothing.
         assert!(pod_cgroup_usage(&root, "0a1b2c3d-0000-4000-8000-00000000000f", &[]).is_none());
         assert!(pod_cgroup_usage(&root, "../etc", &[]).is_none());
+        // The `kubepods` layout: `pod<uid>/<id>`.
+        let up = "0a1b2c3d-0000-4000-8000-000000000003";
+        let pod3 = dir.join(format!("pod{up}"));
+        write(&pod3, "700\n", "0");
+        write(&pod3.join(container_id(up, "app", 0)), "100\n", "0");
+        write(&pod3.join(container_id(up, "app", 1)), "600\n", "100");
+        let u = pod_cgroup_usage(&root, up, &["app"]).expect("usage");
+        assert_eq!(u.memory_working_set, 700);
+        assert_eq!(u.containers, [("app".to_owned(), 500)]);
         // A symlinked pod directory is never followed.
         let other = "0a1b2c3d-0000-4000-8000-000000000002";
         std::os::unix::fs::symlink(&pod, dir.join(format!("pod-{other}"))).expect("ln");
@@ -5431,6 +5312,7 @@ mod tests {
             host_path: "/dev/null".to_owned(),
             container_path: c.to_owned(),
             permissions: p.to_owned(),
+            node: None,
         };
         let mut cfg = container_cfg();
         assert!(container_spec(&cfg).expect("spec").devices.is_empty());
@@ -5483,12 +5365,18 @@ mod tests {
             );
         }
         // One fd per node, opened O_PATH at create; a missing node fails.
-        let fds = open_device_nodes(&[dev("/dev/a", "r"), dev("/dev/b", "r")]).expect("open");
+        let fds = open_device_nodes(
+            &[dev("/dev/a", "r"), dev("/dev/b", "r")],
+            &std::env::temp_dir(),
+        )
+        .expect("open");
         assert_eq!(fds.len(), 2);
         let mut missing = dev("/dev/a", "r");
         missing.host_path = "/nonexistent/rk-device".to_owned();
         assert_eq!(
-            open_device_nodes(&[missing]).expect_err("missing").kind(),
+            open_device_nodes(&[missing], &std::env::temp_dir())
+                .expect_err("missing")
+                .kind(),
             ErrorKind::Runtime
         );
     }
@@ -7643,6 +7531,59 @@ mod tests {
         });
         assert!(blind.kill_pod_offline("p2", hold()).await.is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Under a `kubepods` parent a pod of this version is `pod<uid>` and one left
+    /// by an older version `pod-<uid>`: both are killed and removed, through the
+    /// path as through the pinned root, and no other pod is.
+    #[tokio::test]
+    async fn offline_teardown_covers_both_kubepods_layouts() {
+        for pinned in [false, true] {
+            let scratch = ScratchDir::new(if pinned { "kpin" } else { "kpath" });
+            let dir = scratch.path();
+            let cg = dir.join("kubepods");
+            for pod in ["podp1", "pod-p1", "podp11", "pod-p11"] {
+                std::fs::create_dir_all(cg.join(pod).join("k0-0")).expect("cgroup");
+                std::fs::write(cg.join(pod).join("cgroup.kill"), b"").expect("kill file");
+            }
+            let root = pinned.then(|| {
+                PinnedDir::new(
+                    rustix::fs::open(&cg, pinned_dir_flags(), rustix::fs::Mode::empty())
+                        .expect("pin root"),
+                )
+            });
+            let rt = RtPodRuntime::new(RtRuntimeConfig {
+                socket: dir.join("run/rt.sock"),
+                run_dir: dir.join("run"),
+                state_dir: dir.join("state"),
+                pod_cgroup_parent: Some(cg.clone()),
+                pod_cgroup_root: root,
+                ..RtRuntimeConfig::default()
+            });
+            let hold = || -> TeardownHold { Arc::new(()) };
+            rt.kill_pod_offline("p1", hold()).await.expect("kill");
+            for (pod, killed) in [
+                ("podp1", "1"),
+                ("pod-p1", "1"),
+                ("podp11", ""),
+                ("pod-p11", ""),
+            ] {
+                let kill = cg.join(pod).join("cgroup.kill");
+                let wrote = std::fs::read_to_string(&kill).expect("read");
+                assert_eq!(wrote, killed, "{pod} pinned={pinned}");
+                // On cgroupfs interface files vanish with the directory; emulate.
+                std::fs::remove_file(kill).expect("rm");
+            }
+            rt.release_pod_offline("p1", hold()).await.expect("release");
+            for (pod, left) in [
+                ("podp1", false),
+                ("pod-p1", false),
+                ("podp11", true),
+                ("pod-p11", true),
+            ] {
+                assert_eq!(cg.join(pod).exists(), left, "{pod} pinned={pinned}");
+            }
+        }
     }
 
     /// R4 P0-1 (first-pod R5): with the runtime dead and the cgroup root

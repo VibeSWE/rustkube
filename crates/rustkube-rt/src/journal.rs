@@ -918,8 +918,14 @@ fn push_ring_frame(
     }
 }
 
-fn encode_ring_event_frame(ev: &Event, full_frame: Option<Vec<u8>>) -> Option<Vec<u8>> {
+// Apply the same projection on append and after a crash. The full frame
+// has already passed the size check and is still used to rebuild state.
+fn encode_ring_event_frame(ev: &Event, full_frame: Vec<u8>) -> Vec<u8> {
     if let EventKind::ContainerCreated(spec) = &ev.kind {
+        // The legacy path-only format must survive a downgrade byte for byte.
+        if api::is_legacy_mount_table(&spec.mounts) {
+            return full_frame;
+        }
         let mut compact = (**spec).clone();
         compact_exited_spec(&mut compact);
         let compact_ev = Event {
@@ -929,14 +935,10 @@ fn encode_ring_event_frame(ev: &Event, full_frame: Option<Vec<u8>>) -> Option<Ve
         };
         let mut buf = Vec::new();
         if api::encode_event_frame(&mut buf, api::API_VERSION_V1, &compact_ev) {
-            return Some(buf);
+            return buf;
         }
     }
-    if let Some(frame) = full_frame {
-        return Some(frame);
-    }
-    let mut buf = Vec::new();
-    api::encode_event_frame(&mut buf, api::API_VERSION_V1, ev).then_some(buf)
+    full_frame
 }
 
 fn load_record_into(
@@ -954,7 +956,8 @@ fn load_record_into(
             state.apply(&ev);
             let mut buf = Vec::new();
             if api::encode_event_frame(&mut buf, api::API_VERSION_V1, &ev) {
-                push_ring_frame(ring, ring_bytes, ring_events, ring_max_bytes, ev.seq, buf);
+                let frame = encode_ring_event_frame(&ev, buf);
+                push_ring_frame(ring, ring_bytes, ring_events, ring_max_bytes, ev.seq, frame);
             } else {
                 // F-293: the state keeps the event; subscribers resync.
                 let e = replay_err(ev.seq);
@@ -1095,6 +1098,8 @@ pub fn dec_container_snapshot_tail(tail: &[u8]) -> Result<(bool, api::SpecTail),
                 devices: t.devices,
                 stop_signal: t.stop_signal,
                 oom_score_adj: t.oom_score_adj,
+                single_process_oom_kill: t.single_process_oom_kill,
+                cpuset_cpus: t.cpuset_cpus,
                 ..api::SpecTail::default()
             }
         };
@@ -1206,6 +1211,8 @@ pub fn decode_record(body: &[u8]) -> Result<Record, DecodeError> {
             spec.devices = tail.devices;
             spec.stop_signal = tail.stop_signal;
             spec.oom_score_adj = tail.oom_score_adj;
+            spec.single_process_oom_kill = tail.single_process_oom_kill;
+            spec.cpuset_cpus = tail.cpuset_cpus;
             Record::Container(Box::new(ContainerRec {
                 spec,
                 state,
@@ -1640,7 +1647,7 @@ impl Journal {
         write_res?;
         self.next_seq += 1;
         self.state.apply(&ev);
-        let ring_frame = encode_ring_event_frame(&ev, Some(frame)).unwrap_or_default();
+        let ring_frame = encode_ring_event_frame(&ev, frame);
         self.push_frame(ev.seq, ring_frame);
         if self.size > self.max_bytes {
             if let Err(e) = self.compact() {
@@ -2863,6 +2870,8 @@ mod tests {
         vec![
             (|_: &mut ContainerSpec| {}) as fn(&mut ContainerSpec),
             |s| s.cpu_shares = 512,
+            |s| s.single_process_oom_kill = true,
+            |s| s.cpuset_cpus = "1-2".into(),
             |s| s.tty = true,
             |s| s.pid_target = Some(ContainerId::new("t").unwrap()),
             |s| s.apparmor_profile = Some("deny-write".into()),
