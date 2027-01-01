@@ -310,13 +310,14 @@ fn validate_scaling_rules(rules: Option<&HPAScalingRules>, path: &FieldPath) -> 
         }
     }
     let pp = path.child("policies");
-    if rules.policies.is_empty() {
+    let policies = rules.policies.as_deref().unwrap_or_default();
+    if policies.is_empty() {
         errs.push(FieldError::required(
             &pp,
             "must specify at least one Policy",
         ));
     }
-    for (i, policy) in rules.policies.iter().enumerate() {
+    for (i, policy) in policies.iter().enumerate() {
         let ip = pp.index(i);
         if !POLICY_TYPES.contains(&policy.type_.as_str()) {
             errs.push(FieldError::not_supported(
@@ -877,7 +878,7 @@ mod tests {
         let rules = |window, select: &str, policies| HPAScalingRules {
             stabilization_window_seconds: window,
             select_policy: Some(select.to_owned()),
-            policies,
+            policies: Some(policies),
             tolerance: None,
         };
         with(rules(Some(3600), "Min", vec![policy("Pods", 1, 1800)]), &[]);

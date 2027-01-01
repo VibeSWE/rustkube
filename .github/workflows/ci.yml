@@ -36,7 +36,7 @@ env:
   # Pinned Forge release (drop-in cargo wrapper for build/test); it is also part
   # of the build-store cache key. See scripts/install-forge.sh.
   FORGE_SOURCE: ${{ vars.FORGE_SOURCE || 'fork' }}
-  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.2.4-rk1' || 'v0.2.3' }}
+  FORGE_VERSION: ${{ (vars.FORGE_SOURCE || 'fork') == 'fork' && 'v0.3.0-rk2' || 'v0.3.0' }}
 
 jobs:
   # Tier 1 — PR gate. The budget includes both compilation and test execution.
@@ -127,12 +127,14 @@ jobs:
             sudo apt-get install -y --no-install-recommends clang lld
           fi
 
+      # A different Forge backend invalidates compiled units even on the same
+      # rustc. Only matching compiler builds qualify for the warm-cache budget.
       - name: Cache lint dependencies
         if: matrix.part == 'lint'
         id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          key: tier1-lld-${{ matrix.part }}-${{ matrix.shard }}
+          key: tier1-lld-${{ matrix.part }}-${{ env.FORGE_SOURCE }}-${{ env.FORGE_VERSION }}-${{ matrix.shard }}
 
       # Dependency-only hits still rebuilt 54-158 workspace targets in
       # run 49110952916. Keep the integration binaries and fingerprints
@@ -150,10 +152,10 @@ jobs:
             ~/.cargo/git/db
             target/debug
             ${{ runner.temp }}/tier1-inputs
-          key: tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
+          key: tier1-lld-${{ matrix.part }}-${{ env.FORGE_SOURCE }}-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
           restore-keys: |
-            tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-
-            tier1-lld-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
+            tier1-lld-${{ matrix.part }}-${{ env.FORGE_SOURCE }}-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ matrix.shard }}-
+            tier1-lld-${{ matrix.part }}-${{ env.FORGE_SOURCE }}-${{ env.FORGE_VERSION }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-
 
       - name: Restore timestamps of identical Cargo inputs
         if: matrix.part == 'test'
@@ -221,7 +223,7 @@ jobs:
           # of spiking into swap while still using the parallel frontend.
           FORGE_MAX_MEMORY: "12G"
           FORGE_CODEGEN_THREADS: "2"
-          # Forge v0.2.3 compiles 100% of the workspace natively: fail fast on
+          # Forge v0.3.0 compiles 100% of the workspace natively: fail fast on
           # any unexpected LLVM fallback instead of silently degrading.
           FORGE_NO_LLVM_FALLBACK: "1"
           MALLOC_CONF: "dirty_decay_ms:0,muzzy_decay_ms:0,background_thread:false,narenas:2"

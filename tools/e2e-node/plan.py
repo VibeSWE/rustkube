@@ -24,12 +24,13 @@ Tiers:
   default  phase 1 non-[Slow] specs (parallel, no kubelet restart/reconfig/CRI/podresources)
   slow     phase 1 [Slow] specs
   all      default + slow
-  serial   pure [Serial] specs (no kubelet restart/reconfig/CRI/podresources, no [Feature:*],
-           no [Disruptive]/[Flaky]/[Alpha]); must run with --procs 1
+  serial   [Serial] specs including the default NoSwap checks on cgroup v2 (no kubelet
+           restart/reconfig/CRI/podresources, no [Disruptive]/[Flaky]/[Alpha]); --procs 1
 
-  config, restart, tls, oom, noswap, cri-write, cpu, sriov, cri-metrics, registry, runtime-outage
+  config, restart, tls, oom, cri-write, cpu, sriov, cri-metrics, registry, runtime-outage
            isolated cases, one fresh host per case per side, complete selection only,
-           serial, both sides must pass with no skips.
+           serial, both sides must pass with no skips. Every case here is outside all/serial/phase2
+           (the cgroup v2 NoSwap cases belong to serial).
 
 Ginkgo matches --focus against "<suite description> <spec text>", so a spec is selected exactly by
 `(?:^|\\s)<escaped name>$`. `--verify-e2e <e2e_node.test>` dry-runs every shard and fails unless ginkgo
@@ -76,7 +77,6 @@ ISOLATED = {
         "Device Plugin [Feature:DevicePlugin] DevicePlugin Can schedule a pod with a restartable init container ",
         "MirrorPod [FeatureGate:ChangeContainerStatusOnKubeletRestart] when kubelet restarts ",
     )),
-    "noswap": (5, ("Swap [LinuxOnly] [Feature:NodeSwap] ",)),
     # Mutate the runtime over CRI, four of them while the kubelet is stopped.
     "cri-write": (6, (
         "Containers Lifecycle when A node running restartable init containers reboots "
@@ -140,6 +140,10 @@ def exclusion_reason(name, needs=(), registered=None, *, include_serial=False):
         if t in tg:
             return t
     for t in tg:
+        # The NodeConformance swap cases read memory.swap.max with the default
+        # kubelet policy. They do not require swap space or LimitedSwap.
+        if include_serial and "Serial" in tg and "NodeConformance" in tg and t == "Feature:NodeSwap":
+            continue
         if t.startswith("Feature:"):
             return t
     for n in PHASE2_NEEDS:

@@ -769,6 +769,12 @@ pub fn proxy_controller_config(config: &ServerConfig) -> ProxyControllerConfig {
     proxy_cfg.watch_node_zone = true;
     // NodePorts on the node InternalIP take the socket-LB fast path when admissible.
     proxy_cfg.ebpf.node_addresses = vec![config.node_ip];
+    if let Some(net) = config.ipv6_node_network {
+        proxy_cfg.ebpf.node_addresses.push(net.address.into());
+        if let Ok(cidr) = rk_proxy::rk_proxy_model::IpCidr::parse(&net.pods.to_string()) {
+            proxy_cfg.proxy.cluster_cidrs.push(cidr);
+        }
+    }
     let cgroup = socket_lb_cgroup(
         config.rt_pod_cgroup_parent.as_deref(),
         config.rt_pod_cgroup_root.as_ref(),

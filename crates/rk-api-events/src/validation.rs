@@ -1,6 +1,6 @@
 //! `core/v1` and `events.k8s.io/v1` Event validation: port of
 //! `ValidateEventCreate` / `ValidateEventUpdate` / `legacyValidateEvent` from
-//! `k8s.io/kubernetes/pkg/apis/core/validation/events.go` (Kubernetes v1.37.3).
+//! `k8s.io/kubernetes/pkg/apis/core/validation/events.go` (Kubernetes v1.38.0).
 //!
 //! Upstream switches on the request `GroupVersion`
 //! (`pkg/registry/core/event/strategy.go:61-65, 78-83`,
@@ -16,6 +16,7 @@
 //! (`involvedObject`, `message`, `series.count`, ...).
 
 use crate::events_v1::Event;
+use rk_api_core::core_v1::{EventSource, ObjectReference};
 
 pub use rk_api_meta::validation::*;
 
@@ -242,6 +243,36 @@ pub fn validate_event(e: &Event) -> ErrorList {
     errs
 }
 
+/// `json.Marshal` of the internal `core.ObjectReference`
+/// (`pkg/apis/core/types.go`). `ErrorBody` renders a struct bad value this
+/// way; the internal type has no JSON tags, so the Go field names appear and
+/// empty fields are kept.
+#[cold]
+#[inline(never)]
+fn object_reference_bad(r: &ObjectReference) -> BadValue {
+    BadValue::GoSyntax(format!(
+        "{{\"Kind\":{},\"Namespace\":{},\"Name\":{},\"UID\":{},\"APIVersion\":{},\"ResourceVersion\":{},\"FieldPath\":{}}}",
+        json_quote(&r.kind),
+        json_quote(&r.namespace),
+        json_quote(&r.name),
+        json_quote(&r.uid),
+        json_quote(&r.api_version),
+        json_quote(&r.resource_version),
+        json_quote(&r.field_path),
+    ))
+}
+
+/// `json.Marshal` of the internal, untagged `core.EventSource`.
+#[cold]
+#[inline(never)]
+fn event_source_bad(s: &EventSource) -> BadValue {
+    BadValue::GoSyntax(format!(
+        "{{\"Component\":{},\"Host\":{}}}",
+        json_quote(&s.component),
+        json_quote(&s.host),
+    ))
+}
+
 fn immutable<T: PartialEq + ?Sized>(
     new: &T,
     old: &T,
@@ -254,7 +285,8 @@ fn immutable<T: PartialEq + ?Sized>(
 /// `ValidateEventUpdate` (`events.k8s.io/v1`): legacy checks, metadata
 /// update rules, series re-validation when changed, and immutability of
 /// everything but `series` (`eventTime` compared at microsecond precision).
-/// Struct-valued bad values are omitted.
+/// Struct-valued bad values are rendered as upstream's `ErrorBody` does, from
+/// the internal `core.Event` field types.
 #[must_use]
 pub fn validate_event_update(new: &Event, old: &Event) -> ErrorList {
     let mut errs = legacy_validate_event(new);
@@ -266,12 +298,11 @@ pub fn validate_event_update(new: &Event, old: &Event) -> ErrorList {
     if new.series != old.series {
         errs.append(validate_series(new));
     }
-    let omitted = || BadValue::Omitted;
     errs.append(immutable(
         &new.regarding,
         &old.regarding,
         "involvedObject",
-        omitted,
+        || object_reference_bad(&new.regarding),
     ));
     errs.append(immutable(&new.reason, &old.reason, "reason", || {
         BadValue::from(&new.reason)
@@ -283,19 +314,19 @@ pub fn validate_event_update(new: &Event, old: &Event) -> ErrorList {
         &new.deprecated_source,
         &old.deprecated_source,
         "source",
-        omitted,
+        || event_source_bad(&new.deprecated_source),
     ));
     errs.append(immutable(
         &new.deprecated_first_timestamp,
         &old.deprecated_first_timestamp,
         "firstTimestamp",
-        omitted,
+        || BadValue::from(&new.deprecated_first_timestamp),
     ));
     errs.append(immutable(
         &new.deprecated_last_timestamp,
         &old.deprecated_last_timestamp,
         "lastTimestamp",
-        omitted,
+        || BadValue::from(&new.deprecated_last_timestamp),
     ));
     errs.append(immutable(
         &new.deprecated_count,
@@ -313,11 +344,17 @@ pub fn validate_event_update(new: &Event, old: &Event) -> ErrorList {
         new.event_time.truncate_to_micros(),
         old.event_time.truncate_to_micros(),
     );
-    errs.append(immutable(&nt, &ot, "eventTime", omitted));
+    errs.append(immutable(&nt, &ot, "eventTime", || {
+        BadValue::from(&new.event_time)
+    }));
     errs.append(immutable(&new.action, &old.action, "action", || {
         BadValue::from(&new.action)
     }));
-    errs.append(immutable(&new.related, &old.related, "related", omitted));
+    errs.append(immutable(&new.related, &old.related, "related", || {
+        new.related
+            .as_deref()
+            .map_or(BadValue::Null, object_reference_bad)
+    }));
     errs.append(immutable(
         &new.reporting_controller,
         &old.reporting_controller,

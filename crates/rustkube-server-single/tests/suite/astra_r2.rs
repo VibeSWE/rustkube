@@ -2038,7 +2038,9 @@ async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
         let mut pending_pod = sample_pod("default", "persisted-pending-pod").0;
         pending_pod.metadata.uid = "persisted-pending-pod-uid".to_owned();
         pending_pod.spec.node_name.clear();
-        pending_pod.status.phase = "Pending".to_owned();
+        // Direct Raft writes bypass Pod creation. Seed the same Pending phase
+        // and immutable QoS class the API would persist before kubelet sync.
+        rk_apiserver::ApiKind::prepare_for_create(&mut pending_pod);
         let mut encoded = Vec::new();
         rk_wire::encode_protobuf(&pending_pod, &mut encoded).unwrap();
         store
@@ -2055,7 +2057,6 @@ async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
         let mut tolerant_pod = sample_pod("default", "persisted-tolerant-alpha").0;
         tolerant_pod.metadata.uid = "persisted-tolerant-alpha-uid".to_owned();
         tolerant_pod.spec.node_name.clear();
-        tolerant_pod.status.phase = "Pending".to_owned();
         let mut sel = BTreeMap::new();
         sel.insert("kubernetes.io/hostname".to_owned(), "alpha".to_owned());
         tolerant_pod.spec.node_selector = Some(sel);
@@ -2072,6 +2073,7 @@ async fn r2_p2_10_taints_abandoned_former_node_on_rename_blocking_scheduling() {
             },
         ];
         let mut encoded = Vec::new();
+        rk_apiserver::ApiKind::prepare_for_create(&mut tolerant_pod);
         rk_wire::encode_protobuf(&tolerant_pod, &mut encoded).unwrap();
         store
             .txn(TxnRequest::create(

@@ -527,7 +527,7 @@ pub(crate) struct KindOps {
     pub finish_status_update: fn(&mut ErasedObj, &ErasedObj),
     pub spec_eq: fn(&ErasedObj, &ErasedObj) -> bool,
     pub validate_update: fn(&ErasedObj, &ErasedObj) -> ErrorList,
-    pub warnings_on_update: fn(&ErasedObj, &ErasedObj) -> Vec<String>,
+    pub warnings_on_update: fn(&ErasedObj, &ErasedObj, UpdateMode) -> Vec<String>,
     pub prepare_spec_subresource: fn(&mut ErasedObj, &ErasedObj, UpdateMode),
     pub validate_spec_subresource: fn(&ErasedObj, &ErasedObj, UpdateMode) -> ErrorList,
     pub validate_status_update: fn(&ErasedObj, &ErasedObj) -> ErrorList,
@@ -635,9 +635,12 @@ pub(crate) const fn kind_ops_of<K: ApiKind>() -> &'static KindOps {
                 new.downcast_ref::<K>()
                     .validate_update(old.downcast_ref::<K>())
             },
-            warnings_on_update: |new, old| {
-                new.downcast_ref::<K>()
-                    .warnings_on_update(old.downcast_ref::<K>())
+            warnings_on_update: |new, old, mode| match mode {
+                UpdateMode::Main => new
+                    .downcast_ref::<K>()
+                    .warnings_on_update(old.downcast_ref::<K>()),
+                UpdateMode::Status => new.downcast_ref::<K>().warnings_on_status_update(),
+                _ => Vec::new(),
             },
             prepare_spec_subresource: |new, old, mode| {
                 new.downcast_mut::<K>()

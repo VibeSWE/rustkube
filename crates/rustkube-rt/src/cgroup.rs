@@ -684,7 +684,8 @@ fn weight_plan(dir: &std::fs::File, l: &LeafLimits, unset: UnsetShares) -> io::R
 ///
 /// `memory.oom.group = 1` makes an OOM kill take down the whole container (pid 1
 /// included), so the exit is `SIGKILL` + `oom_kill > 0` → `OOMKilled`, matching
-/// upstream kubelet semantics on cgroup v2. `memory.swap.max = 0` keeps the limit hard.
+/// upstream kubelet semantics on cgroup v2. The default NoSwap policy also
+/// applies to containers without a memory limit, including BestEffort pods.
 /// `cpu_shares == 0` gets the best-effort floor ([`UnsetShares::BestEffortFloor`]).
 ///
 /// Every CPU file (quota and weight) is probed **before** the first write, so
@@ -703,6 +704,13 @@ pub fn apply_limits_at(dir: &std::fs::File, l: &LeafLimits) -> io::Result<u32> {
     }
     let weight = weight_plan(dir, l, UnsetShares::BestEffortFloor)?;
     let mut f = 0;
+    // Kernels without swap accounting omit the knob. If it exists, a failed
+    // write must not silently launch the container with unlimited swap.
+    match write_at(dir, "memory.swap.max", "0") {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
     if l.memory_max > 0 {
         write_at(dir, "memory.max", &l.memory_max.to_string())?;
         let group = if l.single_process_oom_kill { "0" } else { "1" };
@@ -715,13 +723,6 @@ pub fn apply_limits_at(dir: &std::fs::File, l: &LeafLimits) -> io::Result<u32> {
     }
     if let Some(cpus) = &l.cpuset_cpus {
         write_cpuset(dir, cpus)?;
-    }
-    // NoSwap applies even to BestEffort containers with no memory.max.
-    // Kernels without swap accounting omit this file entirely.
-    match write_at(dir, "memory.swap.max", "0") {
-        Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
     }
     if l.pids_max > 0 {
         write_at(dir, "pids.max", &l.pids_max.to_string())?;
@@ -1043,6 +1044,8 @@ pub fn self_cgroup() -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    mod no_swap;
+
     use super::*;
     use proptest::prelude::*;
 

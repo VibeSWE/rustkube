@@ -50,7 +50,7 @@ use rk_api_core::{
     VolumeSource,
 };
 use rk_api_meta::{OwnerReference, Time};
-use rk_client_api::{CreateOptions, NamespaceScope, PatchBody, PatchOptions, RkClient};
+use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -63,8 +63,9 @@ use crate::patch::{
 };
 use crate::resource::{ApiKind, Kube};
 use crate::util::{
-    ControllerContext, is_already_exists, is_pod_available, is_pod_ready, new_controller_ref,
-    phase, pod_from_template, pod_ready_time, scaled_value_from_int_or_percent, time_add_secs,
+    ControllerContext, client_err, controller_ref, is_already_exists, is_not_found,
+    is_pod_available, is_pod_ready, new_controller_ref, phase, pod_from_template, pod_ready_time,
+    scaled_value_from_int_or_percent, time_add_secs,
 };
 use crate::workloads::common::{
     child_event_keys, claim_children, delete_with_uid, owner_key, until, with_labels,
@@ -660,6 +661,20 @@ where
     }
 
     async fn create_pod(&self, v: &View, ordinal: i32) -> Result<(), ControllerError> {
+        // A rapid down/up cycle can leave a Ready predecessor in the
+        // informer after it has been deleted or replaced. Check at the
+        // creation boundary, not on every steady-state reconciliation.
+        if v.monotonic && ordinal > v.start() {
+            let Some(previous) = self.live_member(&v.set, ordinal - 1).await? else {
+                return Ok(());
+            };
+            if is_terminating(&previous)
+                || !is_running_and_ready(&previous)
+                || !is_pod_available(&previous, v.set.spec.min_ready_seconds, self.ctx.now())
+            {
+                return Ok(());
+            }
+        }
         self.create_claims(&v.set, ordinal).await?;
         let (template, revision) = v.versioned(ordinal);
         let pod = new_set_pod(&v.set, template, ordinal, revision);
@@ -853,6 +868,16 @@ where
             {
                 return Ok(Step::Wait);
             }
+            // Pod and StatefulSet watches progress independently. A scale-up
+            // can have created the next ordinal just before the scale-down
+            // reached this cache. Fence claim changes as well as deletion.
+            if v.monotonic {
+                if let Some(next) = ordinal_of(pod).checked_add(1) {
+                    if self.live_member(&v.set, next).await?.is_some() {
+                        return Ok(Step::Wait);
+                    }
+                }
+            }
             self.sync_claim_owners(&v.set, pod, true).await?;
             delete_with_uid::<C, S, Pod>(&self.ctx, &pod.metadata).await?;
             if v.monotonic {
@@ -860,6 +885,31 @@ where
             }
         }
         Ok(Step::Next)
+    }
+
+    async fn live_member(
+        &self,
+        set: &StatefulSet,
+        ordinal: i32,
+    ) -> Result<Option<PodObj>, ControllerError> {
+        match self
+            .ctx
+            .client
+            .get_typed::<PodObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(set.metadata.namespace.clone()),
+                &format!("{}-{ordinal}", set.metadata.name),
+                &GetOptions::default(),
+            )
+            .await
+            .map_err(client_err)
+        {
+            Ok(p) => Ok(controller_ref(&p.metadata)
+                .is_some_and(|r| r.uid == set.metadata.uid)
+                .then_some(p)),
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Upstream `updateStatefulSetAfterInvariantEstablished`

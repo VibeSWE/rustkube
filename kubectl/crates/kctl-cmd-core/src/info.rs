@@ -44,10 +44,17 @@ impl ApiResourcesFormat {
 /// Arguments for the `api-resources` command.
 #[derive(Clone, Debug, Default)]
 pub struct ApiResourcesArgs {
-    /// Restrict output to namespaced resources.
-    pub namespaced: bool,
+    /// Restrict output to namespaced (`Some(true)`) or cluster-scoped (`Some(false)`) resources;
+    /// `None` returns both.
+    pub namespaced: Option<bool>,
     /// Restrict output to one API group (empty matches the core group).
     pub api_group: Option<String>,
+    /// Restrict output to resources supporting all specified verbs (`--verbs`).
+    pub verbs: Vec<String>,
+    /// Restrict output to resources belonging to all specified categories (`--categories`).
+    pub categories: Vec<String>,
+    /// Optional sort column (`name` or `kind`) (`--sort-by`).
+    pub sort_by: Option<String>,
     /// Suppress the header row.
     pub no_headers: bool,
     /// Output format.
@@ -140,19 +147,57 @@ fn format_row(cells: &[String], widths: &[usize]) -> String {
     line.trim_end().to_owned()
 }
 
-fn select_resources(ctx: &CommandContext, args: &ApiResourcesArgs) -> Vec<ApiResource> {
-    let group_filter = args.api_group.as_deref().filter(|value| !value.is_empty());
-    let mut chosen: BTreeMap<(String, String), &ApiResource> = BTreeMap::new();
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+enum ApiResourcesSort {
+    Default,
+    Name,
+    Kind,
+}
+
+fn parse_api_resources_sort(raw: Option<&str>) -> Result<ApiResourcesSort, CmdError> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(ApiResourcesSort::Default),
+        Some("name") => Ok(ApiResourcesSort::Name),
+        Some("kind") => Ok(ApiResourcesSort::Kind),
+        Some(_) => Err(err_cold(
+            CmdErrorKind::Usage,
+            "--sort-by accepts only name or kind",
+        )),
+    }
+}
+
+fn select_resources<'a>(
+    ctx: &'a CommandContext,
+    args: &ApiResourcesArgs,
+    sort: ApiResourcesSort,
+) -> Vec<&'a ApiResource> {
+    let group_filter = args.api_group.as_deref();
+    let supports_all = |available: &[String], required: &[String]| {
+        required
+            .iter()
+            .all(|value| value.is_empty() || available.contains(value))
+    };
+    let mut chosen: BTreeMap<(&'a str, &'a str), &'a ApiResource> = BTreeMap::new();
     for resource in ctx.mapper().list_resources() {
-        if args.namespaced && !resource.is_namespaced() {
+        if resource.verbs.is_empty() {
             continue;
+        }
+        if let Some(namespaced) = args.namespaced {
+            if resource.is_namespaced() != namespaced {
+                continue;
+            }
         }
         if let Some(group) = group_filter {
             if resource.group != group {
                 continue;
             }
         }
-        let key = (resource.group.clone(), resource.resource.clone());
+        if !supports_all(&resource.verbs, &args.verbs)
+            || !supports_all(&resource.categories, &args.categories)
+        {
+            continue;
+        }
+        let key = (resource.group.as_str(), resource.resource.as_str());
         match chosen.get(&key) {
             Some(existing) => {
                 if !existing.preferred && resource.preferred {
@@ -164,7 +209,25 @@ fn select_resources(ctx: &CommandContext, args: &ApiResourcesArgs) -> Vec<ApiRes
             }
         }
     }
-    chosen.into_values().cloned().collect()
+    let mut resources: Vec<&'a ApiResource> = chosen.into_values().collect();
+    match sort {
+        ApiResourcesSort::Default => {}
+        ApiResourcesSort::Name => resources.sort_by(|left, right| {
+            left.resource
+                .cmp(&right.resource)
+                .then_with(|| left.group.cmp(&right.group))
+                .then_with(|| left.version.cmp(&right.version))
+                .then_with(|| left.kind.cmp(&right.kind))
+        }),
+        ApiResourcesSort::Kind => resources.sort_by(|left, right| {
+            left.kind
+                .cmp(&right.kind)
+                .then_with(|| left.resource.cmp(&right.resource))
+                .then_with(|| left.group.cmp(&right.group))
+                .then_with(|| left.version.cmp(&right.version))
+        }),
+    }
+    resources
 }
 
 /// Executes `api-resources` asynchronously, refreshing discovery unless `--cached` is set.
@@ -176,10 +239,11 @@ pub async fn run_api_resources_async(
     args: &ApiResourcesArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    let sort = parse_api_resources_sort(args.sort_by.as_deref())?;
     if !args.cached && ctx.client().is_some() {
         let _ = ctx.refresh_discovery().await;
     }
-    render_api_resources(ctx, args, out)
+    render_api_resources(ctx, args, sort, out)
 }
 
 /// Executes `api-resources` and writes the formatted catalog to `out`.
@@ -194,18 +258,20 @@ pub fn run_api_resources(
     args: &ApiResourcesArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    let sort = parse_api_resources_sort(args.sort_by.as_deref())?;
     if !args.cached {
         let _ = refresh_discovery_blocking(ctx);
     }
-    render_api_resources(ctx, args, out)
+    render_api_resources(ctx, args, sort, out)
 }
 
 fn render_api_resources(
     ctx: &CommandContext,
     args: &ApiResourcesArgs,
+    sort: ApiResourcesSort,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
-    let resources = select_resources(ctx, args);
+    let resources = select_resources(ctx, args, sort);
     if args.output == ApiResourcesFormat::Name {
         let mut text = String::new();
         for resource in resources {
@@ -227,6 +293,7 @@ fn render_api_resources(
             "NAMESPACED",
             "KIND",
             "VERBS",
+            "CATEGORIES",
         ]
     } else {
         vec!["NAME", "SHORTNAMES", "APIVERSION", "NAMESPACED", "KIND"]
@@ -247,6 +314,7 @@ fn render_api_resources(
             ];
             if wide {
                 row.push(resource.verbs.join(","));
+                row.push(resource.categories.join(","));
             }
             row
         })

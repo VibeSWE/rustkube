@@ -1420,7 +1420,14 @@ fn encoder_scratch_is_reused_and_shrinks() {
 
 #[test]
 fn events_k8s_io_v1_cohabits_with_core_v1() {
-    let a = api();
+    // Freeze the age columns across the two independent Table requests.
+    struct FixedClock;
+    impl rk_apiserver::Clock for FixedClock {
+        fn now(&self) -> rk_api_meta::Time {
+            rk_api_meta::Time::from_unix_seconds(1_800_000_000)
+        }
+    }
+    let a = api().with_clock(FixedClock);
     let v1_events = "/api/v1/namespaces/ns/events";
     let ev1_events = "/apis/events.k8s.io/v1/namespaces/ns/events";
 
@@ -1567,6 +1574,35 @@ fn events_k8s_io_v1_cohabits_with_core_v1() {
         "{cols:?}"
     );
     assert_eq!(tbl["rows"].as_array().unwrap().len(), 2);
+
+    // Both served versions print the same stored events. Request the full
+    // object to check that the row still carries the requested API version.
+    let table = |base: &str| {
+        let RestReply::Response(resp) = call_raw(
+            &a,
+            Method::Get,
+            &format!("{base}/cm1.ev1?includeObject=Object"),
+            &[],
+            "",
+            "application/json;as=Table;g=meta.k8s.io;v=v1",
+        ) else {
+            panic!("expected Event table")
+        };
+        assert_eq!(resp.code, 200);
+        serde_json::from_slice::<Value>(&resp.body).unwrap()
+    };
+    let core = table(v1_events);
+    let modern = table(ev1_events);
+    assert_eq!(core["columnDefinitions"], modern["columnDefinitions"]);
+    let core_row = &core["rows"][0];
+    let modern_row = &modern["rows"][0];
+    assert_eq!(core_row["object"]["apiVersion"], "v1");
+    assert_eq!(modern_row["object"]["apiVersion"], "events.k8s.io/v1");
+    assert_eq!(core_row["cells"], modern_row["cells"]);
+    assert_eq!(modern_row["cells"][3], "configmap/cm1");
+    assert_eq!(modern_row["cells"][5], "skew.rustkube.dev/test, inst-1");
+    assert_eq!(modern_row["cells"][6], "hello from events v1");
+    assert_eq!(modern_row["cells"][8], 1);
 }
 
 /// PA-4: SSA across the cohabiting `Event` groups. Upstream's field

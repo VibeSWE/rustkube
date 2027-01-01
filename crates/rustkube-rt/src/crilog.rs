@@ -1262,9 +1262,8 @@ mod tests {
     /// over-`MAX_PARTIAL` / unicode / split-UTF-8 lines, `flush_partial`, `finish`)
     /// followed by `push_rfc3339_nanos` of every [`golden_times`] instant.
     #[test]
-    #[ignore = "golden pending pin"]
     fn golden_written_log_bytes() {
-        const GOLDEN: u64 = 0; // owner pins from 87613e85
+        const GOLDEN: u64 = 0x2aed_c0df_6e05_854e;
         let dir = tmpdir("golden");
         let live = dir.join("ctr").join("0.log");
         let policy = RotationPolicy {

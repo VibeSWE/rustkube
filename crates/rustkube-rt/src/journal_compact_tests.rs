@@ -292,6 +292,12 @@ fn ring_stores_compact_container_created_while_state_keeps_full_spec() {
     assert_eq!(ring_spec.pod_uid.as_ref(), Some(&pod));
     assert!(ring_spec.env.is_empty() && ring_spec.argv.is_empty());
     let frame_before = ring_entry.frame.to_vec();
+    // A crash before compaction leaves the full creation record on disk.
+    // Reopening must restore the launch data without changing subscriber bytes.
+    drop(j);
+    let (mut j, _) = Journal::open(&dir, limits).unwrap();
+    assert_eq!(&*j.entry(ev.seq).unwrap().frame, frame_before.as_slice());
+    assert_eq!(j.state().containers[&id].spec.argv, spec.argv);
     // Active state still retains the full spec before and after compaction + reopen.
     assert_eq!(j.state().containers[&id].spec.env, spec.env);
     j.compact().unwrap();

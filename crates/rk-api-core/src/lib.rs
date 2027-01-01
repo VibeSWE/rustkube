@@ -20,6 +20,7 @@
 
 pub mod defaults;
 pub mod resource;
+pub mod restart;
 pub mod template;
 pub mod validation;
 pub mod warnings;

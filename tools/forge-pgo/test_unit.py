@@ -80,7 +80,7 @@ class Checks(unittest.TestCase):
 
     def test_environment_requires_dev_and_no_fallback(self):
         env = dict(FORGE_RUSTC='r', FORGE_CARGO='c', FORGE_BACKEND='b', FORGE_NO_LLVM_FALLBACK='1',
-                   RUSTKUBE_FORGE_VERSION='v0.2.3')
+                   RUSTKUBE_FORGE_VERSION='v0.3.0')
         self.assertIsNone(forge_pgo.check_environment(env))
         self.assertIn('RUSTKUBE_FORGE_VERSION', forge_pgo.check_environment({**env, 'RUSTKUBE_FORGE_VERSION': ''}))
         self.assertIn('./dev release', forge_pgo.check_environment({**env, 'FORGE_BACKEND': ''}))
@@ -155,7 +155,7 @@ class Launcher(unittest.TestCase):
 
     def test_unwind_tables_default_depends_on_forge_source(self):
         self.assertIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'fork'}, 'linux'))
-        self.assertIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_VERSION': 'v0.2.4-rk1'}, 'linux'))
+        self.assertIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_VERSION': 'v0.3.0-rk2'}, 'linux'))
         self.assertNotIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'fork', 'RUSTKUBE_UNWIND_TABLES': '1'}, 'linux'))
         self.assertNotIn('-Cforce-unwind-tables=no', forge_pgo.use_pass_args({'RUSTKUBE_FORGE_SOURCE': 'upstream'}, 'linux'))
 

@@ -13,7 +13,7 @@
 #   readWriteOncePod                                SINGLE_NODE_MULTI_WRITER (SINGLE_NODE_SINGLE_WRITER)
 #   block: false              capability_error refuses raw block volumes
 #   fsGroup: true             CSIDriver fsGroupPolicy: File, so the kubelet applies fsGroup ownership
-#   snapshotDataSource: false the provisioner does not resolve VolumeSnapshot references
+#   snapshotDataSource: false the default lab lacks a snapshotter (use local-csi-snapshot.testdriver.yaml)
 #   pvcDataSource: true       same-namespace filesystem PVC clones on the source node (CLONE_VOLUME)
 #   capacity: false           CSIDriver storageCapacity: false (no CSIStorageCapacity objects)
 #   RWX, volumeLimits: false  node-local; max_volumes_per_node 0 (unlimited)

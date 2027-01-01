@@ -1001,6 +1001,8 @@ async fn rest_hpa_scales_a_deployment_on_resource_and_external_metrics() {
             .as_ref()
             .unwrap()
             .policies
+            .as_ref()
+            .unwrap()
             .len(),
         2,
         "the apiserver defaults behavior.scaleUp"

@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::LazyLock;
 
 use rk_admission::AdmissionObject;
 use rk_api_core::template::drop_disabled_template_fields;
@@ -81,6 +82,13 @@ pub mod types {
 }
 
 use types::*;
+
+mod network_warnings;
+
+// These paths are immutable across requests, including for successful updates.
+static METADATA_PATH: LazyLock<FieldPath> = LazyLock::new(|| FieldPath::new("metadata"));
+static ANNOTATIONS_PATH: LazyLock<FieldPath> = LazyLock::new(|| METADATA_PATH.child("annotations"));
+static STATUS_PATH: LazyLock<FieldPath> = LazyLock::new(|| FieldPath::new("status"));
 
 /// Upstream `rest.GarbageCollectionPolicy`
 /// (`k8s.io/apiserver/pkg/registry/rest/delete.go`).
@@ -186,7 +194,7 @@ pub trait ApiKind:
 
     /// `PrepareForCreate` steps that need the object's final identity (the
     /// assigned `uid` and the, possibly generated, name): a `Job`'s generated
-    /// selector and pod-template labels. Runs once the name is known and
+    /// selector and pod-template labels, or a Namespace name label. Runs once the name is known and
     /// again, with the name it replaces in `renamed_from`, when a
     /// `generateName` collision renames the object.
     fn prepare_named(&mut self, _renamed_from: Option<&str>) {}
@@ -329,7 +337,7 @@ pub trait ApiKind:
 
     /// `ValidateUpdate`.
     fn validate_update(&self, old: &Self) -> ErrorList {
-        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+        validate_object_meta_update(self.meta(), old.meta(), &METADATA_PATH)
     }
 
     /// API-level deprecation warning (`Warning: 299 - "<msg>"`) emitted on
@@ -345,6 +353,11 @@ pub trait ApiKind:
     /// Strategy `WarningsOnUpdate`: non-fatal `Warning` response headers on
     /// successful main-resource update.
     fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Status subresources have a separate warning strategy from main updates.
+    fn warnings_on_status_update(&self) -> Vec<String> {
         Vec::new()
     }
 
@@ -372,12 +385,12 @@ pub trait ApiKind:
     /// `/status` `ValidateUpdate` (`ValidateObjectMetaUpdate` plus the
     /// kind's status rules, e.g. non-negative replica counts).
     fn validate_status_update(&self, old: &Self) -> ErrorList {
-        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+        validate_object_meta_update(self.meta(), old.meta(), &METADATA_PATH)
     }
 
     /// `namespaces/finalize` `ValidateUpdate`.
     fn validate_finalize_update(&self, old: &Self) -> ErrorList {
-        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+        validate_object_meta_update(self.meta(), old.meta(), &METADATA_PATH)
     }
 
     /// `PrepareForCreate` steps that need the authenticated requester
@@ -397,7 +410,7 @@ pub trait ApiKind:
 
     /// `/approval` `ValidateUpdate`.
     fn validate_approval_update(&self, old: &Self) -> ErrorList {
-        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+        validate_object_meta_update(self.meta(), old.meta(), &METADATA_PATH)
     }
 
     /// `/ephemeralcontainers` `PrepareForUpdate`: `self` is a copy of the stored
@@ -407,7 +420,7 @@ pub trait ApiKind:
 
     /// `/ephemeralcontainers` `ValidateUpdate`.
     fn validate_ephemeral_containers_update(&self, old: &Self) -> ErrorList {
-        validate_object_meta_update(self.meta(), old.meta(), &FieldPath::new("metadata"))
+        validate_object_meta_update(self.meta(), old.meta(), &METADATA_PATH)
     }
 
     /// Upstream `certificates/approval` + `certificates/signing` admission:
@@ -719,6 +732,15 @@ macro_rules! spec_eq {
 }
 
 macro_rules! printer_table {
+    ($printer:ident) => {
+        fn table(
+            items: &[Self],
+            list: Option<&ListMeta>,
+            opts: &TableOptions,
+        ) -> Result<Table, WireError> {
+            crate::table::$printer(items, list, opts)
+        }
+    };
     () => {
         fn table(
             items: &[Self],
@@ -981,36 +1003,30 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
     /// `pkg/api/pod/util.go:498` compatibility for pre-existing invalid values,
     /// mirror-pod and legacy AppArmor annotation immutability), rejection of
     /// terminal-to-active phase transitions (`Succeeded`/`Failed` ->
-    /// non-terminal), `validatePodResourceClaimStatuses`, and the checks on
-    /// `observedGeneration` and `extraNodeAllocatableResources`.
+    /// non-terminal), and the core Pod status and container transition checks.
     fn validate_status_update(&self, old: &Self) -> ErrorList {
-        let mp = FieldPath::new("metadata");
-        let mut errs = validate_object_meta_update(&self.metadata, &old.metadata, &mp);
+        let mut errs = validate_object_meta_update(&self.metadata, &old.metadata, &METADATA_PATH);
         errs.append(
             rk_api_core::validation::validate_pod_specific_annotation_updates(
                 self,
                 old,
-                &mp.child("annotations"),
+                &ANNOTATIONS_PATH,
             ),
         );
         if matches!(old.status.phase.as_str(), "Succeeded" | "Failed")
             && !matches!(self.status.phase.as_str(), "Succeeded" | "Failed")
         {
             errs.push(FieldError::invalid(
-                &FieldPath::new("status").child("phase"),
+                &STATUS_PATH.child("phase"),
                 self.status.phase.as_str(),
                 "cannot transition from terminal phase to non-terminal phase",
             ));
         }
-        errs.append(validate_pod_resource_claim_statuses(
-            &self.status.resource_claim_statuses,
-            &self.spec.resource_claims,
-            &FieldPath::new("status").child("resourceClaimStatuses"),
-        ));
-        errs.append(rk_api_core::validation::validate_pod_status(
+        errs.append(rk_api_core::validation::validate_pod_status_update(
             &self.status,
+            &old.status,
             &self.spec,
-            &FieldPath::new("status"),
+            &STATUS_PATH,
         ));
         errs
     }
@@ -1059,6 +1075,20 @@ api_kind!(Pod, rk_api_core::PodList, PODS {
 });
 
 api_kind!(Service, rk_api_core::ServiceList, SERVICES {
+    fn warnings_on_create(&self) -> Vec<String> {
+        network_warnings::service(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        network_warnings::service(self)
+    }
+
+    fn warnings_on_status_update(&self) -> Vec<String> {
+        network_warnings::load_balancer_status(
+            self.status.load_balancer.ingress.iter().map(|entry| entry.ip.as_str()),
+        )
+    }
+
     const RAW_PROTO_PASSTHROUGH: bool = false;
     defaults!(rk_api_core::defaults::apply_defaults_service);
     validators!(
@@ -1118,6 +1148,14 @@ api_kind!(Endpoints, rk_api_core::EndpointsList, ENDPOINTS {
         rk_api_core::validation::validate_endpoints,
         rk_api_core::validation::validate_endpoints_update
     );
+    fn warnings_on_create(&self) -> Vec<String> {
+        network_warnings::endpoints(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        network_warnings::endpoints(self)
+    }
+
     printer_table!();
 });
 
@@ -1180,7 +1218,7 @@ api_kind!(Secret, rk_api_core::SecretList, SECRETS {
 });
 
 /// Canonicalizes `ServiceAccount.secrets[]` entries to `{name}` only,
-/// matching upstream `pkg/registry/core/serviceaccount/strategy.go` (`Canonicalize`).
+/// matching upstream `pkg/registry/core/serviceaccount/strategy.go` (`cleanSecretReferences`).
 fn canonicalize_service_account_secrets(sa: &mut ServiceAccount) {
     for secret in &mut sa.secrets {
         let name = core::mem::take(&mut secret.name);
@@ -1191,6 +1229,13 @@ fn canonicalize_service_account_secrets(sa: &mut ServiceAccount) {
     }
 }
 
+fn has_mountable_secrets_annotation(sa: &ServiceAccount) -> bool {
+    sa.metadata
+        .annotations
+        .as_ref()
+        .is_some_and(|a| a.contains_key(rk_admission::ENFORCE_MOUNTABLE_SECRETS_ANNOTATION))
+}
+
 api_kind!(ServiceAccount, rk_api_core::ServiceAccountList, SERVICEACCOUNTS {
     validators!(
         rk_api_core::validation::validate_service_account,
@@ -1198,6 +1243,22 @@ api_kind!(ServiceAccount, rk_api_core::ServiceAccountList, SERVICEACCOUNTS {
     );
     printer_table!();
     admission_variant!(ServiceAccount);
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        if has_mountable_secrets_annotation(self) {
+            vec![format!("metadata.annotations[{}]: deprecated in v1.32+; prefer separate namespaces to isolate access to mounted secrets", rk_admission::ENFORCE_MOUNTABLE_SECRETS_ANNOTATION)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn warnings_on_update(&self, old: &Self) -> Vec<String> {
+        if has_mountable_secrets_annotation(old) {
+            Vec::new()
+        } else {
+            self.warnings_on_create()
+        }
+    }
 
     fn prepare_for_create(&mut self) {
         canonicalize_service_account_secrets(self);
@@ -1220,6 +1281,10 @@ api_kind!(Namespace, rk_api_core::NamespaceList, NAMESPACES {
 
     fn prepare_for_create(&mut self) {
         rk_api_core::defaults::prepare_namespace_for_create(self);
+    }
+
+    fn prepare_named(&mut self, _renamed_from: Option<&str>) {
+        rk_api_core::defaults::ensure_namespace_name_label(self);
     }
 
     fn prepare_for_update(&mut self, old: &Self) {
@@ -1348,6 +1413,10 @@ api_kind!(Node, rk_api_core::NodeList, NODES {
         drop_node_cgroup_namespaces(&mut self.status, Some(&old));
     }
 
+    fn validate_status_update(&self, old: &Self) -> ErrorList {
+        rk_api_core::validation::validate_node_status_update(self, old)
+    }
+
     /// `nodeStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
 
@@ -1409,7 +1478,7 @@ fn pv_reclaim_marker_create_errors(pv: &PersistentVolume) -> ErrorList {
     let mut errs = ErrorList::new();
     if has_pv_reclaim_in_progress(&pv.metadata) {
         errs.push(FieldError::forbidden(
-            &FieldPath::new("metadata").child("annotations"),
+            &ANNOTATIONS_PATH,
             "local.csi.rustkube.io/reclaim-in-progress cannot be set on create",
         ));
     }
@@ -1440,14 +1509,14 @@ fn pv_reclaim_marker_update_errors(new: &PersistentVolume, old: &PersistentVolum
             && (old.status.phase == "Released" || old.metadata.deletion_timestamp.is_some());
         if !eligible {
             errs.push(FieldError::forbidden(
-                &FieldPath::new("metadata").child("annotations"),
+                &ANNOTATIONS_PATH,
                 "local.csi.rustkube.io/reclaim-in-progress can only be set on a Released or deleting Delete-policy PersistentVolume",
             ));
         }
     } else if old_reclaiming {
         if !new_reclaiming {
             errs.push(FieldError::forbidden(
-                &FieldPath::new("metadata").child("annotations"),
+                &ANNOTATIONS_PATH,
                 "local.csi.rustkube.io/reclaim-in-progress cannot be removed once reclaim has started",
             ));
         }
@@ -1470,7 +1539,7 @@ pub fn validate_pv_status_update(new: &PersistentVolume, old: &PersistentVolume)
         validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
     if has_pv_reclaim_in_progress(&new.metadata) != has_pv_reclaim_in_progress(&old.metadata) {
         errs.push(FieldError::forbidden(
-            &FieldPath::new("metadata").child("annotations"),
+            &ANNOTATIONS_PATH,
             "local.csi.rustkube.io/reclaim-in-progress cannot be added or removed via /status",
         ));
     }
@@ -1581,7 +1650,8 @@ pub fn validate_pvc_create(pvc: &PersistentVolumeClaim) -> ErrorList {
 /// for bound claims, `resources.requests` (expansion) and
 /// `volumeAttributesClassName`; `resources.requests.storage` may only shrink
 /// while it stays above `status.capacity` (`RecoverVolumeExpansionFailure`,
-/// GA since v1.34).
+/// GA since v1.34). `volumeAttributesClassName` may not be cleared once
+/// `status.currentVolumeAttributesClassName` is set.
 #[must_use]
 pub fn validate_pvc_update(new: &PersistentVolumeClaim, old: &PersistentVolumeClaim) -> ErrorList {
     let mut errs =
@@ -1658,10 +1728,9 @@ pub fn validate_pvc_update(new: &PersistentVolumeClaim, old: &PersistentVolumeCl
         if n.cmp(o).is_lt() {
             // Missing `old.status.capacity.storage` is the zero quantity in
             // upstream Go (a zero `resource.Quantity`), not a forbidden shrink.
-            let cap = storage_request(old.status.capacity.as_ref())
-                .cloned()
-                .unwrap_or_default();
-            if !n.cmp(&cap).is_gt() {
+            let zero = Quantity::default();
+            let cap = storage_request(old.status.capacity.as_ref()).unwrap_or(&zero);
+            if !n.cmp(cap).is_gt() {
                 errs.push(FieldError::forbidden(
                     &FieldPath::new("spec")
                         .child("resources")
@@ -1670,6 +1739,33 @@ pub fn validate_pvc_update(new: &PersistentVolumeClaim, old: &PersistentVolumeCl
                     "field can not be less than status.capacity",
                 ));
             }
+        }
+    }
+    // Upstream reports this field separately from the general spec error.
+    if new.spec.volume_mode != old.spec.volume_mode {
+        errs.push(FieldError::immutable(
+            &FieldPath::new("volumeMode"),
+            BadValue::opt_str(new.spec.volume_mode.as_deref()),
+        ));
+    }
+    // Once a class was applied it can be changed but not removed.
+    if old.status.current_volume_attributes_class_name.is_some()
+        && new.spec.volume_attributes_class_name != old.spec.volume_attributes_class_name
+    {
+        let detail = match new.spec.volume_attributes_class_name.as_deref() {
+            None => Some(
+                "update to nil is forbidden when status.currentVolumeAttributesClassName is not nil",
+            ),
+            Some("") => Some(
+                "update to empty string is forbidden when status.currentVolumeAttributesClassName is not nil",
+            ),
+            Some(_) => None,
+        };
+        if let Some(detail) = detail {
+            errs.push(FieldError::forbidden(
+                &FieldPath::new("spec").child("volumeAttributesClassName"),
+                detail,
+            ));
         }
     }
     errs
@@ -1844,7 +1940,7 @@ api_kind!(Event, rk_api_core::EventList, EVENTS {
         match rk_wire::decode_protobuf::<Self>(raw, opts) {
             Ok(core) => Ok(core),
             Err(primary_err) => rk_wire::decode_protobuf::<EventV1>(raw, opts)
-                .map(|v1| event_v1_to_core(&v1))
+                .map(event_v1_to_core)
                 .map_err(|_fallback_err| primary_err),
         }
     }
@@ -1861,7 +1957,7 @@ api_kind!(Event, rk_api_core::EventList, EVENTS {
         if api_version == "events.k8s.io/v1" && (kind.is_empty() || kind == "Event") {
             Some(
                 rk_wire::decode_json::<EventV1>(raw, opts, warnings)
-                    .map(|v1| event_v1_to_core(&v1)),
+                    .map(event_v1_to_core),
             )
         } else {
             None
@@ -1897,7 +1993,49 @@ api_kind!(ResourceQuota, rk_api_core::ResourceQuotaList, RESOURCEQUOTAS {
 
     /// `resourcequotaStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
+    /// Only on create: upstream `WarningsOnUpdate` returns none, for the main
+    /// resource and `/status`.
+    fn warnings_on_create(&self) -> Vec<String> {
+        resource_quota_warnings_on_create(self)
+    }
 });
+
+/// Upstream `resourcequotaStrategy.WarningsOnCreate`
+/// (`pkg/registry/core/resourcequota/strategy.go`, Kubernetes v1.38.0): a
+/// request quota above the limit quota of the same resource. The bare `cpu`
+/// and `memory` names count only when their `requests.` name is absent.
+fn resource_quota_warnings_on_create(quota: &rk_api_core::ResourceQuota) -> Vec<String> {
+    const CHECKED: [(&str, Option<&str>, &str); 4] = [
+        ("requests.cpu", Some("cpu"), "limits.cpu"),
+        ("requests.memory", Some("memory"), "limits.memory"),
+        ("requests.storage", None, "limits.storage"),
+        (
+            "requests.ephemeral-storage",
+            None,
+            "limits.ephemeral-storage",
+        ),
+    ];
+    let Some(hard) = quota.spec.hard.as_ref() else {
+        return Vec::new();
+    };
+    let mut warnings = Vec::new();
+    for (prefixed, bare, limit_name) in CHECKED {
+        let Some((request_name, request)) = [Some(prefixed), bare]
+            .into_iter()
+            .flatten()
+            .find_map(|name| hard.get(name).map(|q| (name, q)))
+        else {
+            continue;
+        };
+        if let Some(limit) = hard.get(limit_name).filter(|limit| request > *limit) {
+            warnings.push(format!(
+                "ResourceQuota {request_name} ({request}) should be less than {limit_name} ({limit})"
+            ));
+        }
+    }
+    warnings
+}
 
 /// Upstream `ValidateResourceQuota` / `ValidateResourceQuotaUpdate` /
 /// `ValidateResourceQuotaStatusUpdate` (`pkg/apis/core/validation`,
@@ -1914,7 +2052,8 @@ pub mod quota_validation {
     use rk_api_core::{ResourceQuota, ResourceQuotaSpec, ScopedResourceSelectorRequirement};
     use rk_api_meta::Quantity;
     use rk_api_meta::validation::{
-        BadValue, ErrorList, FieldError, FieldPath, is_qualified_name, validate_object_meta_update,
+        BadValue, ErrorList, FieldError, FieldPath, is_qualified_name, json_quote,
+        json_string_list, validate_object_meta_update,
     };
 
     use super::validate_meta;
@@ -2012,45 +2151,38 @@ pub mod quota_validation {
         }
     }
 
-    /// Go `%#v` of a `[]core.ResourceQuotaScope`.
-    fn go_scopes(scopes: &[String]) -> BadValue {
-        go_slice("[]core.ResourceQuotaScope", scopes)
+    /// A named string type (`core.ResourceName`, `core.ResourceQuotaScope`,
+    /// `core.ScopeSelectorOperator`): `Error.ErrorBody` prints only a plain
+    /// `string` with `%q` and everything else through `json.Marshal`.
+    fn named_string(s: &str) -> BadValue {
+        BadValue::GoSyntax(json_quote(s))
     }
 
-    fn go_slice(ty: &str, items: &[String]) -> BadValue {
-        BadValue::GoSyntax(go_slice_text(ty, items))
+    /// `json.Marshal` of a string-typed slice. An empty list is a nil slice
+    /// (`null`) here, since the decoded object does not tell the two apart.
+    fn json_list(items: &[String]) -> BadValue {
+        BadValue::string_list((!items.is_empty()).then_some(items))
     }
 
-    /// Go `%#v` of a string-typed slice (`T(nil)` when empty).
-    fn go_slice_text(ty: &str, items: &[String]) -> String {
-        if items.is_empty() {
-            return format!("{ty}(nil)");
-        }
-        let quoted: Vec<String> = items.iter().map(|s| format!("{s:?}")).collect();
-        format!("{ty}{{{}}}", quoted.join(", "))
-    }
-
-    /// Go `%#v` of a `core.ScopeSelector`.
-    fn go_selector(exprs: &[ScopedResourceSelectorRequirement]) -> BadValue {
+    /// `json.Marshal` of the internal `core.ScopeSelector`, whose fields have
+    /// no JSON tags and so keep their Go names.
+    fn json_selector(exprs: &[ScopedResourceSelectorRequirement]) -> BadValue {
         let reqs: Vec<String> = exprs
             .iter()
             .map(|r| {
-                let values = go_slice_text("[]string", &r.values);
+                let values = if r.values.is_empty() {
+                    "null".to_owned()
+                } else {
+                    json_string_list(&r.values)
+                };
                 format!(
-                    "core.ScopedResourceSelectorRequirement{{ScopeName:{:?}, Operator:{:?}, Values:{values}}}",
-                    r.scope_name, r.operator
+                    "{{\"ScopeName\":{},\"Operator\":{},\"Values\":{values}}}",
+                    json_quote(&r.scope_name),
+                    json_quote(&r.operator)
                 )
             })
             .collect();
-        let list = if reqs.is_empty() {
-            "[]core.ScopedResourceSelectorRequirement(nil)".to_owned()
-        } else {
-            format!(
-                "[]core.ScopedResourceSelectorRequirement{{{}}}",
-                reqs.join(", ")
-            )
-        };
-        BadValue::GoSyntax(format!("core.ScopeSelector{{MatchExpressions:{list}}}"))
+        BadValue::GoSyntax(format!("{{\"MatchExpressions\":[{}]}}", reqs.join(",")))
     }
 
     /// `ValidateResourceQuotaResourceName` (`validateResourceName` plus the
@@ -2059,7 +2191,7 @@ pub mod quota_validation {
         let msgs = is_qualified_name(name);
         if !msgs.is_empty() {
             for m in msgs {
-                errs.push(FieldError::invalid(path, name, m));
+                errs.push(FieldError::invalid(path, named_string(name), m));
             }
         } else if !(name.contains('/')
             || STANDARD_RESOURCES.contains(&name)
@@ -2067,14 +2199,14 @@ pub mod quota_validation {
         {
             errs.push(FieldError::invalid(
                 path,
-                name,
+                named_string(name),
                 "must be a standard resource type or fully qualified",
             ));
         }
         if !name.contains('/') && !is_standard_quota_resource(name) {
             errs.push(FieldError::invalid(
                 path,
-                name,
+                named_string(name),
                 "must be a standard resource for quota",
             ));
         }
@@ -2124,7 +2256,7 @@ pub mod quota_validation {
             if !STANDARD_SCOPES.contains(&scope.as_str()) {
                 errs.push(FieldError::invalid(
                     &path,
-                    go_scopes(&spec.scopes),
+                    json_list(&spec.scopes),
                     "unsupported scope",
                 ));
             }
@@ -2132,7 +2264,7 @@ pub mod quota_validation {
                 if is_standard_quota_resource(k) && !scope_valid_for_resource(scope, k) {
                     errs.push(FieldError::invalid(
                         &path,
-                        go_scopes(&spec.scopes),
+                        json_list(&spec.scopes),
                         "unsupported scope applied to resource",
                     ));
                 }
@@ -2142,7 +2274,7 @@ pub mod quota_validation {
         if conflicting(&seen) {
             errs.push(FieldError::invalid(
                 &path,
-                go_scopes(&spec.scopes),
+                json_list(&spec.scopes),
                 "conflicting scopes",
             ));
         }
@@ -2163,7 +2295,7 @@ pub mod quota_validation {
         if !STANDARD_SCOPES.contains(&req.scope_name.as_str()) {
             errs.push(FieldError::invalid(
                 &path.child("scopeName"),
-                &req.scope_name,
+                named_string(&req.scope_name),
                 "unsupported scope",
             ));
         }
@@ -2171,7 +2303,7 @@ pub mod quota_validation {
             if is_standard_quota_resource(k) && !scope_valid_for_resource(&req.scope_name, k) {
                 errs.push(FieldError::invalid(
                     path,
-                    go_selector(exprs),
+                    json_selector(exprs),
                     "unsupported scope applied to resource",
                 ));
             }
@@ -2187,7 +2319,7 @@ pub mod quota_validation {
         {
             errs.push(FieldError::invalid(
                 &path.child("operator"),
-                &req.operator,
+                named_string(&req.operator),
                 "must be 'Exists' when scope is any of ResourceQuotaScopeTerminating, ResourceQuotaScopeNotTerminating, ResourceQuotaScopeBestEffort, ResourceQuotaScopeNotBestEffort or ResourceQuotaScopeCrossNamespacePodAffinity",
             ));
         }
@@ -2199,14 +2331,14 @@ pub mod quota_validation {
             "Exists" | "DoesNotExist" if !req.values.is_empty() => {
                 errs.push(FieldError::invalid(
                     &path.child("values"),
-                    go_slice("[]string", &req.values),
+                    json_list(&req.values),
                     "must be no value when `operator` is 'Exist' or 'DoesNotExist' for scope selector",
                 ));
             }
             "In" | "NotIn" | "Exists" | "DoesNotExist" => {}
             _ => errs.push(FieldError::invalid(
                 &path.child("operator"),
-                &req.operator,
+                named_string(&req.operator),
                 "not a valid selector operator",
             )),
         }
@@ -2226,7 +2358,7 @@ pub mod quota_validation {
         if conflicting(&seen) {
             errs.push(FieldError::invalid(
                 &path,
-                go_scopes(&spec.scopes),
+                json_list(&spec.scopes),
                 "conflicting scopes",
             ));
         }
@@ -2288,7 +2420,7 @@ pub mod quota_validation {
         if new_scopes != old_scopes {
             errs.push(FieldError::invalid(
                 &FieldPath::new("spec").child("scopes"),
-                go_scopes(&new.spec.scopes),
+                json_list(&new.spec.scopes),
                 "field is immutable",
             ));
         }
@@ -3752,7 +3884,27 @@ api_kind!(Lease, rk_api_coordination::LeaseList, LEASES {
     );
     printer_table!();
     admission_variant!(Lease);
+
+    /// `leaseStrategy.PrepareForCreate` with `CoordinatedLeaderElection` off
+    /// (its v1.38 default).
+    fn prepare_for_create(&mut self) {
+        self.spec.strategy = None;
+        self.spec.preferred_holder = None;
+    }
+
+    /// `leaseStrategy.PrepareForUpdate` with `CoordinatedLeaderElection` off:
+    /// each field stays writable only while the stored Lease sets it.
+    fn prepare_for_update(&mut self, old: &Self) {
+        if old.spec.strategy.is_none() {
+            self.spec.strategy = None;
+        }
+        if old.spec.preferred_holder.is_none() {
+            self.spec.preferred_holder = None;
+        }
+    }
 });
+
+mod endpoint_slice;
 
 api_kind!(EndpointSlice, rk_api_discovery::EndpointSliceList, ENDPOINTSLICES {
     defaults!(rk_api_discovery::defaults::apply_defaults_endpoint_slice);
@@ -3762,68 +3914,89 @@ api_kind!(EndpointSlice, rk_api_discovery::EndpointSliceList, ENDPOINTSLICES {
     );
     printer_table!();
 
+    fn prepare_for_create(&mut self) {
+        for ep in self.endpoints.iter_mut().flatten() {
+            ep.deprecated_topology = None;
+        }
+    }
+
+    fn prepare_for_update(&mut self, old: &Self) {
+        endpoint_slice::drop_topology_on_update(self, old);
+    }
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        network_warnings::endpoint_slice(self, true)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        network_warnings::endpoint_slice(self, false)
+    }
+
     fn spec_eq(&self, old: &Self) -> bool {
         self.address_type == old.address_type
+            && rk_api_core::semantic_eq(&self.metadata.labels, &old.metadata.labels)
             && rk_api_core::semantic_eq(&self.endpoints, &old.endpoints)
             && rk_api_core::semantic_eq(&self.ports, &old.ports)
     }
 });
 
-/// Converts `events.k8s.io/v1` `Event` into the storage version (`core/v1` `Event`).
-fn event_v1_to_core(v1: &EventV1) -> Event {
-    // `metadata.managedFields` is copied verbatim, entries keep their own
-    // `apiVersion` (upstream conversion copies `ObjectMeta` as is).
-    let metadata = v1.metadata.clone();
-    Event {
-        type_meta: TypeMeta::new("v1", "Event"),
-        metadata,
-        involved_object: v1.regarding.clone(),
-        reason: v1.reason.clone(),
-        message: v1.note.clone(),
-        source: v1.deprecated_source.clone(),
-        first_timestamp: v1.deprecated_first_timestamp,
-        last_timestamp: v1.deprecated_last_timestamp,
-        count: v1.deprecated_count,
-        type_: v1.type_.clone(),
-        event_time: v1.event_time,
+/// These fields have the same Rust types in both APIs. Moving them also
+/// preserves managedFields entries with their original API versions.
+/// TypeMeta and the version-specific EventSeries are handled separately.
+fn swap_event_fields(core: &mut Event, v1: &mut EventV1) {
+    use std::mem::swap;
+    swap(&mut core.metadata, &mut v1.metadata);
+    swap(&mut core.involved_object, &mut v1.regarding);
+    swap(&mut core.reason, &mut v1.reason);
+    swap(&mut core.message, &mut v1.note);
+    swap(&mut core.source, &mut v1.deprecated_source);
+    swap(
+        &mut core.first_timestamp,
+        &mut v1.deprecated_first_timestamp,
+    );
+    swap(&mut core.last_timestamp, &mut v1.deprecated_last_timestamp);
+    swap(&mut core.count, &mut v1.deprecated_count);
+    swap(&mut core.type_, &mut v1.type_);
+    swap(&mut core.event_time, &mut v1.event_time);
+    swap(&mut core.action, &mut v1.action);
+    swap(&mut core.related, &mut v1.related);
+    swap(&mut core.reporting_component, &mut v1.reporting_controller);
+    swap(&mut core.reporting_instance, &mut v1.reporting_instance);
+}
+
+fn take_core_event(v1: &mut EventV1) -> Event {
+    let mut core = Event {
         series: v1.series.as_deref().map(|s| {
             Box::new(rk_api_core::EventSeries {
                 count: s.count,
                 last_observed_time: s.last_observed_time,
             })
         }),
-        action: v1.action.clone(),
-        related: v1.related.clone(),
-        reporting_component: v1.reporting_controller.clone(),
-        reporting_instance: v1.reporting_instance.clone(),
-    }
+        ..Event::default()
+    };
+    swap_event_fields(&mut core, v1);
+    core
 }
 
-/// Converts the storage version (`core/v1` `Event`) into `events.k8s.io/v1` `Event`.
-fn core_to_event_v1(core: Event) -> EventV1 {
-    EventV1 {
+fn event_v1_to_core(mut v1: EventV1) -> Event {
+    let mut core = take_core_event(&mut v1);
+    core.type_meta = TypeMeta::new("v1", "Event");
+    core
+}
+
+fn core_to_event_v1(mut core: Event) -> EventV1 {
+    let mut v1 = EventV1 {
         type_meta: TypeMeta::new("events.k8s.io/v1", "Event"),
-        metadata: core.metadata,
-        event_time: core.event_time,
-        series: core.series.map(|s| {
+        series: core.series.as_deref().map(|s| {
             Box::new(rk_api_events::EventSeries {
                 count: s.count,
                 last_observed_time: s.last_observed_time,
             })
         }),
-        reporting_controller: core.reporting_component,
-        reporting_instance: core.reporting_instance,
-        action: core.action,
-        reason: core.reason,
-        regarding: core.involved_object,
-        related: core.related,
-        note: core.message,
-        type_: core.type_,
-        deprecated_source: core.source,
-        deprecated_first_timestamp: core.first_timestamp,
-        deprecated_last_timestamp: core.last_timestamp,
-        deprecated_count: core.count,
-    }
+        ..EventV1::default()
+    };
+    swap_event_fields(&mut core, &mut v1);
+    v1
 }
 
 api_kind!(EventV1, rk_api_events::EventList, EVENTS_V1 {
@@ -3854,8 +4027,11 @@ api_kind!(EventV1, rk_api_events::EventList, EVENTS_V1 {
     }
 
     fn encode_for_storage(&mut self, out: &mut Vec<u8>) -> Result<(), WireError> {
-        let core = event_v1_to_core(self);
-        rk_wire::encode_protobuf(&core, out)
+        // Restore the caller's payload on both success and encoding error.
+        let mut core = take_core_event(self);
+        let result = rk_wire::encode_protobuf_as(&core, "v1", "Event", out);
+        swap_event_fields(&mut core, self);
+        result
     }
 
     const SUPPORTS_ALTERNATE_JSON: bool = true;
@@ -3952,6 +4128,12 @@ api_kind!(ClusterRoleBinding, rk_api_rbac::ClusterRoleBindingList, CLUSTERROLEBI
 // ---------------------------------------------------------------------------
 
 api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
+    fn warnings_on_status_update(&self) -> Vec<String> {
+        network_warnings::load_balancer_status(
+            self.status.load_balancer.ingress.iter().map(|entry| entry.ip.as_str()),
+        )
+    }
+
     admission_variant!(Ingress);
     validators!(
         rk_api_networking::validation::validate_ingress_create,
@@ -3996,6 +4178,14 @@ api_kind!(Ingress, rk_api_networking::IngressList, INGRESSES {
 });
 
 api_kind!(NetworkPolicy, rk_api_networking::NetworkPolicyList, NETWORKPOLICIES {
+    fn warnings_on_create(&self) -> Vec<String> {
+        network_warnings::network_policy(self)
+    }
+
+    fn warnings_on_update(&self, _old: &Self) -> Vec<String> {
+        network_warnings::network_policy(self)
+    }
+
     defaults!(rk_api_networking::defaults::apply_defaults_network_policy);
     validators!(
         rk_api_networking::validation::validate_network_policy,
@@ -4105,7 +4295,10 @@ api_kind!(ServiceCIDR, rk_api_networking::ServiceCIDRList, SERVICECIDRS {
 // policy/v1 + autoscaling/v1
 // ---------------------------------------------------------------------------
 
+mod pdb;
+
 api_kind!(PodDisruptionBudget, rk_api_policy::PodDisruptionBudgetList, PODDISRUPTIONBUDGETS {
+    validators!(pdb::validate, pdb::validate_update);
     fn table(
         items: &[Self],
         list: Option<&ListMeta>,
@@ -4121,12 +4314,17 @@ api_kind!(PodDisruptionBudget, rk_api_policy::PodDisruptionBudgetList, PODDISRUP
 
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         let st = &self.status;
-        StatusRules::new(&self.metadata, &old.metadata)
+        let mut rules = StatusRules::new(&self.metadata, &old.metadata);
+        if !st.conditions.is_empty() {
+            dra_conditions(&st.conditions, &rules.path.child("conditions"), &mut rules.errs);
+        }
+        // policy/v1 validates observedGeneration on each condition. Only
+        // the four budget counters have a top-level nonnegative rule.
+        rules
             .nonneg("disruptionsAllowed", st.disruptions_allowed.into())
             .nonneg("currentHealthy", st.current_healthy.into())
             .nonneg("desiredHealthy", st.desired_healthy.into())
             .nonneg("expectedPods", st.expected_pods.into())
-            .nonneg("observedGeneration", st.observed_generation)
             .finish()
     }
 });
@@ -4326,6 +4524,14 @@ api_kind!(CronJob, rk_api_batch::CronJobList, CRONJOBS {
         crate::table::cron_job(items, list, opts)
     }
     spec_eq!();
+
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_api_batch::warnings::warnings_on_create_cron_job(self)
+    }
+
+    fn warnings_on_update(&self, old: &Self) -> Vec<String> {
+        rk_api_batch::warnings::warnings_on_update_cron_job(self, old)
+    }
 
     /// `cronJobStatusStrategy`: `spec` is reset; metadata stays writable.
     /// Upstream runs no validation on a CronJob `/status` write beyond the
@@ -4618,7 +4824,13 @@ api_kind!(
         rk_api_storage::warnings::warnings_for_csi_storage_capacity(self)
     }
 
-    default_table!();
+    fn table(
+        items: &[Self],
+        list: Option<&ListMeta>,
+        opts: &TableOptions,
+    ) -> Result<Table, WireError> {
+        crate::table::csi_storage_capacity(items, list, opts)
+    }
 });
 
 api_kind!(
@@ -5267,7 +5479,7 @@ mod admission_config {
 api_kind!(MutatingWebhookConfiguration, rk_api_admissionregistration::MutatingWebhookConfigurationList, MUTATINGWEBHOOKCONFIGURATIONS {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_webhook_configuration);
     validators!(admission_config::mwc, admission_config::mwc_update);
-    default_table!();
+    printer_table!(mutating_webhook_configuration);
 
     /// `mutatingWebhookConfigurationStrategy`: any `webhooks` change bumps
     /// `metadata.generation`.
@@ -5279,7 +5491,7 @@ api_kind!(MutatingWebhookConfiguration, rk_api_admissionregistration::MutatingWe
 api_kind!(ValidatingWebhookConfiguration, rk_api_admissionregistration::ValidatingWebhookConfigurationList, VALIDATINGWEBHOOKCONFIGURATIONS {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_webhook_configuration);
     validators!(admission_config::vwc, admission_config::vwc_update);
-    default_table!();
+    printer_table!(validating_webhook_configuration);
 
     /// `validatingWebhookConfigurationStrategy`: any `webhooks` change bumps
     /// `metadata.generation`.
@@ -5291,7 +5503,7 @@ api_kind!(ValidatingWebhookConfiguration, rk_api_admissionregistration::Validati
 api_kind!(ValidatingAdmissionPolicy, rk_api_admissionregistration::ValidatingAdmissionPolicyList, VALIDATINGADMISSIONPOLICIES {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_admission_policy);
     validators!(admission_config::vap, admission_config::vap_update);
-    default_table!();
+    printer_table!(validating_admission_policy);
     status_kind!(reset);
     spec_eq!();
 
@@ -5303,7 +5515,7 @@ api_kind!(ValidatingAdmissionPolicy, rk_api_admissionregistration::ValidatingAdm
 api_kind!(ValidatingAdmissionPolicyBinding, rk_api_admissionregistration::ValidatingAdmissionPolicyBindingList, VALIDATINGADMISSIONPOLICYBINDINGS {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_validating_admission_policy_binding);
     validators!(admission_config::vapb, admission_config::vapb_update);
-    default_table!();
+    printer_table!(validating_admission_policy_binding);
     spec_eq!();
 
     fn admission_param(&self) -> Option<AdmissionParamObject<'_>> {
@@ -5314,7 +5526,7 @@ api_kind!(ValidatingAdmissionPolicyBinding, rk_api_admissionregistration::Valida
 api_kind!(MutatingAdmissionPolicy, rk_api_admissionregistration::MutatingAdmissionPolicyList, MUTATINGADMISSIONPOLICIES {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_admission_policy);
     validators!(admission_config::map, admission_config::map_update);
-    default_table!();
+    printer_table!(mutating_admission_policy);
     spec_eq!();
 
     fn admission_param(&self) -> Option<AdmissionParamObject<'_>> {
@@ -5325,7 +5537,7 @@ api_kind!(MutatingAdmissionPolicy, rk_api_admissionregistration::MutatingAdmissi
 api_kind!(MutatingAdmissionPolicyBinding, rk_api_admissionregistration::MutatingAdmissionPolicyBindingList, MUTATINGADMISSIONPOLICYBINDINGS {
     defaults!(rk_api_admissionregistration::defaults::apply_defaults_mutating_admission_policy_binding);
     validators!(admission_config::mapb, admission_config::mapb_update);
-    default_table!();
+    printer_table!(mutating_admission_policy_binding);
     spec_eq!();
 
     fn admission_param(&self) -> Option<AdmissionParamObject<'_>> {
@@ -5525,14 +5737,13 @@ pub fn validate_storage_version_migration_status_update(
 }
 
 // `storageversionmigration` strategy (KEP-4192): the status is reset on
-// create and kept on main updates; `/status` keeps `spec`. No printer
-// columns upstream (the default `Name` / `Created At` table).
+// create and kept on main updates; `/status` keeps `spec`.
 api_kind!(StorageVersionMigration, rk_api_storagemigration::StorageVersionMigrationList, STORAGEVERSIONMIGRATIONS {
     validators!(
         validate_storage_version_migration,
         validate_storage_version_migration_update
     );
-    default_table!();
+    printer_table!(storage_version_migration);
     status_kind!(reset);
 
     /// `storageVersionMigrationStatusStrategy`
@@ -5620,7 +5831,7 @@ api_kind!(
         validate_resource_claim_template,
         validate_resource_claim_template_update
     );
-    default_table!();
+    printer_table!(resource_claim_template);
     spec_eq!();
 
     /// `SetObjectDefaults_ResourceClaimTemplate`.
@@ -5664,7 +5875,7 @@ fn dra_driver_case_warnings(driver: &str) -> Vec<String> {
 api_kind!(ResourceSlice, rk_api_resource::ResourceSliceList, RESOURCESLICES {
     admission_variant!(ResourceSlice);
     validators!(validate_resource_slice, validate_resource_slice_update);
-    default_table!();
+    printer_table!(resource_slice);
     spec_eq!();
 
     fn warnings_on_create(&self) -> Vec<String> {
@@ -5795,7 +6006,7 @@ mod tests {
         core.metadata.managed_fields.clone_from(&entries);
         let v1 = core_to_event_v1(core);
         assert_eq!(v1.metadata.managed_fields, entries);
-        assert_eq!(event_v1_to_core(&v1).metadata.managed_fields, entries);
+        assert_eq!(event_v1_to_core(v1).metadata.managed_fields, entries);
     }
 
     /// `rk-scheduler-preemption-dra` R4 P1-10: the `validateRawExtension`

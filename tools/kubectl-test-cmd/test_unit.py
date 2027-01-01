@@ -7,6 +7,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -271,6 +272,40 @@ class FilesTest(unittest.TestCase):
             r = subprocess.run(["bash", str(HERE / "upstream-test-cmd.sh"), "--w", d, "--what-file", str(w),
                                 "--out", str(pathlib.Path(d) / "o")], capture_output=True, text=True)
             self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+
+    def test_rustkube_shard_keeps_apiserver_cert_private(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            lib = root / "k8s/hack/lib"
+            lib.mkdir(parents=True)
+            for name in ("init.sh", "test.sh"):
+                (lib / name).touch()
+            script = root / "rk-test-cmd.sh"
+            script.write_text((HERE / script.name).read_text())
+            (root / "s.what").write_text("kubectl_config_set\n")
+            # Stand in for the driver and its prerequisites. Never start or kill a server.
+            (root / "rk-driver.sh").write_text(
+                'set -eu\necho shard > "$TMPDIR/apiserver.crt"\n'
+                'test -z "${LC_ALL-}${LC_MESSAGES-}${LANGUAGE-}${V-}" && test "$LANG" = C.UTF-8 || exit 9\n'
+                'test ! -e "$KUBECONFIG" || exit 10\n'
+                'echo isolated > "$KUBECONFIG"\n'
+                'echo "$TMPDIR" > "$ARTIFACTS/cert-dir"\n'
+                'echo "<testsuites/>" > "$KUBE_JUNIT_REPORT_DIR/junit_test-cmd.xml"\n')
+            for cmd in ("id", "pkill", "curl", "openssl"):
+                stub = root / cmd
+                stub.write_text("#!/bin/sh\necho 1000\n")
+                stub.chmod(0o755)
+            cert = root / "apiserver.crt"
+            cert.write_text("existing\n")
+            env = dict(os.environ, PATH=d + os.pathsep + os.environ["PATH"], RUNNER_TEMP=d, TMPDIR=d,
+                       LC_ALL="C", LC_MESSAGES="C", LANGUAGE="fr", V=d, KUBECONFIG=str(cert))
+            r = subprocess.run(["bash", script, "--w", d, "--bin", root / "id",
+                                "--what-file", root / "s.what", "--out", root / "out"],
+                               env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(cert.read_text(), "existing\n")
+            self.assertFalse(list(root.glob("kubectl-config.*")))
+            self.assertFalse(pathlib.Path((root / "out/artifacts/cert-dir").read_text().strip()).exists())
 
     def test_no_markdown_and_no_private_identifiers(self) -> None:
         self.assertEqual([p for p in HERE.rglob("*") if p.suffix.lower() in (".md", ".markdown")], [])

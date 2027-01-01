@@ -1,5 +1,5 @@
-//! `batch/v1` Job strategy warnings: port of `jobStrategy.WarningsOnCreate` /
-//! `WarningsOnUpdate` (`pkg/registry/batch/job/strategy.go`) and
+//! `batch/v1` Job and CronJob strategy warnings: ports of `WarningsOnCreate` /
+//! `WarningsOnUpdate` (`pkg/registry/batch/{job,cronjob}/strategy.go`) and
 //! `WarningsForJobSpec` (`pkg/api/job/warnings.go`, Kubernetes v1.38).
 
 use std::collections::BTreeSet;
@@ -12,7 +12,7 @@ use rk_api_core::warnings::{deprecated_node_label_message, warnings_for_node_sel
 use rk_api_meta::Quantity;
 use rk_api_meta::validation::{FieldPath, is_dns1123_label};
 
-use crate::batch_v1::{Job, JobSpec};
+use crate::batch_v1::{CronJob, Job, JobSpec};
 use crate::defaults::COMPLETION_MODE_INDEXED;
 
 const COMPLETIONS_SOFT_LIMIT: i32 = 100_000;
@@ -38,16 +38,21 @@ const DEPRECATED_POD_ANNOTATIONS: [(&str, &str); 3] = [
 /// DNS-1123 label (e.g. contains dots), plus [`warnings_for_job_spec`].
 #[must_use]
 pub fn warnings_on_create_job(job: &Job) -> Vec<String> {
-    let mut warnings = Vec::new();
-    let msgs = is_dns1123_label(&job.metadata.name);
-    if !msgs.is_empty() {
-        warnings.push(format!(
-            "metadata.name: this is used in Pod names and hostnames, which can result in surprising behavior; a DNS label is recommended: [{}]",
-            msgs.join(" ")
-        ));
-    }
+    let mut warnings = warnings_for_name(&job.metadata.name);
     warnings.extend(warnings_for_job_spec(&FieldPath::new("spec"), &job.spec));
     warnings
+}
+
+/// The DNS-1123 label recommendation shared by Jobs and CronJobs.
+fn warnings_for_name(name: &str) -> Vec<String> {
+    let msgs = is_dns1123_label(name);
+    if msgs.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "metadata.name: this is used in Pod names and hostnames, which can result in surprising behavior; a DNS label is recommended: [{}]",
+        msgs.join(" ")
+    )]
 }
 
 /// `jobStrategy.WarningsOnUpdate`: warns on `spec` when `metadata.generation`
@@ -59,6 +64,43 @@ pub fn warnings_on_update_job(new: &Job, old: &Job) -> Vec<String> {
     } else {
         Vec::new()
     }
+}
+
+fn cron_job_spec_path() -> FieldPath {
+    FieldPath::new("spec").child("jobTemplate").child("spec")
+}
+
+/// `cronJobStrategy.WarningsOnCreate`: the name warning of
+/// [`warnings_on_create_job`], plus [`warnings_for_job_spec`] on the job
+/// template.
+#[must_use]
+pub fn warnings_on_create_cron_job(cj: &CronJob) -> Vec<String> {
+    let mut warnings = warnings_for_name(&cj.metadata.name);
+    warnings.extend(warnings_for_job_spec(
+        &cron_job_spec_path(),
+        &cj.spec.job_template.spec,
+    ));
+    warnings
+}
+
+/// `cronJobStrategy.WarningsOnUpdate`: warns on the job template when
+/// `metadata.generation` changed, and on every update while the schedule
+/// (still) embeds a time zone.
+#[must_use]
+pub fn warnings_on_update_cron_job(new: &CronJob, old: &CronJob) -> Vec<String> {
+    let mut warnings = if new.metadata.generation != old.metadata.generation {
+        warnings_for_job_spec(&cron_job_spec_path(), &new.spec.job_template.spec)
+    } else {
+        Vec::new()
+    };
+    if new.spec.schedule.contains("TZ") {
+        // `spec.spec.schedule` is upstream's path (`NewPath("spec", "spec", "schedule")`).
+        warnings.push(
+            "cannot use TZ or CRON_TZ in spec.spec.schedule, use timeZone instead, see https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/ for more details"
+                .to_owned(),
+        );
+    }
+    warnings
 }
 
 /// `job.WarningsForJobSpec`: Indexed Job high completions+parallelism warning
@@ -546,6 +588,47 @@ mod tests {
                 "spec.template.spec.nodeSelector[beta.kubernetes.io/os]: deprecated since v1.14; use \"kubernetes.io/os\" instead"
             ]
         );
+    }
+
+    #[test]
+    fn cron_job_warns_on_name_and_job_template() {
+        const NODE_LABEL: &str = "spec.jobTemplate.spec.template.spec.nodeSelector[beta.kubernetes.io/os]: deprecated since v1.14; use \"kubernetes.io/os\" instead";
+        let mut old = CronJob::default();
+        old.metadata.name = "my.dotted.cron".to_owned();
+        old.metadata.generation = 1;
+        old.spec.schedule = "0 * * * *".to_owned();
+        let mut new = old.clone();
+        new.spec.job_template.spec.template.spec.node_selector = Some(
+            [("beta.kubernetes.io/os".to_owned(), "linux".to_owned())]
+                .into_iter()
+                .collect(),
+        );
+
+        let w = warnings_on_create_cron_job(&new);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("metadata.name: this is used in Pod names and hostnames"));
+        assert_eq!(w[1], NODE_LABEL);
+
+        assert!(warnings_on_update_cron_job(&new, &old).is_empty());
+        new.metadata.generation = 2;
+        assert_eq!(warnings_on_update_cron_job(&new, &old), [NODE_LABEL]);
+    }
+
+    #[test]
+    fn cron_job_schedule_time_zone_warns_on_every_update() {
+        const SCHEDULE_TZ: &str = "cannot use TZ or CRON_TZ in spec.spec.schedule, use timeZone instead, see https://kubernetes.io/docs/concepts/workloads/controllers/cron-jobs/ for more details";
+        let mut cj = CronJob::default();
+        cj.metadata.name = "cron".to_owned();
+        for schedule in ["TZ=UTC 0 * * * *", "CRON_TZ=UTC 0 * * * *"] {
+            cj.spec.schedule = schedule.to_owned();
+            // Creation rejects these schedules instead of warning.
+            assert!(warnings_on_create_cron_job(&cj).is_empty());
+            // Unchanged generation: a metadata-only update still warns.
+            assert_eq!(warnings_on_update_cron_job(&cj, &cj), [SCHEDULE_TZ]);
+        }
+        let old = cj.clone();
+        cj.spec.schedule = "0 * * * *".to_owned();
+        assert!(warnings_on_update_cron_job(&cj, &old).is_empty());
     }
 
     #[test]

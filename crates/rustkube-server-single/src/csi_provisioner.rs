@@ -66,7 +66,11 @@ use rk_informer::{
     InformerConfig, OverflowPolicy, SharedInformerFactory, ShutdownSignal, SubscriptionConfig,
 };
 
+mod attributes;
+mod ownership;
+use ownership::{NodeOwnership, pv_node_ownership};
 pub mod resize;
+mod snapshot;
 
 /// Provisioner names served by the built-in driver.
 pub const PROVISIONERS: [&str; 2] = [DRIVER_NAME, LOCAL_PATH_PROVISIONER];
@@ -412,19 +416,30 @@ fn access_mode(modes: &[String]) -> AccessModeKind {
     }
 }
 
-/// Kubernetes may mirror one reference into the other. Validate both so
-/// an unsupported or conflicting reference never falls back to empty storage.
-fn clone_source_name(pvc: &PersistentVolumeClaim) -> Result<Option<&str>, String> {
-    fn validate<'a>(group: Option<&str>, kind: &str, name: &'a str) -> Result<&'a str, String> {
-        if kind != "PersistentVolumeClaim" || !group.unwrap_or_default().is_empty() {
-            return Err(format!(
-                "{DRIVER_NAME} supports only core PersistentVolumeClaim data sources, got {kind} in group {group:?}"
-            ));
-        }
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DataSource<'a> {
+    Claim(&'a str),
+    Snapshot(&'a str),
+}
+
+/// Kubernetes may mirror one reference into the other. Compare the complete
+/// typed references so conflicting kinds never provision empty storage.
+fn data_source(pvc: &PersistentVolumeClaim) -> Result<Option<DataSource<'_>>, String> {
+    fn validate<'a>(
+        group: Option<&str>,
+        kind: &str,
+        name: &'a str,
+    ) -> Result<DataSource<'a>, String> {
         if name.is_empty() {
-            return Err("clone source PVC name is required".to_owned());
+            return Err("data source name is required".to_owned());
         }
-        Ok(name)
+        match (group.unwrap_or_default(), kind) {
+            ("", "PersistentVolumeClaim") => Ok(DataSource::Claim(name)),
+            (snapshot::GROUP, "VolumeSnapshot") => Ok(DataSource::Snapshot(name)),
+            _ => Err(format!(
+                "unsupported {DRIVER_NAME} data source {kind} in group {group:?}"
+            )),
+        }
     }
 
     let mut source = None;
@@ -443,19 +458,21 @@ fn clone_source_name(pvc: &PersistentVolumeClaim) -> Result<Option<&str>, String
         }
         let name = validate(ds.api_group.as_deref(), &ds.kind, &ds.name)?;
         if source.is_some_and(|s| s != name) {
-            return Err("dataSource and dataSourceRef name different PVCs".to_owned());
+            return Err("dataSource and dataSourceRef refer to different sources".to_owned());
         }
         source = Some(name);
     }
     Ok(source)
 }
 
-fn claim_requirements(pvc: &PersistentVolumeClaim) -> Result<(i64, Option<&str>), String> {
+fn claim_requirements(
+    pvc: &PersistentVolumeClaim,
+) -> Result<(i64, Option<DataSource<'_>>), String> {
     if let Some(mode) = pvc
         .spec
         .volume_mode
         .as_deref()
-        .filter(|m| *m != "Filesystem")
+        .filter(|m| *m != "Filesystem" && !(*m == "Block" && rk_csi_local::block_enabled()))
     {
         return Err(format!("{DRIVER_NAME} does not support volumeMode {mode}"));
     }
@@ -464,10 +481,13 @@ fn claim_requirements(pvc: &PersistentVolumeClaim) -> Result<(i64, Option<&str>)
             "{DRIVER_NAME} does not support dynamic provisioning for claims with a label selector"
         ));
     }
-    Ok((storage_request_bytes(pvc)?, clone_source_name(pvc)?))
+    Ok((storage_request_bytes(pvc)?, data_source(pvc)?))
 }
 
 fn volume_capability(pvc: &PersistentVolumeClaim, class: &StorageClass) -> VolumeCapability {
+    if pvc.spec.volume_mode.as_deref() == Some("Block") {
+        return VolumeCapability::block(access_mode(&pvc.spec.access_modes));
+    }
     VolumeCapability::mount(
         &fs_type_of(class),
         class.mount_options.clone(),
@@ -491,7 +511,7 @@ pub fn create_volume_request(
 ) -> Result<CreateVolumeRequest, String> {
     let (bytes, source) = claim_requirements(pvc)?;
     if source.is_some() {
-        return Err("PVC cloning requires a resolved source volume".to_owned());
+        return Err("provisioning requires a resolved data source".to_owned());
     }
     Ok(volume_request(name, pvc, class, bytes, None))
 }
@@ -586,6 +606,7 @@ pub fn build_pv(
             ..ObjectMeta::default()
         },
         spec: PersistentVolumeSpec {
+            volume_attributes_class_name: pvc.spec.volume_attributes_class_name.clone(),
             capacity: Some(BTreeMap::from([(
                 "storage".to_owned(),
                 Quantity::new(bytes, Format::BinarySI),
@@ -594,7 +615,11 @@ pub fn build_pv(
                 csi: Some(Box::new(CSIPersistentVolumeSource {
                     driver: DRIVER_NAME.to_owned(),
                     volume_handle: volume.volume_id.clone(),
-                    fs_type: fs_type_of(class),
+                    fs_type: if pvc.spec.volume_mode.as_deref() == Some("Block") {
+                        String::new()
+                    } else {
+                        fs_type_of(class)
+                    },
                     volume_attributes: context,
                     ..CSIPersistentVolumeSource::default()
                 })),
@@ -631,7 +656,6 @@ pub fn build_pv(
                     }]),
                 })),
             })),
-            ..PersistentVolumeSpec::default()
         },
         ..PersistentVolume::default()
     }
@@ -650,218 +674,6 @@ pub enum VolumeDecision {
     /// Our `Delete` PV whose `volumeHandle` is not its own name: refused
     /// (it could name another PV's data).
     Forged(String),
-}
-
-/// Whether a PV's required `nodeAffinity` positively and exclusively pins it
-/// to `node`, strictly excludes `node` (pins to other node(s)), or does not
-/// establish exclusive ownership (missing, empty/contradictory, unbounded, or
-/// multi-node affinity).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum NodeOwnership {
-    ExclusiveLocal,
-    OtherNode,
-    NotExclusive,
-}
-
-/// How one `nodeSelectorTerm` relates to `node`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TermOwnership {
-    /// The term can match no node (empty, contradictory, or unsatisfiable).
-    Empty,
-    /// A single key positively pins the term to exactly `[node]`.
-    Exclusive,
-    /// The term can never match `node`.
-    Excludes,
-    /// The term may match `node` and possibly other nodes.
-    Shared,
-}
-
-/// Constraints collected for one node-identifying key. Every constraint stays
-/// attached to its own key: a `NotIn` on one key never narrows an `In` set on
-/// another (an absent label satisfies `NotIn` on any node that does not carry
-/// it, exactly as the scheduler's `MatchNodeSelectorTerms` evaluates it).
-#[derive(Default)]
-struct KeyConstraint<'a> {
-    allowed: Option<BTreeSet<&'a str>>,
-    excluded: BTreeSet<&'a str>,
-}
-
-impl<'a> KeyConstraint<'a> {
-    fn add_in(&mut self, values: &'a [String]) {
-        let vals: BTreeSet<&str> = values.iter().map(String::as_str).collect();
-        match &mut self.allowed {
-            Some(cur) => cur.retain(|v| vals.contains(v)),
-            None => self.allowed = Some(vals),
-        }
-    }
-
-    fn add_not_in(&mut self, values: &'a [String]) {
-        self.excluded.extend(values.iter().map(String::as_str));
-    }
-
-    /// The node names this key alone admits (`None`: unbounded).
-    fn admitted(&self) -> Option<BTreeSet<&'a str>> {
-        self.allowed.as_ref().map(|set| {
-            set.iter()
-                .copied()
-                .filter(|v| !self.excluded.contains(v))
-                .collect()
-        })
-    }
-}
-
-/// Key ids for the per-key constraint map: (`is_field`, key).
-const KEY_HOSTNAME: (bool, &str) = (false, LABEL_HOSTNAME);
-const KEY_TOPOLOGY: (bool, &str) = (false, TOPOLOGY_KEY);
-const KEY_NODE_NAME: (bool, &str) = (true, "metadata.name");
-
-/// Classifies `term` against `node`. Only `kubernetes.io/hostname`,
-/// [`TOPOLOGY_KEY`] (label values are node names) and the `metadata.name`
-/// field identify nodes; any other requirement can only narrow the term and
-/// is ignored (never widening the inferred node set). Exclusive ownership is
-/// proven only when a *single* key positively pins the term to `[node]`.
-fn term_ownership(term: &NodeSelectorTerm, node: &str) -> TermOwnership {
-    if term.match_expressions.is_empty() && term.match_fields.is_empty() {
-        return TermOwnership::Empty;
-    }
-    let mut keys: BTreeMap<(bool, &str), KeyConstraint<'_>> = BTreeMap::new();
-    let mut absent_keys: BTreeSet<&str> = BTreeSet::new();
-    let mut present_keys: BTreeSet<&str> = BTreeSet::new();
-
-    for req in &term.match_expressions {
-        let id = if req.key == LABEL_HOSTNAME {
-            KEY_HOSTNAME
-        } else if req.key == TOPOLOGY_KEY {
-            KEY_TOPOLOGY
-        } else {
-            continue;
-        };
-        match req.operator.as_str() {
-            "In" => {
-                if req.values.is_empty() {
-                    return TermOwnership::Empty;
-                }
-                present_keys.insert(req.key.as_str());
-                keys.entry(id).or_default().add_in(&req.values);
-            }
-            "NotIn" => keys.entry(id).or_default().add_not_in(&req.values),
-            "Exists" | "Gt" | "Lt" => {
-                present_keys.insert(req.key.as_str());
-            }
-            // Satisfiable by any node lacking the label (the scheduler's
-            // `MatchNodeSelectorTerms` never assumes `kubernetes.io/hostname`
-            // is set), so it is only `Empty` when the same term also requires
-            // the key to be present (`In`/`Exists`/`Gt`/`Lt`, checked below).
-            "DoesNotExist" => {
-                absent_keys.insert(req.key.as_str());
-            }
-            _ => return TermOwnership::Empty,
-        }
-    }
-
-    for req in &term.match_fields {
-        if req.key != "metadata.name" {
-            // Only `metadata.name` is populated on Node field selectors; other
-            // keys evaluate as missing (`None`).
-            match req.operator.as_str() {
-                "NotIn" | "DoesNotExist" => continue,
-                _ => return TermOwnership::Empty,
-            }
-        }
-        match req.operator.as_str() {
-            "In" => {
-                if req.values.is_empty() {
-                    return TermOwnership::Empty;
-                }
-                keys.entry(KEY_NODE_NAME).or_default().add_in(&req.values);
-            }
-            "NotIn" => keys
-                .entry(KEY_NODE_NAME)
-                .or_default()
-                .add_not_in(&req.values),
-            "Exists" | "Gt" | "Lt" => {}
-            _ => return TermOwnership::Empty,
-        }
-    }
-
-    if present_keys.iter().any(|k| absent_keys.contains(k)) {
-        return TermOwnership::Empty;
-    }
-
-    let mut pins_local = false;
-    let mut excludes_local = false;
-    for (id, c) in &keys {
-        if let Some(set) = c.admitted() {
-            if set.is_empty() {
-                return TermOwnership::Empty;
-            }
-            let admits_local = set.contains(node);
-            excludes_local |= !admits_local;
-            pins_local |= admits_local && set.len() == 1;
-        } else if *id != KEY_TOPOLOGY
-            && (id.0 || !absent_keys.contains(id.1))
-            && c.excluded.contains(node)
-        {
-            // `NotIn` alone only excludes `node` for keys every node is
-            // expected to carry (`metadata.name`, and the kubelet-set
-            // hostname label); an absent topology label satisfies it, as
-            // does a hostname this term requires to be absent.
-            excludes_local = true;
-        }
-    }
-    if excludes_local {
-        TermOwnership::Excludes
-    } else if pins_local {
-        TermOwnership::Exclusive
-    } else {
-        TermOwnership::Shared
-    }
-}
-
-fn pv_node_ownership(pv: &PersistentVolume, node: &str) -> NodeOwnership {
-    let terms = pv
-        .spec
-        .node_affinity
-        .as_deref()
-        .and_then(|a| a.required.as_deref())
-        .and_then(|r| r.node_selector_terms.as_deref());
-    let Some(terms) = terms.filter(|t| !t.is_empty()) else {
-        return NodeOwnership::NotExclusive;
-    };
-    let mut any_non_empty = false;
-    let mut all_exclude_node = true;
-    let mut all_exclusive = true;
-
-    for term in terms {
-        match term_ownership(term, node) {
-            TermOwnership::Empty => {}
-            TermOwnership::Exclusive => {
-                any_non_empty = true;
-                all_exclude_node = false;
-            }
-            TermOwnership::Excludes => {
-                any_non_empty = true;
-                all_exclusive = false;
-            }
-            TermOwnership::Shared => {
-                any_non_empty = true;
-                all_exclude_node = false;
-                all_exclusive = false;
-            }
-        }
-    }
-
-    if !any_non_empty {
-        return NodeOwnership::NotExclusive;
-    }
-    if all_exclude_node {
-        return NodeOwnership::OtherNode;
-    }
-    if all_exclusive {
-        NodeOwnership::ExclusiveLocal
-    } else {
-        NodeOwnership::NotExclusive
-    }
 }
 
 fn pv_matches_claim(epv: &PersistentVolume, live_pvc: &PersistentVolumeClaim, name: &str) -> bool {
@@ -1236,6 +1048,30 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         chosen == self.node
     }
 
+    async fn reconcile_attributes(
+        &mut self,
+        pvc: &PersistentVolumeClaim,
+        pv: &PersistentVolume,
+        active_keys: &mut BTreeSet<String>,
+    ) {
+        if attributes::needs_change(pvc, pv, &self.node) {
+            let key = format!(
+                "attributes/{}/{}",
+                pvc.metadata.namespace, pvc.metadata.name
+            );
+            active_keys.insert(key.clone());
+            if self.retries.ready(&key) {
+                match Box::pin(self.modify_attributes(pvc, pv)).await {
+                    Ok(()) => self.retries.succeeded(&key),
+                    Err(why) => {
+                        self.warn(&key, claim_ref(pvc), "VolumeModifyFailed", why)
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
     /// One level-triggered pass over the informer caches: provision every
     /// claim handed to us, reconcile uncommitted volumes, reclaim every
     /// volume due for deletion, and prune retry state for deleted /
@@ -1304,6 +1140,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             let Some(pv) = pv_by_name.get(pvc.spec.volume_name.as_str()) else {
                 continue;
             };
+            self.reconcile_attributes(pvc, pv, &mut active_keys).await;
             if resize::decide_resize(pvc, pv, &self.node).is_some() {
                 let key = format!("resize/{}/{}", pvc.metadata.namespace, pvc.metadata.name);
                 active_keys.insert(key.clone());
@@ -1752,6 +1589,11 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             .await
             .map_err(|e| client_msg(&format!("get clone source PV {id}"), &e))?
             .0;
+        if pvc.spec.volume_mode.as_deref().unwrap_or("Filesystem")
+            != source.spec.volume_mode.as_deref().unwrap_or("Filesystem")
+        {
+            return Err("clone source and target volume modes differ".into());
+        }
         self.check_clone_source(
             &source,
             &pv,
@@ -1799,7 +1641,10 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             source.spec.volume_mode.as_deref(),
             pv.spec.volume_mode.as_deref(),
         ] {
-            if mode.unwrap_or("Filesystem") != "Filesystem" {
+            if mode.unwrap_or("Filesystem")
+                != source.spec.volume_mode.as_deref().unwrap_or("Filesystem")
+                || (mode == Some("Block") && !rk_csi_local::block_enabled())
+            {
                 return Err(format!("clone source {id} must use volumeMode Filesystem"));
             }
         }
@@ -1850,7 +1695,15 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             }
         };
         let content = if let Some(source) = source {
-            match Box::pin(self.resolve_clone_source(pvc, source, bytes)).await {
+            let resolved = match source {
+                DataSource::Snapshot(name) => {
+                    Box::pin(self.restore_snapshot(pvc, name, bytes)).await
+                }
+                DataSource::Claim(name) => {
+                    Box::pin(self.resolve_clone_source(pvc, name, bytes)).await
+                }
+            };
+            match resolved {
                 Ok(Some(content)) => Some(content),
                 Ok(None) => {
                     self.retries.succeeded(&key);
@@ -1864,9 +1717,43 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
         } else {
             None
         };
+        let mode = if let Some(vac) = pvc
+            .spec
+            .volume_attributes_class_name
+            .as_deref()
+            .filter(|v| !v.is_empty())
+        {
+            match Box::pin(self.directory_mode(vac)).await {
+                Ok(Ok(mode)) if provisioner == DRIVER_NAME => Some(mode),
+                Ok(_) => {
+                    self.warn(
+                        &key,
+                        involved,
+                        "ProvisioningFailed",
+                        "unsupported volume attributes".to_owned(),
+                    )
+                    .await;
+                    return;
+                }
+                Err(why) => {
+                    self.warn(&key, involved, "ProvisioningFailed", why).await;
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let req = volume_request(name, pvc, class, bytes, content);
         let driver = self.driver.clone();
-        let created = tokio::task::spawn_blocking(move || driver.create_volume(&req)).await;
+        let uid = pvc.metadata.uid.clone();
+        let created = tokio::task::spawn_blocking(move || {
+            let response = driver.create_volume(&req)?;
+            if let Some(mode) = mode {
+                driver.set_directory_mode(&req.name, &uid, None, mode)?;
+            }
+            Ok::<_, rk_csi_node::Status>(response)
+        })
+        .await;
         let volume = match created {
             Ok(Ok(resp)) => resp.volume,
             // A writable source or a concurrent source operation can defer
@@ -2174,7 +2061,11 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Provisioner<C> {
             && live_pvc.metadata.deletion_timestamp.is_none()
             && live_pvc.spec.volume_name.is_empty()
             && live_pvc.status.phase != "Bound"
-            && live_pvc.spec.volume_mode.as_deref() != Some("Block")
+            && live_pvc.spec.volume_mode == cached_pvc.spec.volume_mode
+            && (live_pvc.spec.volume_mode.as_deref() != Some("Block")
+                || rk_csi_local::block_enabled())
+            && live_pvc.spec.volume_attributes_class_name
+                == cached_pvc.spec.volume_attributes_class_name
             && live_pvc.spec.data_source == cached_pvc.spec.data_source
             && live_pvc.spec.data_source_ref == cached_pvc.spec.data_source_ref
             && live_pvc.spec.resources.requests == cached_pvc.spec.resources.requests
@@ -2672,6 +2563,21 @@ async fn run_local_csi_provisioner_inner<C>(
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
 {
+    // Opt-in private endpoint for an external-snapshotter on the source node.
+    let _snapshotter = std::env::var_os("RK_LOCAL_CSI_SNAPSHOT_SOCKET").and_then(|path| {
+        rk_csi_local::serve_snapshotter(&driver, std::path::Path::new(&path))
+            .map_err(|e| {
+                crate::log::error(
+                    "local-csi",
+                    "snapshotter-socket",
+                    format!(
+                        "path={path:?} error={}",
+                        crate::log::quote_value(&e.to_string())
+                    ),
+                );
+            })
+            .ok()
+    });
     let mut backoff = RETRY_INITIAL;
     while !shutdown.is_triggered() {
         let ran = Box::pin(run_once(
@@ -3324,32 +3230,62 @@ mod tests {
     #[test]
     fn clone_references_must_agree_and_name_a_local_core_pvc() {
         let mut c = clone_claim();
-        assert_eq!(clone_source_name(&c).expect("ref"), Some("original"));
+        assert_eq!(
+            data_source(&c).expect("ref"),
+            Some(DataSource::Claim("original"))
+        );
         c.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
             api_group: None,
             kind: "PersistentVolumeClaim".to_owned(),
             name: "original".to_owned(),
         }));
-        assert_eq!(clone_source_name(&c).expect("mirrored"), Some("original"));
+        assert_eq!(
+            data_source(&c).expect("mirrored"),
+            Some(DataSource::Claim("original"))
+        );
         c.spec.data_source_ref.as_mut().expect("ref").name = "other".to_owned();
-        assert!(clone_source_name(&c).is_err());
+        assert!(data_source(&c).is_err());
         c.spec.data_source_ref.as_mut().expect("ref").namespace = Some("other".to_owned());
         assert!(
-            clone_source_name(&c)
+            data_source(&c)
                 .expect_err("cross namespace")
                 .contains("cross-namespace")
         );
         c.spec.data_source_ref = None;
-        assert_eq!(clone_source_name(&c).expect("local"), Some("original"));
+        assert_eq!(
+            data_source(&c).expect("local"),
+            Some(DataSource::Claim("original"))
+        );
         c.spec.data_source.as_mut().expect("ds").api_group = Some("other".to_owned());
-        assert!(clone_source_name(&c).is_err());
+        assert!(data_source(&c).is_err());
         let ds = c.spec.data_source.as_mut().expect("ds");
         ds.api_group = None;
         ds.name.clear();
-        assert!(clone_source_name(&c).is_err());
+        assert!(data_source(&c).is_err());
         let mut c = clone_claim();
         c.spec.volume_mode = Some("Block".to_owned());
         assert!(claim_requirements(&c).is_err());
+    }
+
+    #[test]
+    fn snapshot_references_cannot_alias_claims_or_other_namespaces() {
+        let mut c = clone_claim();
+        let ds = c.spec.data_source_ref.as_mut().unwrap();
+        ds.kind = "VolumeSnapshot".into();
+        ds.api_group = Some(snapshot::GROUP.into());
+        assert_eq!(
+            data_source(&c).unwrap(),
+            Some(DataSource::Snapshot("original"))
+        );
+        c.spec.data_source = Some(Box::new(rk_api_core::TypedLocalObjectReference {
+            api_group: None,
+            kind: "PersistentVolumeClaim".into(),
+            name: "original".into(),
+        }));
+        assert!(data_source(&c).is_err());
+        c.spec.data_source = None;
+        c.spec.data_source_ref.as_mut().unwrap().namespace = Some("other".into());
+        assert!(data_source(&c).is_err());
     }
 
     fn clone_fixture(

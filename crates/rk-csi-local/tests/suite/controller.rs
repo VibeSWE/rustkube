@@ -1803,3 +1803,121 @@ fn rebind_volume_claim_owner_tracks_populator_rebind_and_keeps_pv_guard() {
         .unwrap();
     assert!(!rec.path.exists());
 }
+
+#[test]
+fn directory_mode_fences_owners_and_replaced_paths() {
+    use rk_csi_local::local_path::{PARAM_CLAIM_UID, PARAM_UNCOMMITTED};
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let driver = portable(tmp.path());
+    let mut req = create_req("pvc-mode", MIB);
+    req.parameters
+        .insert(PARAM_CLAIM_UID.into(), "claim".into());
+    req.parameters
+        .insert(PARAM_UNCOMMITTED.into(), "true".into());
+    driver.create_volume(&req).unwrap();
+    let path = driver.volume("pvc-mode").unwrap().path;
+    let mode = || std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777;
+    let apply = |owner, pv, bits| driver.set_directory_mode("pvc-mode", owner, pv, bits);
+    apply("claim", None, 0o750).unwrap();
+    assert_eq!(mode(), 0o750);
+    driver
+        .commit_volume_owner("pvc-mode", "pv", "claim")
+        .unwrap();
+    assert!(apply("other", Some("pv"), 0o700).is_err());
+    assert!(apply("claim", Some("old"), 0o700).is_err());
+    assert!(apply("claim", Some("pv"), 0o777).is_err());
+    assert_eq!(mode(), 0o750);
+    apply("claim", Some("pv"), 0o700).unwrap();
+    assert_eq!(mode(), 0o700);
+    std::fs::rename(&path, tmp.path().join("moved")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    let original = mode();
+    assert!(apply("claim", Some("pv"), 0o770).is_err());
+    assert_eq!(mode(), original);
+}
+
+#[test]
+fn raw_block_images_keep_mode_and_data_across_restore_and_restart() {
+    // Isolate the opt-in from all default-mode tests running in parallel.
+    if !rk_csi_local::block_enabled() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "controller::raw_block_images_keep_mode_and_data_across_restore_and_restart",
+            ])
+            .env("RK_LOCAL_CSI_BLOCK", "1")
+            .status()
+            .unwrap();
+        assert!(result.success());
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let d = portable(tmp.path());
+    let block = |name: &str| {
+        let mut req = create_req(name, MIB);
+        req.volume_capabilities = vec![VolumeCapability::block(AccessModeKind::SingleNodeWriter)];
+        req
+    };
+    d.create_volume(&block("source")).unwrap();
+    let mut mixed = block("mixed");
+    mixed.volume_capabilities.push(cap());
+    assert_eq!(
+        d.create_volume(&mixed).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    let capacity = d
+        .get_capacity(&GetCapacityRequest {
+            volume_capabilities: mixed.volume_capabilities,
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(capacity.available_capacity, 0);
+    for required_bytes in [MIB, 2 * MIB] {
+        let error = d
+            .controller_expand_volume(&ControllerExpandVolumeRequest {
+                volume_id: "source".into(),
+                volume_capability: Some(cap()),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: i64::try_from(required_bytes).unwrap(),
+                    limit_bytes: 0,
+                }),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(error.code(), Code::InvalidArgument);
+    }
+    let image = d.volume("source").unwrap().path.join("disk.raw");
+    assert_eq!(image.metadata().unwrap().len(), MIB);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&image)
+        .unwrap();
+    std::io::Write::write_all(&mut f, b"original").unwrap();
+    drop(f);
+    snap(&d, "point", "source");
+    let mut wrong = create_req("wrong", MIB);
+    wrong.volume_content_source = Some(VolumeContentSource::snapshot("point"));
+    assert_eq!(
+        d.create_volume(&wrong).unwrap_err().code(),
+        Code::InvalidArgument
+    );
+    assert!(d.create_volume(&create_req("source", MIB)).is_err());
+    drop(d);
+    let d = portable(tmp.path());
+    for (name, source) in [
+        ("restore", VolumeContentSource::snapshot("point")),
+        ("clone", VolumeContentSource::volume("source")),
+    ] {
+        let mut req = block(name);
+        req.volume_content_source = Some(source);
+        d.create_volume(&req).unwrap();
+        let rec = d.volume(name).unwrap();
+        assert!(rec.raw_block);
+        assert!(
+            std::fs::read(rec.path.join("disk.raw"))
+                .unwrap()
+                .starts_with(b"original")
+        );
+    }
+}

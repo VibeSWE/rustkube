@@ -221,6 +221,34 @@ async fn node_status_updates_on_condition_transition_and_periodically() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn node_watch_restores_readiness_after_a_missed_heartbeat() {
+    let h = Harness::start().await;
+    wait_until("initial status", Duration::from_secs(5), || {
+        h.kubelet.stats().node_status_updates >= 1
+    })
+    .await;
+    let mut node = h.api.get::<v1::Node>("", NODE).expect("node");
+    let ready = node
+        .status
+        .conditions
+        .iter_mut()
+        .find(|c| c.type_ == "Ready")
+        .expect("Ready condition");
+    assert_eq!(ready.status, "True");
+    "Unknown".clone_into(&mut ready.status);
+    "NodeStatusUnknown".clone_into(&mut ready.reason);
+    h.api.force_update_status(&node).expect("missed heartbeat");
+    wait_until("readiness restored", Duration::from_secs(5), || {
+        h.api
+            .get::<v1::Node>("", NODE)
+            .and_then(|n| node_condition(&n, "Ready"))
+            .is_some_and(|c| c.0 == "True")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn lease_is_renewed_every_ten_seconds() {
     let h = Harness::start().await;
     let first = h.api.get::<Lease>("kube-node-lease", NODE).expect("lease");

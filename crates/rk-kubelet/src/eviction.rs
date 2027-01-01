@@ -476,6 +476,35 @@ pub struct EvictionFlags {
 }
 
 impl EvictionFlags {
+    /// Records one `--eviction-*` flag; `false` when `flag` is none of them.
+    /// [`Self::build`] checks every value but the pod grace period's.
+    ///
+    /// # Errors
+    /// A malformed or negative `--eviction-max-pod-grace-period`.
+    pub fn apply(&mut self, flag: &str, value: &str) -> Result<bool> {
+        match flag {
+            "--eviction-hard" => self.hard = Some(value.to_owned()),
+            "--eviction-soft" => value.clone_into(&mut self.soft),
+            "--eviction-soft-grace-period" => value.clone_into(&mut self.soft_grace_period),
+            "--eviction-minimum-reclaim" => value.clone_into(&mut self.minimum_reclaim),
+            "--eviction-pressure-transition-period" => {
+                self.pressure_transition_period = Some(value.to_owned());
+            }
+            "--eviction-max-pod-grace-period" => {
+                let secs = value.parse::<i64>().ok().filter(|s| *s >= 0);
+                self.max_pod_grace_period =
+                    Some(secs.ok_or_else(|| {
+                        err(ErrorKind::Invalid, format!("invalid {flag} {value:?}"))
+                    })?);
+            }
+            "--eviction-monitoring-period" => self.monitoring_interval = Some(value.to_owned()),
+            "--eviction-psi-accelerate" => self.psi_accelerate = Some(value.to_owned()),
+            "--eviction-psi-min" => self.psi_min = Some(value.to_owned()),
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
     /// The configuration these flags describe.
     ///
     /// # Errors

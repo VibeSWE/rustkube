@@ -71,6 +71,7 @@ fn snapshot_onto_a_preexisting_orphan_never_deletes_it() {
         // intent owns no inode, so recovery forgets it and deletes nothing.
         let mut intent = SnapshotRecord {
             id: "s1".into(),
+            raw_block: false,
             source_volume_id: "src".into(),
             path: dst.clone(),
             subvolume: fake.is_some(),

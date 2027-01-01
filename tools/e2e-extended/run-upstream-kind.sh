@@ -10,8 +10,8 @@
 # --nodes: the control plane + N-1 workers (default 2), all of them schedulable.
 # --ssh: run an SSH server (and sudo) on every node and give e2e.test a key with --provider=local, for the specs that
 # stop a node's kubelet and the ones that compare a node's journal.
-# --features: what the features tier needs and a plain kind cluster lacks: resource.k8s.io/v1beta2 and the kubelet's
-# log queries (as in upstream's own test/e2e/dra/kind.yaml), and cloud-provider-kind for LoadBalancer Services.
+# --features: implies --ssh for the sinceTime journal comparison. Enable kubelet log queries, the v1.38
+# optional DRA v1beta2 API (removed in v1.39), and cloud-provider-kind for LoadBalancer Services.
 # --setup-cmd runs once the cluster is Ready (bash -c, KUBECONFIG + kubectl on PATH), e.g. a driver
 # install; --e2e-arg appends one e2e.test flag (repeatable), e.g. --storage.testdriver=<file>.
 # Needs docker and sudo-less access to it (GitHub-hosted ubuntu runners). Pinned, sha256-verified
@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
     --timeout-min) TM=$2; shift 2 ;;
     --nodes) NODES=$2; shift 2 ;;
     --ssh) SSH=1; shift ;;
-    --features) FEATURES=1; shift ;;
+    --features) FEATURES=1; SSH=1; shift ;;
     --setup-cmd) SETUP_CMD=$2; shift 2 ;;
     --e2e-arg) E2E_EXTRA+=("$2"); shift 2 ;;
     -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
@@ -90,6 +90,18 @@ nodes:
 - role: control-plane
 EOF
 for _ in $(seq 2 "$NODES"); do echo "- role: worker" >> "$W/kind.yaml"; done
+if [ "${RK_2N_DUAL_STACK:-}" = 1 ]; then
+  if [ "${RK_2N_IPV6_EGRESS:-}" = 1 ]; then
+    ip -6 route show default | grep -q '^default' || { echo "ipv6-egress requires an IPv6 default route"; exit 4; }
+  fi
+  sudo modprobe sctp
+  cat >> "$W/kind.yaml" <<'EOF'
+networking:
+  ipFamily: dual
+  podSubnet: "10.247.0.0/16,fd77:2::/56"
+  serviceSubnet: "10.248.0.0/16,fd77:3::/112"
+EOF
+fi
 if [ "$FEATURES" = 1 ]; then
   cat >> "$W/kind.yaml" <<'EOF'
 runtimeConfig:
@@ -113,6 +125,13 @@ kind create cluster --name "$NAME" --image "$IMG" --config "$W/kind.yaml" --kube
 k() { kubectl --kubeconfig "$KC" "$@"; }
 k taint nodes --all node-role.kubernetes.io/control-plane- >/dev/null 2>&1 || true
 k wait --for=condition=Ready nodes --all --timeout=180s >/dev/null
+if [[ ${RK_EMULATE_LOCAL_SSD:-0} == 1 ]] && grep -qF gce-localssd-scsi-fs "${FOCUS_FILE%.focus}.txt"; then
+  nodes=$(kind get nodes --name "$NAME")
+  [[ $(wc -w <<< "$nodes") == "$NODES" ]] || exit 4
+  for n in $nodes; do
+    docker exec -i "$n" bash -s -- --disposable-node < "$(dirname "$0")/guest-local-volume.sh" || exit 4
+  done
+fi
 CPK_PID=""
 if [ "$FEATURES" = 1 ]; then
   say "cloud-provider-kind $CPK_VER"

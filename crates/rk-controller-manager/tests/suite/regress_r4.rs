@@ -104,7 +104,12 @@ async fn watch_exit_regates(ns: &str, end: impl FnOnce(&FakeServer)) {
     let h = start(&server, gc_config()).await;
     let state = gc(&h);
     let owner = server.create_obj(cm_with_owner(ns, "owner", &[])).await;
-    eventually(&server, ns, "monitors synced", || state.monitors_synced()).await;
+    // LIST sync can precede watch registration. Closing an empty set of
+    // watches would leave the monitor synced and never trigger a relist.
+    eventually(&server, ns, "monitors synced and jobs watch open", || {
+        state.monitors_synced() && server.watcher_count("batch", "jobs") > 0
+    })
+    .await;
     let epoch = state.sync_epoch();
     server.delay_list("batch", "jobs", Duration::from_millis(1_500));
     end(&server);
@@ -167,7 +172,9 @@ async fn r4_p1_3_mixed_revision_pages_never_sync_the_monitor() {
         )
         .await;
     eventually(&server, "mixrv", "filler in graph, synced", || {
-        state.monitors_synced() && in_graph(&state, &filler.uid)
+        state.monitors_synced()
+            && in_graph(&state, &filler.uid)
+            && server.watcher_count("batch", "jobs") > 0
     })
     .await;
     let stale: u64 = filler.resource_version.parse().unwrap();

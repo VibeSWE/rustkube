@@ -309,6 +309,24 @@ pub(crate) fn encode_with_apf_and_storage(
     storage_controller: Option<&rk_metrics::StorageSnapshot>,
     store_ctx: &ScrapeStoreContext,
 ) -> Vec<u8> {
+    encode_registry(
+        rk_metrics::global(),
+        format,
+        snapshot,
+        apf,
+        storage_controller,
+        store_ctx,
+    )
+}
+
+fn encode_registry(
+    reg: &rk_metrics::MetricsRegistry,
+    format: Format,
+    snapshot: &Snapshot,
+    apf: Option<&rk_apf::ApfController>,
+    storage_controller: Option<&rk_metrics::StorageSnapshot>,
+    store_ctx: &ScrapeStoreContext,
+) -> Vec<u8> {
     let rows = collect_storage_rows(snapshot);
     let live_bytes = rows
         .iter()
@@ -324,7 +342,6 @@ pub(crate) fn encode_with_apf_and_storage(
         cacher_bytes
     };
 
-    let reg = rk_metrics::global();
     reg.etcd()
         .set_db_size_bytes(i64::try_from(db_bytes).unwrap_or(i64::MAX));
     let cacher_i64 = i64::try_from(cacher_bytes).unwrap_or(i64::MAX);
@@ -384,10 +401,39 @@ pub(crate) fn encode_with_apf_and_storage(
                 )?;
                 w.write_gauge_sample("process_resident_memory_bytes", &[], rss)?;
             }
+            #[cfg(target_os = "linux")]
+            if let Some(memory) = crate::heap_trim::AnonMemory::read() {
+                write_anon_memory(w, memory)?;
+            }
             Ok(())
         })
         .expect("writing to Vec<u8> is infallible");
     body
+}
+
+#[cfg(any(test, target_os = "linux"))]
+fn write_anon_memory<S: FlushSink>(
+    w: &mut MetricWriter<'_, S>,
+    memory: crate::heap_trim::AnonMemory,
+) -> Result<(), S::Error> {
+    for (name, help, value) in [
+        (
+            "process_anonymous_resident_memory_bytes",
+            "Resident anonymous memory in bytes.",
+            Some(memory.resident),
+        ),
+        (
+            "process_swap_memory_bytes",
+            "Swapped private anonymous memory in bytes.",
+            memory.swap,
+        ),
+    ] {
+        if let Some(bytes) = value.and_then(|v| i64::try_from(v).ok()) {
+            w.write_header(name, help, MetricType::Gauge)?;
+            w.write_gauge_sample(name, &[], bytes)?;
+        }
+    }
+    Ok(())
 }
 
 /// Sums regular file sizes in `<storage_dir>/wal` and `<storage_dir>/checkpoints`
@@ -648,6 +694,36 @@ mod tests {
     }
 
     #[test]
+    fn anonymous_memory_gauges_distinguish_missing_swap_from_zero() {
+        for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+            for swap in [None, Some(0), Some(8192)] {
+                let mut body = Vec::new();
+                MetricsEncoder::new()
+                    .with_format(format)
+                    .encode_custom_to_io(&mut body, |w| {
+                        write_anon_memory(
+                            w,
+                            crate::heap_trim::AnonMemory {
+                                resident: 4096,
+                                swap,
+                            },
+                        )
+                    })
+                    .unwrap();
+                let body = String::from_utf8(body).unwrap();
+                assert!(body.contains("# TYPE process_anonymous_resident_memory_bytes gauge\n"));
+                assert!(body.contains("\nprocess_anonymous_resident_memory_bytes 4096\n"));
+                if let Some(bytes) = swap {
+                    assert!(body.contains("# TYPE process_swap_memory_bytes gauge\n"));
+                    assert!(body.contains(&format!("\nprocess_swap_memory_bytes {bytes}\n")));
+                } else {
+                    assert!(!body.contains("process_swap_memory_bytes"));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn endpoint_includes_build_and_process_in_one_exposition() {
         for format in [Format::PrometheusText004, Format::OpenMetrics100] {
             let body = String::from_utf8(encode(
@@ -668,6 +744,18 @@ mod tests {
             );
             if format == Format::OpenMetrics100 {
                 assert!(body.ends_with("# EOF\n"));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(memory) = crate::heap_trim::AnonMemory::read() {
+                assert_eq!(
+                    body.matches("\nprocess_anonymous_resident_memory_bytes ")
+                        .count(),
+                    1
+                );
+                assert_eq!(
+                    body.matches("\nprocess_swap_memory_bytes ").count(),
+                    usize::from(memory.swap.is_some())
+                );
             }
             #[cfg(target_os = "linux")]
             if process_sample().is_some() {
@@ -727,22 +815,24 @@ mod tests {
                 .iter()
                 .any(|(k, v)| *k == "Vary" && v == "Accept-Encoding")
         );
-        let stable_lines = |raw: &[u8]| -> Vec<String> {
-            String::from_utf8(raw.to_vec())
+        // Other tests update the global counters between requests. Check the
+        // async payload against the same build, then round-trip one fixed scrape.
+        let decoded = rk_apiserver::httpcache::gunzip(&gz.body, 4 * 1024 * 1024);
+        let build = |body: &[u8]| {
+            std::str::from_utf8(body)
                 .unwrap()
                 .lines()
-                .filter(|l| {
-                    !l.starts_with("process_cpu_seconds_total ")
-                        && !l.starts_with("process_resident_memory_bytes ")
-                        && !l.starts_with("apiserver_watch_cache_initializations_total{")
-                        && !l.starts_with("rustkube_memory_bytes{subsystem=\"apiserver\"} ")
-                })
-                .map(str::to_owned)
-                .collect()
+                .find(|line| line.starts_with("kubernetes_build_info{"))
+                .expect("missing build info")
+                .to_owned()
         };
+        assert_eq!(build(&decoded), build(&plain.body));
+        let mut replay = plain;
+        let expected = replay.body.clone();
+        apply_metrics_encoding(&mut replay, "gzip, identity;q=0", "text/plain");
         assert_eq!(
-            stable_lines(&rk_apiserver::httpcache::gunzip(&gz.body, 4 * 1024 * 1024)),
-            stable_lines(&plain.body)
+            rk_apiserver::httpcache::gunzip(&replay.body, 4 * 1024 * 1024),
+            expected
         );
 
         let rejected = metrics_rest_response_async(
@@ -954,7 +1044,10 @@ mod tests {
         std::fs::write(dir.path().join("wal/seg-0001.wal"), vec![0u8; 4096]).unwrap();
         std::fs::write(dir.path().join("checkpoints/ckpt-1.bin"), vec![1u8; 1024]).unwrap();
 
-        let body = String::from_utf8(encode_with_apf_and_storage(
+        // A concurrent scrape must not overwrite the fixture's storage gauges.
+        static REGISTRY: rk_metrics::MetricsRegistry = rk_metrics::MetricsRegistry::new();
+        let body = String::from_utf8(encode_registry(
+            &REGISTRY,
             Format::PrometheusText004,
             &snap,
             None,

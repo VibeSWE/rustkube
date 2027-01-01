@@ -7,8 +7,8 @@
 //!   carries `API_VERSION` / `KIND` / `PLURAL` / `NAMESPACED` and `type_meta()`.
 //! * [`defaults`]: upstream `SetDefaults_*` ports for Lease
 //!   (idempotent; each rule mirrors a row of the generated `DEFAULTS` table).
-//! * [`validation`]: upstream `Validate*` / `Validate*Update` ports for Lease,
-//!   returning `rk_api_meta::validation::ErrorList`.
+//! * [`validation`]: upstream `Validate*` / `Validate*Update` ports for Lease and
+//!   LeaseCandidate (`v1beta1`, `v1alpha2`), returning `rk_api_meta::validation::ErrorList`.
 //!
 //! Zero async, zero I/O, zero `unsafe`.
 

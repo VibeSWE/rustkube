@@ -344,3 +344,321 @@ fn status_update_preserves_dra_fields_and_drops_volume_statuses() {
     assert!(new.extra_node_allocatable_resources.is_empty());
     assert_eq!(new.resource_claim_statuses, changed.resource_claim_statuses);
 }
+
+#[test]
+fn status_update_consumes_duplicate_generations_across_the_small_list_boundary() {
+    for len in [1, 8, 63, 64, 65, 128] {
+        let old = PodStatus {
+            conditions: (1..=len)
+                .map(|i| condition(if i % 2 == 0 { "A" } else { "B" }, i))
+                .collect(),
+            ..Default::default()
+        };
+        let mut new = PodStatus {
+            conditions: (1..=len + 3)
+                .map(|i| {
+                    condition(
+                        if i % 2 == 0 { "B" } else { "A" },
+                        if i % 3 == 0 { 900 } else { 0 },
+                    )
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let mut remaining = old.conditions.clone();
+        let mut expected = new.conditions.clone();
+        for c in &mut expected {
+            if let Some(i) = remaining.iter().position(|p| p.type_ == c.type_) {
+                let prior = remaining.remove(i);
+                if c.observed_generation == 0 {
+                    c.observed_generation = prior.observed_generation;
+                }
+            }
+        }
+        prepare_pod_status_update(&mut new, &old);
+        assert_eq!(new.conditions, expected, "old length {len}");
+    }
+}
+
+#[test]
+fn pod_status_ip_validation_grandfathers_only_stored_values_in_the_same_list() {
+    use rk_api_core::{HostIP, PodIP, validation::validate_pod_status_update};
+    let legacy = "010.2.3.4";
+    let old = PodStatus {
+        pod_ip: legacy.into(),
+        pod_ips: vec![PodIP { ip: legacy.into() }],
+        ..Default::default()
+    };
+    let path = FieldPath::new("status");
+    let mut spec = PodSpec::default();
+    let mut new = old.clone();
+    new.pod_ip = "2001:db8::1".into();
+    new.pod_ips.insert(
+        0,
+        PodIP {
+            ip: new.pod_ip.clone(),
+        },
+    );
+    new.host_ip = "10.1.2.3".into();
+    assert!(validate_pod_status_update(&new, &old, &spec, &path).is_empty());
+    new.host_ip = legacy.into();
+    new.host_ips.push(HostIP { ip: legacy.into() });
+    let fields = |new: &PodStatus, spec: &PodSpec| {
+        validate_pod_status_update(new, &old, spec, &path)
+            .iter()
+            .map(|err| err.field.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(fields(&new, &spec), ["status.hostIPs[0]"]);
+    new.host_ips.clear();
+    new.pod_ips.push(PodIP {
+        ip: "10.2.3.5".into(),
+    });
+    assert_eq!(fields(&new, &spec), ["status.podIPs"]);
+    new.pod_ips.pop();
+    new.pod_ip = "2001:db8::2".into();
+    assert_eq!(fields(&new, &spec), ["status.podIPs[0].ip"]);
+    spec.pod_network = Some("Isolated".into());
+    assert_eq!(fields(&new, &spec), ["status.podIP", "status.podIPs"]);
+}
+
+#[test]
+fn pod_status_allocations_match_requests_claims_and_extended_resource_mappings() {
+    use rk_api_core::{
+        ContainerExtendedResourceRequest, ContainerStatus, ResourceClaim, ResourceRequirements,
+        ResourceStatus,
+    };
+    let mut spec = PodSpec {
+        containers: Some(vec![Container {
+            name: "worker".into(),
+            resources: ResourceRequirements {
+                requests: Some(resources(&[
+                    ("example.com/gpu", "1"),
+                    ("example.com/empty", "0"),
+                ])),
+                claims: Some(vec![
+                    ResourceClaim {
+                        name: "full".into(),
+                        request: String::new(),
+                    },
+                    ResourceClaim {
+                        name: "partial".into(),
+                        request: "a".into(),
+                    },
+                ]),
+                ..Default::default()
+            },
+            ..Default::default()
+        }]),
+        ..Default::default()
+    };
+    let mut status = PodStatus {
+        extended_resource_claim_status: Some(Box::new(PodExtendedResourceClaimStatus {
+            resource_claim_name: "generated".into(),
+            request_mappings: Some(
+                ["gpu", "empty"]
+                    .map(|name| ContainerExtendedResourceRequest {
+                        container_name: "worker".into(),
+                        resource_name: format!("example.com/{name}"),
+                        request_name: name.into(),
+                    })
+                    .into(),
+            ),
+        })),
+        container_statuses: vec![ContainerStatus {
+            name: "worker".into(),
+            allocated_resources_status: [
+                "example.com/gpu",
+                "claim:full",
+                "claim:partial/a",
+                "claim:generated/gpu",
+            ]
+            .map(|name| ResourceStatus {
+                name: name.into(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let path = FieldPath::new("status");
+    assert!(validate_pod_status(&status, &spec, &path).is_empty());
+    status.container_statuses[0].allocated_resources_status = [
+        "unknown",
+        "claim:full/a",
+        "claim:partial",
+        "claim:generated/empty",
+        "claim:other/gpu",
+        "claim:full/",
+    ]
+    .map(|name| ResourceStatus {
+        name: name.into(),
+        ..Default::default()
+    })
+    .into();
+    let errors = validate_pod_status(&status, &spec, &path);
+    assert_eq!(errors.len(), 6);
+    for (i, error) in errors.iter().enumerate() {
+        assert_eq!(
+            error.field,
+            format!("status.containerStatuses[0].allocatedResourcesStatus[{i}].name")
+        );
+    }
+    spec.containers = None;
+    status.extended_resource_claim_status = None;
+    assert!(validate_pod_status(&status, &spec, &path).is_empty());
+}
+
+#[test]
+fn pod_status_restarts_follow_exit_rules_and_use_old_indexes() {
+    use rk_api_core::{
+        ContainerRestartRule, ContainerRestartRuleOnExitCodes, ContainerState,
+        ContainerStateTerminated, ContainerStatus, validation::validate_pod_status_update,
+    };
+    let state = |name: &str, code: Option<i32>| ContainerStatus {
+        name: name.into(),
+        state: ContainerState {
+            terminated: code.map(|exit_code| {
+                Box::new(ContainerStateTerminated {
+                    exit_code,
+                    ..Default::default()
+                })
+            }),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let old = PodStatus {
+        container_statuses: vec![state("missing", Some(0)), state("worker", Some(5))],
+        init_container_statuses: vec![state("init", Some(0))],
+        ephemeral_container_statuses: vec![state("debug", Some(5))],
+        ..Default::default()
+    };
+    let new = PodStatus {
+        container_statuses: vec![state("worker", None)],
+        init_container_statuses: vec![state("init", None)],
+        ephemeral_container_statuses: vec![state("debug", None)],
+        ..Default::default()
+    };
+    let mut spec = PodSpec {
+        restart_policy: "OnFailure".into(),
+        containers: Some(vec![Container {
+            name: "worker".into(),
+            ..Default::default()
+        }]),
+        init_containers: vec![Container {
+            name: "init".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    let errors = |spec: &PodSpec| {
+        validate_pod_status_update(&new, &old, spec, &FieldPath::new("status"))
+            .iter()
+            .map(|e| e.field.clone())
+            .collect::<Vec<_>>()
+    };
+    let debug = "status.ephemeralContainerStatuses[0].state";
+    let init = "status.initContainerStatuses[0].state";
+    let worker = "status.containerStatuses[1].state";
+    assert_eq!(errors(&spec), [init, debug]);
+    spec.restart_policy = "Never".into();
+    assert_eq!(errors(&spec), [worker, init, debug]);
+    spec.init_containers[0].restart_policy = Some("Always".into());
+    let c = &mut spec.containers.as_mut().unwrap()[0];
+    c.restart_policy = Some("Never".into());
+    c.restart_policy_rules.push(ContainerRestartRule {
+        action: "Restart".into(),
+        exit_codes: Some(Box::new(ContainerRestartRuleOnExitCodes {
+            operator: "In".into(),
+            values: vec![5],
+        })),
+    });
+    assert_eq!(errors(&spec), [debug]);
+    spec.containers.as_mut().unwrap()[0].restart_policy_rules[0]
+        .exit_codes
+        .as_mut()
+        .unwrap()
+        .operator = "NotIn".into();
+    assert_eq!(errors(&spec), [worker, debug]);
+    spec.containers.as_mut().unwrap()[0].restart_policy_rules[0].action =
+        "RestartAllContainers".into();
+    assert_eq!(errors(&spec), [debug]);
+}
+
+#[test]
+fn pod_status_device_duplicates_retain_their_indexes_across_the_small_list_boundary() {
+    use rk_api_core::{ContainerStatus, ResourceHealth, ResourceStatus};
+    for count in [8, 9, 32] {
+        let resources = (0..count)
+            .map(|i| ResourceHealth {
+                resource_id: format!("device-{}", i % (count - 2)),
+                health: "Healthy".into(),
+                message: None,
+            })
+            .collect();
+        let status = PodStatus {
+            container_statuses: vec![ContainerStatus {
+                name: "missing".into(),
+                allocated_resources_status: vec![ResourceStatus {
+                    name: "example.org/gpu".into(),
+                    resources,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let errors = validate_pod_status(&status, &PodSpec::default(), &FieldPath::new("status"));
+        assert_eq!(errors.len(), 2);
+        for (error, index) in errors.iter().zip(count - 2..count) {
+            assert_eq!(
+                error.field,
+                format!(
+                    "status.containerStatuses[0].allocatedResourcesStatus[0].resources[{index}].resourceID"
+                )
+            );
+        }
+    }
+}
+
+#[test]
+fn pod_status_claim_errors_precede_extended_mappings_and_ip_errors() {
+    let mut spec = PodSpec::default();
+    spec.resource_claims.push(rk_api_core::PodResourceClaim {
+        name: "slot".into(),
+        ..Default::default()
+    });
+    let status = PodStatus {
+        resource_claim_statuses: vec![
+            PodResourceClaimStatus {
+                name: "slot".into(),
+                resource_claim_name: Some("valid".into()),
+            },
+            PodResourceClaimStatus {
+                name: "slot".into(),
+                resource_claim_name: Some("Bad_Name".into()),
+            },
+            PodResourceClaimStatus {
+                name: "missing".into(),
+                resource_claim_name: None,
+            },
+        ],
+        extended_resource_claim_status: Some(Box::default()),
+        pod_ip: "10.0.0.1".into(),
+        ..Default::default()
+    };
+    let errors = validate_pod_status(&status, &spec, &FieldPath::new("status"));
+    let fields: Vec<_> = errors.iter().map(|e| e.field.as_str()).collect();
+    assert_eq!(
+        fields,
+        [
+            "status.resourceClaimStatuses[1].name",
+            "status.resourceClaimStatuses[1].resourceClaimName",
+            "status.resourceClaimStatuses[2].name",
+            "status.extendedResourceClaimStatus.requestMappings",
+            "status.extendedResourceClaimStatus.resourceClaimName",
+            "status.podIPs",
+        ]
+    );
+}

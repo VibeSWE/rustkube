@@ -6,6 +6,7 @@
 # Usage:
 #   nightly-2n.sh --server-node <ssh-host> --agent-node <ssh-host> --bin-dir <dir> [--bin-dir <dir>...]
 #                 [--sha <rev>] [--branch <name>] [--procs N] [--bin-wait-min M] [--no-rerun]
+#                 [--extended-spec <exact-name>] (one non-conformance test, no ratchet or RC record)
 #                 [--focus <ginkgo-regex>]   (rehearsal: MODE=partial, never updates the ledger or gates)
 #                 [--on-trip-cmd <local shell command>]   (run once when the pre-emptive guard trips)
 #                 [--cap-cmd <cmd>] [--uncap-cmd <cmd>] [--node-start-cmd <cmd>]
@@ -127,6 +128,7 @@ LB_POOL=${RK_2N_LB_POOL:-}
 [ -z "$LB_POOL" ] || [[ "$LB_POOL" =~ ^[0-9a-zA-Z.:,/=-]+$ ]] || { echo "bad RK_2N_LB_POOL '$LB_POOL'"; exit 2; }
 MSS=${RK_2N_MVCC_STATS_SECS:-}
 [ -z "$MSS" ] || { [[ "$MSS" =~ ^[0-9]{1,4}$ ]] && [ "$MSS" -le 3600 ]; } || { echo "bad RK_2N_MVCC_STATS_SECS '$MSS' (0..3600)"; exit 2; }
+EXTENDED_SPEC=""; HAS_FOCUS=0
 SN=""; AN=""; XN=(); REV=""; PROCS=4; WAIT_MIN=0; RERUN=1; BIN_DIRS=()
 show_help() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; }
 need() { [ "$2" -ge 2 ] || { echo "$1 needs a value"; exit 2; }; }
@@ -141,7 +143,8 @@ while [ $# -gt 0 ]; do
     --procs) need "$1" $#; PROCS=$2; shift 2 ;;
     --bin-wait-min) need "$1" $#; WAIT_MIN=$2; shift 2 ;;
     --no-rerun) RERUN=0; shift ;;
-    --focus) need "$1" $#; FOCUS=$2; shift 2 ;;
+    --focus) need "$1" $#; HAS_FOCUS=1; FOCUS=$2; shift 2 ;;
+    --extended-spec) need "$1" $#; [ -n "$2" ] && [ -z "$EXTENDED_SPEC" ] || exit 2; EXTENDED_SPEC=$2; shift 2 ;;
     --on-trip-cmd) need "$1" $#; ON_TRIP=$2; shift 2 ;;
     --cap-cmd) need "$1" $#; CAP_CMD=$2; shift 2 ;;
     --uncap-cmd) need "$1" $#; UNCAP_CMD=$2; shift 2 ;;
@@ -180,6 +183,13 @@ fi
 [ -z "$UNCAP_CMD" ] || [ -n "$CAP_CMD" ] || { echo "--uncap-cmd needs --cap-cmd"; exit 2; }
 [ -n "$H" ] && [ -x "$H/run.sh" ] || { echo "tools/two-node-cluster not found next to $T"; exit 2; }
 [ -n "$REPO" ] && [ -d "$REPO" ] || { echo "no RustKube checkout: set RK_REPO"; exit 2; }
+if [ -n "$EXTENDED_SPEC" ]; then
+  if [ "$HAS_FOCUS" = 1 ] || [ -n "$CLEANUP_RID" ] || [ -n "${RK_RC_MANIFEST:-}" ]; then
+    echo "--extended-spec cannot be combined with --focus, cleanup or RC recording"; exit 2
+  fi
+  FOCUS=$(python3 -I "$T/../e2e-extended/focused.py" "$EXTENDED_SPEC") || exit 2
+  RERUN=0
+fi
 [ "$FOCUS" = "$FULL_FOCUS" ] && MODE=full || MODE=partial
 [ ${#XN[@]} = 0 ] || [ "$MODE" = partial ] || [ -n "$CLEANUP_RID" ] || { echo "--extra-agent needs --focus"; exit 2; }
 XARGS=(); for n in ${XN[@]+"${XN[@]}"}; do XARGS+=(--extra-agent-host "$n"); done
@@ -260,6 +270,12 @@ debug_capture() { # read-only snapshot of both nodes while the cluster is still 
     ssh "${SSHO[@]}" "$node" "command -v conntrack >/dev/null && sudo -n conntrack -L 2>&1 || cat /proc/net/nf_conntrack 2>&1 || echo 'no conntrack tool or proc file'" > "$dd/$role-conntrack.txt" 2>&1
     ssh "${SSHO[@]}" "$node" "ip -d addr; ip route; ip rule; sysctl net.ipv4.ip_forward net.ipv4.conf.all.route_localnet net.bridge.bridge-nf-call-iptables 2>&1" > "$dd/$role-net.txt" 2>&1
   done
+  # A failed up has already torn down the API. Its pre-teardown pod
+  # diagnostics are in the failed check, not in a live cluster.
+  if [ -z "$KC" ]; then
+    grep -F '[two-node-cluster] FAIL' "$OUT/cluster-up.log" | head -c 8192 > "$dd/cluster.txt"
+    return 0
+  fi
   k="sudo -n $C/upstream/bin/kubectl --kubeconfig $KC"
   ssn "$k get nodes,svc,endpointslices,endpoints,pods -A -o wide; echo; $k get svc,endpointslices -A -o yaml; echo; $k get events -A --sort-by=.lastTimestamp | tail -n 300" > "$dd/cluster.txt" 2>&1
 }
@@ -304,6 +320,10 @@ teardown() {
     RID=""; return 0
   fi
   say "teardown run $RID"
+  if [ -n "$LOGQ" ]; then
+    sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n sed -i '/ # rk-journal-$RID\$/d' /etc/hosts" \
+      || say "could not remove journal aliases on $EN"
+  fi
   "$H/run.sh" teardown --server-host "$SN" --agent-host "$AN" ${XARGS[@]+"${XARGS[@]}"} --run-id "$RID" > "$OUT/cluster-teardown.log" 2>&1
   TD_RC=$?
   say "teardown rc=$TD_RC $(grep -E 'teardown (server|agent):' "$OUT/cluster-teardown.log" | tr '\n' ' ')"
@@ -322,6 +342,17 @@ finish() { # status exit-code
     [ "$MAIN_DONE" = 1 ] || { st=stopped; rc=20; }
   fi
   meta WALL "$(( ($(date +%s) - START) / 60 )) min"; meta GUARD_SUMMARY "${GSTATS:-n/a}"
+  if [ -n "$EXTENDED_SPEC" ]; then
+    meta EXTENDED_SPEC "$EXTENDED_SPEC"
+    if [ "$st" = complete ]; then
+      if [ "$TD_RC" != 0 ] || [ -s "$OUT/PENDING_CLEANUP" ] || ! python3 -I "$T/../e2e-extended/focused.py" "$EXTENDED_SPEC" "$OUT/full" > "$OUT/extended.txt" 2>&1; then
+        st=incomplete; rc=6
+      fi
+    fi
+    meta STATUS "$st"
+    say "DONE extended status=$st teardown_rc=$TD_RC -> $OUT"
+    exit "$rc"
+  fi
   if [ -s "$OUT/full/junit_01.xml" ]; then
     # nightly-analyze.py reads slices/sNN/junit_01.xml and keeps only each slice's own specs, so the
     # one full-run JUnit is linked once per slice: every spec is counted exactly once.
@@ -515,7 +546,9 @@ TB=$OUT/.rkbin-$S8.tar.xz
 (cd "$BIN" && ionice -c3 tar -cJf "$TB" $BINS SHA256SUMS)
 P=/opt/rk-2n-$S8/bin
 for n in "${NODES[@]}"; do
-  if ! ssh "${SSHO[@]}" "$n" "cd $P 2>/dev/null && sha256sum -c --quiet SHA256SUMS" >/dev/null 2>&1; then
+  # Iteration builds can share a commit. Check the requested manifest, since
+  # an older staged binary still passes its own checksum.
+  if ! ssh "${SSHO[@]}" "$n" "cd $P 2>/dev/null && cmp -s - SHA256SUMS && sha256sum -c --quiet SHA256SUMS" < "$BIN/SHA256SUMS" >/dev/null 2>&1; then
     ionice -c3 scp -q -l 20000 "${SSHO[@]}" -o ServerAliveCountMax=6 "$TB" "$n:/var/tmp/rkbin-2n-$S8.tar.xz" || finish stage-failed 4
     ssh "${SSHO[@]}" "$n" "set -e; sudo -n rm -rf $P; sudo -n mkdir -p $P; sudo -n tar -xJf /var/tmp/rkbin-2n-$S8.tar.xz -C $P; sudo -n chown -R root:root /opt/rk-2n-$S8; cd $P; sha256sum -c --quiet SHA256SUMS; rm -f /var/tmp/rkbin-2n-$S8.tar.xz; if [ -e /sys/fs/selinux/enforce ]; then sudo -n chcon -R -t bin_t $P; fi" \
       || { say "binary stage/verify failed on $n"; finish stage-failed 4; }
@@ -574,7 +607,7 @@ require_guard cluster-up
 RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string.digits; print("".join(secrets.choice(a) for _ in range(8)))')
 "$H/run.sh" up --server-host "$SN" --agent-host "$AN" ${XARGS[@]+"${XARGS[@]}"} --server-bin-dir "$P" --agent-bin-dir "$P" \
   --server-cni-bin-dir "$C/cni" --agent-cni-bin-dir "$C/cni" --kubectl "$C/upstream/bin/kubectl" --run-id "$RID" \
-  --cni-profile conformance ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} ${MSS:+--mvcc-stats-secs "$MSS"} \
+  --cni-profile conformance ${RK_2N_DUAL_STACK:+--dual-stack} ${RCONF:+--resolv-conf "$RCONF"} ${IFACE:+--iface "$IFACE"} ${MSS:+--mvcc-stats-secs "$MSS"} \
   ${LOCAL_CSI:+--local-csi} ${ALLOW_INSECURE_APISERVICE_TLS:+--allow-insecure-apiservice-tls} \
   ${E2E_SSH:+--kubelet-service} ${LOGQ:+--node-log-query} ${RUNTIME_CONFIG:+--runtime-config "$RUNTIME_CONFIG"} ${LB_MODE:+--lb-mode "$LB_MODE"} ${LB_POOL:+--lb-pool "$LB_POOL"} --report "$OUT/cluster-up.json" > "$OUT/cluster-up.log" 2>&1 &
 UP_PID=$!
@@ -607,6 +640,22 @@ if [ ${#CLIENT[@]} != 0 ]; then
     && sen "sudo -n $C/upstream/bin/kubectl --kubeconfig $EKC get --raw /readyz >/dev/null" \
     || { say "$EN cannot reach the cluster"; finish setup-failed 4; }
   say "ginkgo runs on $EN, outside the cluster"
+fi
+if [ -n "$LOGQ" ]; then
+  # v1.38 NodeExec asks the bastion (the disposable ginkgo guest) to resolve
+  # the Kubernetes node name. Its /etc/hosts initially knows only itself.
+  python3 -I - "$H" "$OUT/cluster-up.json" "$RID" <<'PYHOSTS' > "$OUT/journal.hosts" || finish setup-failed 4
+import json, sys
+sys.path.insert(0, sys.argv[1])
+from two_node_cluster import Plan
+with open(sys.argv[2]) as f:
+    plan = Plan(**json.load(f)["plan"], server_host="", agent_host="")
+if plan.run_id != sys.argv[3]:
+    raise SystemExit("mismatched journal run")
+print(plan.journal_hosts(), end="")
+PYHOSTS
+  sen "sudo -n test -f $E2E_KEYS/nspawn && sudo -n tee -a /etc/hosts >/dev/null" < "$OUT/journal.hosts" \
+    || { say "journal aliases require a disposable nspawn client"; finish setup-failed 4; }
 fi
 say "cluster $RID up: $(grep -c ' Ready ' "$OUT/cluster.txt") Ready nodes; CoreDNS ready"
 guard; tripped && finish stopped 20

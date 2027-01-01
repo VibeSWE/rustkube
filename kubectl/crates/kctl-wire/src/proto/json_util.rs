@@ -92,12 +92,16 @@ pub(crate) fn extract_string_pairs(
     })?;
     let mut pairs = Vec::with_capacity(entries.len());
     for entry in entries {
-        let Some(value) = doc.as_str(entry.val) else {
-            return Err(err_cold(
-                WireErrorKind::InvalidField,
-                entry.val.index() as usize,
-                "expected string map value",
-            ));
+        let value = if doc.is_null(entry.val) {
+            ""
+        } else {
+            doc.as_str(entry.val).ok_or_else(|| {
+                err_cold(
+                    WireErrorKind::InvalidField,
+                    entry.val.index() as usize,
+                    "expected string map value",
+                )
+            })?
         };
         pairs.push((doc.entry_key(entry).to_owned(), value.to_owned()));
     }

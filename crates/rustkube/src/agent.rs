@@ -187,6 +187,8 @@ options:
                                   system:node:<NAME> client certificate (no TLS
                                   bootstrap, no rotation; e.g. K3s / kubeadm)
   --node-name <NAME>              Node name (identity system:node:<NAME>)
+  --ipv6-node-network <IP,CIDR> Secondary IPv6 node address and routed local pod subnet
+                                  Alternatively pair --node-ip IPv4,IPv6 with --pod-cidr v4CIDR,v6CIDR
   --node-ip <IP>                  Node InternalIP (default: this host's source address toward
                                   the API server, so peers can route to its pods)
   --kubelet-port <PORT>           kubelet HTTPS endpoint port on the node IP (logs, exec,
@@ -287,6 +289,26 @@ options:
                                   the part of it kept for critical pods (default: a third)
   --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
                                   per-priority budgets instead (e.g. 2000000000=10,0=20)
+  --eviction-hard <EXPR>          hard eviction thresholds, kubelet syntax; replaces the
+                                  default (memory.available<100Mi,nodefs.available<10%,
+                                  nodefs.inodesFree<5%,imagefs.available<15%,
+                                  imagefs.inodesFree<5%)
+  --eviction-soft <EXPR>          soft eviction thresholds (need a grace period each)
+  --eviction-soft-grace-period <EXPR>
+                                  their grace periods (memory.available=1m30s)
+  --eviction-minimum-reclaim <EXPR>
+                                  minimum reclaim per signal (memory.available=100Mi)
+  --eviction-pressure-transition-period <DURATION>
+                                  how long a pressure condition outlives its threshold
+                                  (default: 5m)
+  --eviction-max-pod-grace-period <SECS>
+                                  max pod grace period for soft evictions (default: 0)
+  --eviction-monitoring-period <DURATION>
+                                  eviction housekeeping interval (default: 10s)
+  --eviction-psi-accelerate <EXPR>
+                                  PSI some avg10 % accelerating soft eviction
+                                  (default: memory=20,io=20)
+  --eviction-psi-min <EXPR>       minimum PSI some avg10 % required to evict (default: off)
   --no-local-csi                  do not run the built-in local.csi.rustkube.io node
                                   driver (its volumes then fail; external drivers still work)
   --adopt-k3s-local-path          serve K3s local-path volumes (Retain only) from an
@@ -599,6 +621,8 @@ pub struct AgentConfig {
     pub node_name: String,
     /// Node `InternalIP`.
     pub node_ip: String,
+    /// Secondary address and routed pod block on this node.
+    pub ipv6_node_network: Option<rustkube_server_single::config::Ipv6NodeNetwork>,
     /// Replace [`Self::node_ip`] at start with the source address toward
     /// the API server ([`node_ip`], F-125): set by the command line when
     /// `--node-ip` is not given.
@@ -703,6 +727,8 @@ pub struct AgentConfig {
     /// see [`rk_kubelet::node_shutdown::DEFAULT_GRACE_PERIOD`]); armed over
     /// systemd-logind with a real runtime only.
     pub node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig,
+    /// Node-pressure eviction (`--eviction-*`; default: upstream's).
+    pub eviction: rk_kubelet::eviction::EvictionConfig,
     /// Drain before the host sleeps (logind `PrepareForSleep`) and rejoin on
     /// resume (`--no-drain-on-sleep` turns it off); needs
     /// [`Self::node_shutdown`] on.
@@ -741,6 +767,7 @@ impl AgentConfig {
             bootstrap,
             node_name: node_name.into(),
             node_ip: "127.0.0.1".to_owned(),
+            ipv6_node_network: None,
             node_ip_auto: false,
             kubelet_port: None,
             healthz_port: 0,
@@ -779,6 +806,7 @@ impl AgentConfig {
             resolv_conf: PathBuf::from(DEFAULT_RESOLV_CONF),
             fallback_servers: Vec::new(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
+            eviction: rk_kubelet::eviction::EvictionConfig::default(),
             drain_on_sleep: true,
             device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
             clear_device_plugin_sockets: false,
@@ -991,6 +1019,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut taints = Vec::new();
     let mut labels = BTreeMap::new();
     let mut node_name = None;
+    let mut network = rustkube_server_single::config::NodeNetworkPairs::default();
+    let mut ipv6_node_network = None;
     let mut node_ip = None;
     let mut kubelet_port = None;
     let mut healthz_port = 0u16;
@@ -1027,6 +1057,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cluster_cidr = None;
     let mut node_cidr_mask = None;
     let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
+    let mut eviction = rk_kubelet::eviction::EvictionFlags::default();
     let mut drain_on_sleep = true;
     let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
     let mut clear_device_plugin_sockets = false;
@@ -1153,7 +1184,8 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             }
             "--lb-interface" => lb_interface = Some(value),
             "--node-name" => node_name = Some(value),
-            "--node-ip" => node_ip = Some(value),
+            "--ipv6-node-network" => ipv6_node_network = Some(value.parse()?),
+            "--node-ip" => node_ip = Some(network.node_ip(value)?),
             "--kubelet-port" => {
                 kubelet_port = Some(
                     value
@@ -1180,7 +1212,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                 pod_manifest_path = (!value.is_empty()).then(|| PathBuf::from(value));
             }
             "--volume-plugin-dir" => volume_plugin_dir = Some(PathBuf::from(value)),
-            "--pod-cidr" => pod_cidr = Some(value),
+            "--pod-cidr" => pod_cidr = Some(network.pod_cidr(value)),
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cri-endpoint" => cri_endpoint = Some(PathBuf::from(value)),
             "--cri-staging-root" => cri_staging_root = Some(PathBuf::from(value)),
@@ -1283,10 +1315,18 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
                         format!("invalid --cert-expiration-secs: {e}")
                     })?));
             }
-            other => return Err(format!("unrecognized flag {other:?}")),
+            other => {
+                if !eviction.apply(other, &value).map_err(|e| e.to_string())? {
+                    return Err(format!("unrecognized flag {other:?}"));
+                }
+            }
         }
         i += 1;
     }
+    let ipv6_node_network = network.resolve(ipv6_node_network)?;
+    let eviction = eviction
+        .build()
+        .map_err(|e| format!("invalid --eviction-* flags: {e}"))?;
     let node_shutdown = rk_kubelet::node_shutdown::NodeShutdownConfig::from_flags(
         shutdown.0, shutdown.1, shutdown.2,
     )
@@ -1313,6 +1353,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         let node_name = node_name.ok_or("missing --node-name")?;
         let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(k), node_name);
         cfg.node_shutdown = node_shutdown;
+        cfg.eviction = eviction;
         cfg.drain_on_sleep = drain_on_sleep;
         cfg.device_plugin_dir = device_plugin_dir;
         cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
@@ -1323,6 +1364,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         apply_common(
             &mut cfg,
             CommonFlags {
+                ipv6_node_network,
                 node_ip,
                 kubelet_port,
                 healthz_port,
@@ -1393,6 +1435,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut cfg = AgentConfig::new(bootstrap, node_name);
     cfg.fallback_servers = servers.collect();
     cfg.node_shutdown = node_shutdown;
+    cfg.eviction = eviction;
     cfg.drain_on_sleep = drain_on_sleep;
     cfg.device_plugin_dir = device_plugin_dir;
     cfg.clear_device_plugin_sockets = clear_device_plugin_sockets;
@@ -1408,6 +1451,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     apply_common(
         &mut cfg,
         CommonFlags {
+            ipv6_node_network,
             node_ip,
             kubelet_port,
             healthz_port,
@@ -1449,6 +1493,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
 
 /// Flags shared by every credential mode of [`parse_args`].
 struct CommonFlags {
+    ipv6_node_network: Option<rustkube_server_single::config::Ipv6NodeNetwork>,
     node_ip: Option<String>,
     kubelet_port: Option<u16>,
     healthz_port: u16,
@@ -1494,6 +1539,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
         cri_stats::validate(socket)?;
     }
     cfg.cri_stats_endpoint = f.cri_stats_endpoint;
+    cfg.ipv6_node_network = f.ipv6_node_network;
     cfg.node_ip_auto = f.node_ip.is_none();
     if let Some(ip) = f.node_ip {
         cfg.node_ip = ip;
@@ -1510,6 +1556,17 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     cfg.pod_manifest_path = f.pod_manifest_path;
     cfg.volume_plugin_dir = f.volume_plugin_dir;
     cfg.pod_cidr = f.pod_cidr;
+    if cfg.ipv6_node_network.is_some()
+        && (cfg.node_ip_auto
+            || cfg.node_ip.parse::<std::net::Ipv4Addr>().is_err()
+            || cfg
+                .pod_cidr
+                .as_deref()
+                .and_then(rustkube_server_single::node_ipam::parse_pod_cidr)
+                .is_none())
+    {
+        return Err("--ipv6-node-network requires explicit IPv4 --node-ip and --pod-cidr".into());
+    }
     cfg.pod_overlay = f.pod_overlay;
     cfg.pod_overlay_given = f.overlay_given;
     cfg.taints = f.taints;
@@ -3047,7 +3104,11 @@ impl AgentKubelet {
         AgentError,
     > {
         let mut kcfg = KubeletConfig::new(&cfg.node_name);
-        kcfg.internal_ips = vec![cfg.node_ip.clone()];
+        rustkube_server_single::config::configure_node_ips(
+            &mut kcfg,
+            cfg.node_ip.clone(),
+            cfg.ipv6_node_network,
+        );
         loopback.apply_ports(&mut kcfg, kubelet_port);
         kcfg.root_dir = AgentConfig::kubelet_root_of(&cfg.data_dir);
         kcfg.set_log_layout(&cfg.log_layout());
@@ -3071,6 +3132,7 @@ impl AgentKubelet {
         kcfg.cluster_domain.clone_from(&cfg.cluster_domain);
         kcfg.resolv_conf_path.clone_from(&cfg.resolv_conf);
         kcfg.node_shutdown.clone_from(&cfg.node_shutdown);
+        kcfg.eviction.clone_from(&cfg.eviction);
         if let Some(every) = cfg.lease_renew_interval {
             kcfg.lease_renew_interval = every;
         }
@@ -4042,6 +4104,10 @@ fn netpol_gate_cidrs(cfg: &AgentConfig) -> Vec<Cidr> {
         .and_then(|p| Cidr::new(IpAddr::V4(p.cluster.addr), p.cluster.prefix));
     let node = cfg.pod_cidr.as_deref().and_then(Cidr::parse);
     let mut out: Vec<Cidr> = pool.into_iter().chain(node).collect();
+    out.extend(
+        cfg.ipv6_node_network
+            .and_then(|n| Cidr::parse(&n.pods.to_string())),
+    );
     out.dedup();
     out
 }
@@ -4309,6 +4375,11 @@ async fn start_proxy(
     } else if let Some(raw) = cfg.pod_cidr.as_deref() {
         if let Ok(cidr) = rk_proxy::rk_proxy_model::IpCidr::parse(raw) {
             pcfg.proxy.cluster_cidrs = vec![cidr];
+        }
+    }
+    if let Some(net) = cfg.ipv6_node_network {
+        if let Ok(cidr) = rk_proxy::rk_proxy_model::IpCidr::parse(&net.pods.to_string()) {
+            pcfg.proxy.cluster_cidrs.push(cidr);
         }
     }
     if let Some(range) = cfg.service_node_port_range {
@@ -6047,6 +6118,7 @@ mod tests {
     }
 
     mod device_plugin_tests;
+    mod eviction_flag_tests;
 
     #[test]
     #[allow(clippy::unreachable)]

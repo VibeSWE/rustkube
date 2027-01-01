@@ -128,12 +128,57 @@ def report(root, number):
 
 
 class SuiteTests(unittest.TestCase):
+    def test_startup_diagnostic_excludes_command_output(self):
+        import json
+        script = Path(__file__).with_name("certify-2n.sh").read_text()
+        code = script.split("<<'PYFAIL'\n", 1)[1].split("\nPYFAIL", 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            src, dest = (Path(directory) / name for name in ("input", "output"))
+            step = {"name": "server-ready", "status": "fail", "secs": 180}
+            src.write_text(json.dumps({"checks": [{**step, "detail": "private"}], "plan": "private"}))
+            result = subprocess.run([sys.executable, "-IB", "-", str(src), str(dest)],
+                                    input=code, text=True, capture_output=True, check=True)
+            self.assertEqual(json.loads(dest.read_text()), [step])
+            self.assertIn("server-ready", result.stdout)
+            self.assertNotIn("private", result.stdout + result.stderr)
+
+    def test_freeze_requires_tool_versions_before_creating_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "manifest.json"
+            manifest.write_text('{"rc_id":"test-x86_64-unknown-linux-gnu"}')
+            for tool in ("rustc", "cargo"):
+                for command in ("exit 7", "exit 0"):
+                    with self.subTest(tool=tool, command=command):
+                        for name in ("rustc", "cargo"):
+                            stub = root / name
+                            stub.write_text("#!/bin/sh\n" + (command if name == tool else f"echo {name} 1.0"))
+                            stub.chmod(0o755)
+                        out = root / "candidate"
+                        r = subprocess.run(["bash", HERE / "freeze.sh", manifest, root, "1", out],
+                                           cwd=REPO, capture_output=True,
+                                           env=dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]))
+                        self.assertEqual(r.returncode, 7 if command == "exit 7" else 1, r.stderr)
+                        self.assertFalse(out.exists())
+
     def test_require_matching_log_and_plugin(self):
         xml = ET.tostring(suite())
         with self.assertRaisesRegex(c.CertifyError, "e2e.log"):
             p.check_suite(xml, log().replace("SUCCESS!", "FAIL!"), set(IDS), REPORT)
         with self.assertRaisesRegex(c.CertifyError, "plugin"):
             p.check_suite(xml, log(), set(IDS), {**REPORT, "passed": TOTAL - 1})
+
+    def test_failure_identified_before_generic_suite_marker(self):
+        xml = suite()
+        xml.find(".//property[@name='SuiteSucceeded']").set("value", "false")
+        case = xml.find("testcase")
+        case.set("status", "failed")
+        ET.SubElement(case, "failure", message="private diagnostics")
+        xml.set("failures", "1")
+        with self.assertRaises(c.CertifyError) as exc:
+            p.check_suite(ET.tostring(xml), log(), set(IDS), REPORT)
+        self.assertIn(IDS[0], str(exc.exception))
+        self.assertNotIn("private diagnostics", str(exc.exception))
 
     def test_require_unfiltered_serial_run(self):
         for name, value in (("DryRun", "true"), ("ParallelTotal", "2"), ("SkipStrings", "slow"),
@@ -155,6 +200,19 @@ class SuiteTests(unittest.TestCase):
                 a.set("status", action)
             with self.subTest(action=action), self.assertRaises(c.CertifyError):
                 p.check_suite(ET.tostring(xml), log(), set(IDS), REPORT)
+
+    def test_identifies_incomplete_plugin_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "results.tar"
+            for content, error in [(None, "missing"), (b"  ", "empty")]:
+                with tarfile.open(path, "w") as tar:
+                    for name, data in (("e2e.log", b"log"), ("junit_01.xml", content)):
+                        if data is not None:
+                            member = tarfile.TarInfo(c.E2E_MEMBER_DIR + name)
+                            member.size = len(data)
+                            tar.addfile(member, io.BytesIO(data))
+                with self.assertRaisesRegex(c.CertifyError, error + ".*junit_01.xml"):
+                    c.read_e2e_members(path)
 
     def test_retrieve_only_original_e2e_files(self):
         with tempfile.TemporaryDirectory() as tmp:

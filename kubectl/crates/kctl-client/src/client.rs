@@ -35,9 +35,8 @@ pub const DEFAULT_BATCH_CONCURRENCY: usize = 8;
 /// Accept header preferring Kubernetes protobuf with a JSON quality fallback.
 pub const ACCEPT_PROTOBUF_OR_JSON: &str =
     "application/vnd.kubernetes.protobuf,application/json;q=0.9";
-/// Accept header requesting a `meta.k8s.io/v1` Table with plain JSON fallback.
-pub const ACCEPT_TABLE_OR_JSON: &str =
-    "application/json;as=Table;v=v1;g=meta.k8s.io,application/json";
+/// Match kubectl: prefer v1 Tables, then v1beta1 Tables, then plain JSON.
+pub const ACCEPT_TABLE_OR_JSON: &str = "application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json";
 
 /// Preferred response wire format for normal GET/LIST requests.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
@@ -126,7 +125,8 @@ pub struct GetOptions {
     pub extra_query: Vec<(String, String)>,
 }
 
-/// Options for [`KubeClient::list`] and [`KubeClient::list_all_pages`].
+/// Options for [`KubeClient::list`], [`KubeClient::list_all_pages`], and
+/// [`KubeClient::list_all_pages_with_meta`].
 #[derive(Clone, Debug, Default)]
 pub struct ListOptions {
     /// Label selector expression (`labelSelector`).
@@ -161,6 +161,42 @@ pub struct ListOptions {
     pub accept: Option<String>,
     /// Additional raw query parameters.
     pub extra_query: Vec<(String, String)>,
+}
+
+/// Aggregated result of listing every page of a Kubernetes collection.
+#[derive(Debug)]
+pub struct ListAllPages {
+    /// All decoded item documents across every fetched page.
+    pub items: Vec<DynDoc>,
+    /// Collection `metadata.resourceVersion` when consistent across every fetched page.
+    pub resource_version: Option<String>,
+}
+
+/// Common watch starting point for pages of a list or server-side Table.
+/// Missing or inconsistent versions prevent claiming a single snapshot.
+#[derive(Debug, Default)]
+pub struct PageResourceVersion {
+    seen: bool,
+    version: Option<String>,
+}
+
+impl PageResourceVersion {
+    /// Account for one page, including empty pages.
+    pub fn observe(&mut self, rv: Option<&str>) {
+        let rv = rv.filter(|value| !value.is_empty());
+        if !self.seen {
+            self.version = rv.map(str::to_owned);
+            self.seen = true;
+        } else if self.version.as_deref() != rv {
+            self.version = None;
+        }
+    }
+
+    /// Return a version only if all pages reported the same nonempty value.
+    #[must_use]
+    pub fn into_option(self) -> Option<String> {
+        self.version
+    }
 }
 
 /// Options for [`KubeClient::create`].
@@ -712,9 +748,11 @@ impl KubeClient {
             "resourceVersionMatch",
             opts.resource_version_match.as_deref(),
         );
-        url::push_query_param(&mut pairs, "continue", opts.continue_token.as_deref());
-        if let Some(limit) = opts.limit.or(opts.chunk_size) {
-            pairs.push(("limit", limit.to_string()));
+        if !opts.watch {
+            url::push_query_param(&mut pairs, "continue", opts.continue_token.as_deref());
+            if let Some(limit) = opts.limit.or(opts.chunk_size).filter(|&value| value > 0) {
+                pairs.push(("limit", limit.to_string()));
+            }
         }
         url::push_query_param(&mut pairs, "includeObject", opts.include_object.as_deref());
         if opts.watch {
@@ -760,16 +798,46 @@ impl KubeClient {
         ns: Option<&str>,
         opts: &ListOptions,
     ) -> Result<Vec<DynDoc>, ClientError> {
+        self.list_all_pages_with_meta(gvr, ns, opts)
+            .await
+            .map(|result| result.items)
+    }
+
+    /// Lists every page and returns all decoded [`DynDoc`] items along with the collection's
+    /// `metadata.resourceVersion` when every page reported the same version.
+    ///
+    /// Pagination follows `metadata.continue` automatically using `limit` (or `chunk_size`).
+    /// Pagination always requests JSON so arbitrary item schemas can be decoded generically.
+    ///
+    /// # Errors
+    /// Returns a [`ClientError`] for transport, API status, or page decoding failures.
+    pub async fn list_all_pages_with_meta(
+        &self,
+        gvr: &Gvr,
+        ns: Option<&str>,
+        opts: &ListOptions,
+    ) -> Result<ListAllPages, ClientError> {
         let mut current = opts.clone();
         let mut items = Vec::new();
+        let mut rv_state = PageResourceVersion::default();
         for _page in 0..100_000usize {
             let spec = self.list_spec(gvr, ns, &current, Some(MIME_JSON.to_owned()))?;
             let response = self.send_spec(&spec).await?;
-            let (page_items, next) = decode_list_page(&response)?;
-            items.extend(page_items);
-            match next {
-                Some(token) => current.continue_token = Some(token),
-                None => return Ok(items),
+            let page = decode_list_page(&response)?;
+            rv_state.observe(page.resource_version.as_deref());
+            items.extend(page.items);
+            match page.next {
+                Some(token) => {
+                    current.continue_token = Some(token);
+                    current.resource_version = None;
+                    current.resource_version_match = None;
+                }
+                None => {
+                    return Ok(ListAllPages {
+                        items,
+                        resource_version: rv_state.into_option(),
+                    });
+                }
             }
         }
         Err(ClientError::decode(
@@ -965,7 +1033,7 @@ impl KubeClient {
             opts.resource_version.as_deref(),
         );
         url::push_query_param(&mut pairs, "continue", opts.continue_token.as_deref());
-        if let Some(limit) = opts.limit {
+        if let Some(limit) = opts.limit.filter(|&value| value > 0) {
             pairs.push(("limit", limit.to_string()));
         }
         url::push_query_param(&mut pairs, "dryRun", opts.dry_run.as_deref());
@@ -1896,7 +1964,13 @@ fn build_status_error(
     .redact(secrets)
 }
 
-fn decode_list_page(response: &RawResponse) -> Result<(Vec<DynDoc>, Option<String>), ClientError> {
+struct DecodedListPage {
+    items: Vec<DynDoc>,
+    next: Option<String>,
+    resource_version: Option<String>,
+}
+
+fn decode_list_page(response: &RawResponse) -> Result<DecodedListPage, ClientError> {
     if response.format != WireFormat::Json {
         return Err(ClientError::decode(
             "paginated list decoding requires a JSON response",
@@ -1916,14 +1990,24 @@ fn decode_list_page(response: &RawResponse) -> Result<(Vec<DynDoc>, Option<Strin
             items.push(parse_json(scratch.as_slice(), ParseLimits::default())?);
         }
     }
-    let next = doc
-        .get_field(root, "metadata")
-        .and_then(|metadata| doc.get_field(metadata, "continue"))
+    let metadata = doc.get_field(root, "metadata");
+    let next = metadata
+        .and_then(|meta| doc.get_field(meta, "continue"))
         .or_else(|| doc.get_field(root, "continue"))
         .and_then(|value| doc.as_str(value))
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
-    Ok((items, next))
+    let resource_version = metadata
+        .and_then(|meta| doc.get_field(meta, "resourceVersion"))
+        .or_else(|| doc.get_field(root, "resourceVersion"))
+        .and_then(|value| doc.as_str(value))
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    Ok(DecodedListPage {
+        items,
+        next,
+        resource_version,
+    })
 }
 
 #[cfg(test)]
@@ -2005,9 +2089,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             "accept",
-            HeaderValue::from_static(
-                "application/json;as=Table;v=v1;g=meta.k8s.io,application/json",
-            ),
+            HeaderValue::from_static(super::ACCEPT_TABLE_OR_JSON),
         );
         headers.insert("accept-encoding", HeaderValue::from_static("gzip"));
         headers.insert(
@@ -2019,7 +2101,7 @@ mod tests {
         assert_eq!(
             log,
             "I0000 00:00:00.000000       1 round_trippers.go:553] Request Headers:\n\
-             I0000 00:00:00.000000       1 round_trippers.go:553]     Accept: application/json;as=Table;v=v1;g=meta.k8s.io,application/json\n\
+             I0000 00:00:00.000000       1 round_trippers.go:553]     Accept: application/json;as=Table;v=v1;g=meta.k8s.io,application/json;as=Table;v=v1beta1;g=meta.k8s.io,application/json\n\
              I0000 00:00:00.000000       1 round_trippers.go:553]     Accept-Encoding: gzip\n\
              I0000 00:00:00.000000       1 round_trippers.go:553]     User-Agent: kctl-client/0.1.0"
         );

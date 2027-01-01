@@ -79,6 +79,9 @@ pub fn control_plane_rbac() -> ControlPlaneRbac {
     out.binding(authz::network_policy_agent_cluster_role_binding());
     out.role(authz::local_csi_provisioner_cluster_role());
     out.binding(authz::local_csi_provisioner_cluster_role_binding());
+    let (reader, binding) = authz::local_csi_source_reader();
+    out.role(reader);
+    out.binding(binding);
     out.binding(authz::apiserver_kubelet_client_cluster_role_binding());
     for row in MIGRATIONS {
         for step in row.steps {
@@ -149,6 +152,7 @@ mod tests {
             "system:rk-controller-manager:controllers-rest",
             "system:rk-local-csi-provisioner",
             "system:rk-local-csi-provisioner:resizer",
+            "system:rk-local-csi-provisioner:source-reader",
             "system:rk-network-policy-agent",
             "system:rk-rbac-syncer",
             "system:rk-volume-controllers",

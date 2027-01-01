@@ -150,8 +150,8 @@ fn valid_dns_subdomain(s: &str) -> bool {
         let (Some(&first), Some(&last)) = (bytes.first(), bytes.last()) else {
             return false;
         };
-        bytes.len() <= 63
-            && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        // IsDNS1123Subdomain limits the entire prefix, not each component.
+        (first.is_ascii_lowercase() || first.is_ascii_digit())
             && (last.is_ascii_lowercase() || last.is_ascii_digit())
             && bytes
                 .iter()
@@ -218,17 +218,22 @@ impl LabelSelector {
         if depth != 0 {
             return Err(err_unbalanced('(', input));
         }
-        parts.push(&input[start..]);
-        if parts.len() == 1 && parts.first().is_some_and(|p| trim_k8s_ws(p).is_empty()) {
-            return Ok(Self::everything());
+        let last = trim_k8s_ws(&input[start..]);
+        if parts.is_empty() {
+            return if last.is_empty() {
+                Ok(Self::everything())
+            } else {
+                Ok(Self {
+                    requirements: vec![Self::parse_requirement(last)?],
+                })
+            };
         }
-        let mut reqs = Vec::with_capacity(parts.len());
+        let mut reqs = Vec::with_capacity(parts.len() + 1);
         for raw in parts {
             reqs.push(Self::parse_requirement(trim_k8s_ws(raw))?);
         }
-        // Upstream `parse` sorts requirements by key (`selector.go:928`).
-        reqs.sort_by(|a, b| a.key.cmp(&b.key));
-        Ok(LabelSelector { requirements: reqs })
+        reqs.push(Self::parse_requirement(last)?);
+        Ok(Self::new(reqs))
     }
 
     fn parse_requirement(s: &str) -> Result<Requirement, SelectorParseError> {
@@ -248,9 +253,9 @@ impl LabelSelector {
             if head.next().is_some() || !valid_key(key) {
                 return Err(err());
             }
-            let values: Vec<&str> = s[open + 1..close].split(',').map(trim_k8s_ws).collect();
-            // Upstream `labels.Parse` treats `key in ()` as the set `{""}`.
-            if values.iter().any(|v| !valid_value(v)) {
+            // Upstream treats `key in ()` as the set {""}.
+            let values = s[open + 1..close].split(',').map(trim_k8s_ws);
+            if !values.clone().all(valid_value) {
                 return Err(err());
             }
             return Ok(Requirement::new(key, op, values));
@@ -362,8 +367,17 @@ impl fmt::Display for LabelSelector {
                         r.values.first().map_or("", String::as_str)
                     )?;
                 }
-                Op::In => write!(f, "{} in ({})", r.key, r.values.join(","))?,
-                Op::NotIn => write!(f, "{} notin ({})", r.key, r.values.join(","))?,
+                Op::In | Op::NotIn => {
+                    let op = if r.op == Op::In { "in" } else { "notin" };
+                    write!(f, "{} {op} (", r.key)?;
+                    for (index, value) in r.values.iter().enumerate() {
+                        if index != 0 {
+                            f.write_str(",")?;
+                        }
+                        f.write_str(value)?;
+                    }
+                    f.write_str(")")?;
+                }
                 Op::Exists => write!(f, "{}", r.key)?,
                 Op::DoesNotExist => write!(f, "!{}", r.key)?,
                 Op::Gt => write!(
@@ -437,6 +451,26 @@ pub fn bloom_may_match(row_bloom: u64, required: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn qualified_key_lengths_agree_with_upstream_parser() {
+        for (prefix, name, accepted) in [
+            ("a".repeat(64), "key".into(), true),
+            ("a".repeat(253), "k".repeat(63), true),
+            ("a".repeat(254), "key".into(), false),
+            ("a".repeat(63), "k".repeat(64), false),
+            ("a..b".into(), "key".into(), false),
+        ] {
+            let key = format!("{prefix}/{name}");
+            let raw = format!("{key}=prod");
+            assert_eq!(crate::label_parse_error(&raw).is_none(), accepted, "{raw}");
+            let parsed = LabelSelector::parse(&raw);
+            assert_eq!(parsed.is_ok(), accepted, "{raw}");
+            if let Ok(selector) = parsed {
+                assert!(selector.matches_pairs(&[(&key, "prod")]));
+            }
+        }
+    }
 
     #[test]
     fn parse_and_match_all_ops() {

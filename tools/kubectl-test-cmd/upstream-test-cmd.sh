@@ -52,6 +52,17 @@ fi
 
 rc=0
 (
+  # Keep the previous shard's namespace and the user's context out of
+  # this cluster. The config directory must not contain the cert directory
+  # or kubectl will make certificate paths relative in config view.
+  client_dir=$(mktemp -d "${RUNNER_TEMP:-/tmp}/kubectl-config.XXXXXX")
+  trap 'rm -rf -- "$client_dir"' EXIT
+  export KUBECONFIG="$client_dir/config"
+  # run_kubectl_help_tests changes LANG for each translation. Inherited
+  # locale overrides mask it, and logging.sh uses V in arithmetic.
+  unset LC_ALL LC_MESSAGES LANGUAGE
+  export LANG=C.UTF-8
+  [[ ${V:-0} =~ ^[0-9]+$ ]] || unset V
   cd "$W/k8s"
   export PATH="$OUT/stub:$W/etcd:$PATH"
   # hack/lib/test.sh runs `tput setaf` when sourced (under errexit): it fails without a terminal
@@ -68,7 +79,7 @@ rc=0
   # D-SKEW: upstream runTests adds --match-server-version unless ALLOW_SKEW is set (both sides).
   export ALLOW_SKEW=true
   # shellcheck disable=SC2016 # expanded by the inner bash
-  exec bash -c 'source "$1"; source "$2"' upstream-test-cmd "$HERE/shims.sh" "$DRIVER"
+  bash -c 'source "$1"; source "$2"' upstream-test-cmd "$HERE/shims.sh" "$DRIVER"
 ) > "$OUT/test-cmd.log" 2>&1 || rc=$?
 echo "$rc" > "$OUT/exit"
 grep -E '^(FAILED TESTS|\+\+\+ \[.*\] TESTS PASSED)' "$OUT/test-cmd.log" | tail -2 || true

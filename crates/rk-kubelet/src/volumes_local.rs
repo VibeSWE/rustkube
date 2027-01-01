@@ -336,9 +336,13 @@ fn global_mount_path(kubelet_root: &Path, pv_name: &str) -> Result<PathBuf> {
 }
 
 pub(crate) fn read_marker_names(dir: &File) -> Result<Vec<String>> {
+    // The pinned directory can predate the markers. Btrfs may omit entries
+    // added after open, and a previous scan may have consumed the cursor.
+    // Reopen relative to the pin so each scan sees the current directory.
+    let scan = open_dir_at(dir, ".")?;
     let mut buf = vec![core::mem::MaybeUninit::<u8>::uninit(); 4096];
     let mut names = Vec::new();
-    let mut it = RawDir::new(dir, &mut buf);
+    let mut it = RawDir::new(&scan, &mut buf);
     while let Some(entry) = it.next() {
         let entry = entry.map_err(|e| local_err(format!("read local markers: {e}")))?;
         let raw = entry.file_name();
@@ -1284,6 +1288,19 @@ mod tests {
             base,
             prepare("uid", "data", &ro).expect("prepare").fingerprint
         );
+    }
+
+    #[test]
+    fn marker_scan_sees_new_entries_and_does_not_consume_the_pin() {
+        let dir = scratch("rescan");
+        let pin = File::open(dir.path()).unwrap();
+        assert!(read_marker_names(&pin).unwrap().is_empty());
+        write_marker_bytes(&pin, "first", b"v1").unwrap();
+        assert_eq!(read_marker_names(&pin).unwrap(), ["first"]);
+        assert_eq!(read_marker_names(&pin).unwrap(), ["first"]);
+        remove_marker_file(&pin, "first").unwrap();
+        write_marker_bytes(&pin, "second", b"v2").unwrap();
+        assert_eq!(read_marker_names(&pin).unwrap(), ["second"]);
     }
 
     #[test]

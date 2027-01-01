@@ -689,6 +689,24 @@ impl rk_proxy::rk_proxy_nft::NftBackend for NodeNftBackend {
     }
 }
 
+// kube-proxy's one-hour TCP CLOSE_WAIT timeout keeps half-closed Service
+// connections alive while the application finishes sending its response.
+// Leave longer administrator settings alone. Never create a missing sysctl.
+#[cfg(target_os = "linux")]
+fn configure_close_wait(path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    const SECONDS: u32 = 3600;
+    let current = std::fs::read_to_string(path)?
+        .trim()
+        .parse::<u32>()
+        .map_err(std::io::Error::other)?;
+    if current < SECONDS {
+        let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+        file.write_all(format!("{SECONDS}\n").as_bytes())?;
+    }
+    Ok(())
+}
+
 /// Opens a production netlink [`rk_proxy::ProxyController`] backed by
 /// [`NodeNftBackend::Netlink`] (attaching the hybrid eBPF fast path when
 /// [`rk_proxy::ProxyMode::Hybrid`] is configured).
@@ -702,6 +720,18 @@ pub fn open_node_netlink_proxy(
     let backend = NodeNftBackend::Netlink(rk_proxy::rk_proxy_nft::NetlinkNftBackend::open()?);
     let hybrid = (config.mode == rk_proxy::ProxyMode::Hybrid).then(|| config.ebpf.clone());
     let controller = rk_proxy::ProxyController::new(config, backend)?;
+    // Only the live proxy owns this network namespace's conntrack settings.
+    // Restricted containers may have a read-only /proc/sys. Keep serving
+    // Services there and report the missing tuning.
+    if let Err(error) = configure_close_wait(std::path::Path::new(
+        "/proc/sys/net/netfilter/nf_conntrack_tcp_timeout_close_wait",
+    )) {
+        crate::log::warn(
+            "proxy",
+            "conntrack_close_wait",
+            format!("error={}", crate::log::quote_value(&error.to_string())),
+        );
+    }
     Ok(match hybrid {
         Some(ebpf) => controller.with_fast_path(rk_proxy::rk_proxy_ebpf::open_hybrid(ebpf)),
         None => controller,
@@ -824,6 +854,27 @@ mod tests {
             }
         });
         sock
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn proxy_close_wait_defaults_and_existing_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("close_wait");
+        assert!(super::configure_close_wait(&file).is_err());
+        assert!(!file.exists());
+        for (before, after) in [
+            ("60\n", "3600\n"),
+            ("3600\n", "3600\n"),
+            ("7200\n", "7200\n"),
+        ] {
+            std::fs::write(&file, before).unwrap();
+            super::configure_close_wait(&file).unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), after);
+        }
+        std::fs::write(&file, "unknown").unwrap();
+        assert!(super::configure_close_wait(&file).is_err());
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "unknown");
     }
 
     /// F-340 (F340-R3-10) through the enum the node runs: `runtime_ready`

@@ -3,7 +3,9 @@
 use core::cmp::Ordering;
 use core::fmt;
 
-use kctl_dyndoc::{DynDoc, DynNode, NodeId, SCRATCH_MAX_RETAIN_BYTES, ScratchBuf};
+use kctl_dyndoc::{
+    DynDoc, DynNode, NodeId, SCRATCH_MAX_RETAIN_BYTES, ScratchBuf, encode_node_json,
+};
 
 use crate::ast::{
     CompareOp, FilterExpr, LiteralValue, Operand, Part, PathExpr, PathRoot, SliceSpec, Step,
@@ -92,6 +94,17 @@ impl PathExpr {
         scratch: &mut QueryScratch,
         depth: usize,
     ) -> Result<(), QueryError> {
+        self.eval_from_with_missing_keys(doc, from, scratch, depth, true)
+    }
+
+    pub(crate) fn eval_from_with_missing_keys(
+        &self,
+        doc: &DynDoc,
+        from: NodeId,
+        scratch: &mut QueryScratch,
+        depth: usize,
+        allow_missing_keys: bool,
+    ) -> Result<(), QueryError> {
         let start = match self.root {
             PathRoot::Root => doc.root(),
             PathRoot::Current => from,
@@ -113,7 +126,7 @@ impl PathExpr {
         for step in &self.steps {
             scratch.slot_mut(depth)?.next.clear();
             match step {
-                Step::Field(name) => step_field(name, doc, scratch, depth)?,
+                Step::Field(name) => step_field(name, doc, scratch, depth, allow_missing_keys)?,
                 Step::Wildcard => step_wildcard(doc, scratch, depth)?,
                 Step::Index(index) => step_index(*index, doc, scratch, depth)?,
                 Step::Slice(spec) => step_slice(*spec, doc, scratch, depth)?,
@@ -121,7 +134,7 @@ impl PathExpr {
                     step_recursive_field(name, doc, scratch, depth)?;
                 }
                 Step::RecursiveWildcard => step_recursive_wildcard(doc, scratch, depth)?,
-                Step::Filter(expr) => step_filter(expr, doc, scratch, depth)?,
+                Step::Filter(expr) => step_filter(expr, doc, scratch, depth, allow_missing_keys)?,
             }
             let slot = scratch.slot_mut(depth)?;
             core::mem::swap(&mut slot.current, &mut slot.next);
@@ -144,8 +157,12 @@ fn step_field(
     doc: &DynDoc,
     scratch: &mut QueryScratch,
     depth: usize,
+    allow_missing_keys: bool,
 ) -> Result<(), QueryError> {
     let count = scratch.slot_mut(depth)?.current.len();
+    if count == 0 {
+        return Ok(());
+    }
     for index in 0..count {
         let Some(node) = current_at(scratch, depth, index)? else {
             continue;
@@ -153,6 +170,13 @@ fn step_field(
         if let Some(found) = doc.get_field(node, name) {
             scratch.slot_mut(depth)?.next.push(found);
         }
+    }
+    if !allow_missing_keys && scratch.slot_mut(depth)?.next.is_empty() {
+        return Err(err_cold(
+            QueryErrorKind::MissingKey,
+            0,
+            format!("{name} is not found"),
+        ));
     }
     Ok(())
 }
@@ -328,7 +352,17 @@ fn step_filter(
     doc: &DynDoc,
     scratch: &mut QueryScratch,
     depth: usize,
+    allow_missing_keys: bool,
 ) -> Result<(), QueryError> {
+    let matches = |child, scratch: &mut QueryScratch| {
+        // client-go evalFilter treats a bare path as an existence check,
+        // even in strict mode. A false, zero, empty or null value exists.
+        if let FilterExpr::Truthy(Operand::Path(path)) = expr {
+            path.eval_from(doc, child, scratch, depth + 1)?;
+            return Ok(!scratch.slot_mut(depth + 1)?.current.is_empty());
+        }
+        eval_filter(expr, doc, child, scratch, depth + 1, allow_missing_keys)
+    };
     let count = scratch.slot_mut(depth)?.current.len();
     for index in 0..count {
         let Some(node) = current_at(scratch, depth, index)? else {
@@ -336,14 +370,14 @@ fn step_filter(
         };
         if let Some(items) = doc.array(node) {
             for &child in items {
-                if eval_filter(expr, doc, child, scratch, depth + 1)? {
+                if matches(child, scratch)? {
                     scratch.slot_mut(depth)?.next.push(child);
                 }
             }
         } else if let Some(entries) = doc.object(node) {
             for entry in entries {
                 let child = entry.val;
-                if eval_filter(expr, doc, child, scratch, depth + 1)? {
+                if matches(child, scratch)? {
                     scratch.slot_mut(depth)?.next.push(child);
                 }
             }
@@ -395,20 +429,41 @@ fn eval_filter(
     candidate: NodeId,
     scratch: &mut QueryScratch,
     depth: usize,
+    allow_missing_keys: bool,
 ) -> Result<bool, QueryError> {
     match expr {
-        FilterExpr::Or(left, right) => Ok(eval_filter(left, doc, candidate, scratch, depth)?
-            || eval_filter(right, doc, candidate, scratch, depth)?),
-        FilterExpr::And(left, right) => Ok(eval_filter(left, doc, candidate, scratch, depth)?
-            && eval_filter(right, doc, candidate, scratch, depth)?),
-        FilterExpr::Not(inner) => Ok(!eval_filter(inner, doc, candidate, scratch, depth)?),
+        FilterExpr::Or(left, right) => {
+            Ok(
+                eval_filter(left, doc, candidate, scratch, depth, allow_missing_keys)?
+                    || eval_filter(right, doc, candidate, scratch, depth, allow_missing_keys)?,
+            )
+        }
+        FilterExpr::And(left, right) => {
+            Ok(
+                eval_filter(left, doc, candidate, scratch, depth, allow_missing_keys)?
+                    && eval_filter(right, doc, candidate, scratch, depth, allow_missing_keys)?,
+            )
+        }
+        FilterExpr::Not(inner) => Ok(!eval_filter(
+            inner,
+            doc,
+            candidate,
+            scratch,
+            depth,
+            allow_missing_keys,
+        )?),
         FilterExpr::Compare { left, op, right } => {
-            let left_value = eval_operand(left, doc, candidate, scratch, depth)?;
-            let right_value = eval_operand(right, doc, candidate, scratch, depth)?;
-            Ok(compare_filter(*op, left_value, right_value))
+            let left_value =
+                eval_operand(left, doc, candidate, scratch, depth, allow_missing_keys)?;
+            if left_value.is_none() {
+                return Ok(false);
+            }
+            let right_value =
+                eval_operand(right, doc, candidate, scratch, depth, allow_missing_keys)?;
+            Ok(right_value.is_some() && compare_filter(*op, left_value, right_value))
         }
         FilterExpr::Truthy(operand) => {
-            let value = eval_operand(operand, doc, candidate, scratch, depth)?;
+            let value = eval_operand(operand, doc, candidate, scratch, depth, allow_missing_keys)?;
             Ok(value.is_some_and(ValueRef::is_truthy))
         }
     }
@@ -420,6 +475,7 @@ fn eval_operand<'a>(
     candidate: NodeId,
     scratch: &mut QueryScratch,
     depth: usize,
+    allow_missing_keys: bool,
 ) -> Result<Option<ValueRef<'a>>, QueryError> {
     match operand {
         Operand::Literal(literal) => Ok(Some(match literal {
@@ -430,7 +486,7 @@ fn eval_operand<'a>(
             LiteralValue::Str(text) => ValueRef::Str(text.as_str()),
         })),
         Operand::Path(path) => {
-            path.eval_from(doc, candidate, scratch, depth)?;
+            path.eval_from_with_missing_keys(doc, candidate, scratch, depth, allow_missing_keys)?;
             let first = scratch.slot_mut(depth)?.current.first().copied();
             Ok(first.map(|node| node_value(doc, node)))
         }
@@ -664,14 +720,30 @@ pub(crate) fn write_node_value<S: TextSink>(doc: &DynDoc, node: NodeId, sink: &m
     }
 }
 
-/// Renders selected nodes joined by single spaces.
-pub(crate) fn render_results<S: TextSink>(doc: &DynDoc, nodes: &[NodeId], sink: &mut S) {
+/// Renders selected nodes joined by single spaces, JSON-encoding objects and arrays.
+pub(crate) fn render_results(
+    doc: &DynDoc,
+    nodes: &[NodeId],
+    out: &mut ScratchBuf,
+) -> Result<(), QueryError> {
     for (index, &node) in nodes.iter().enumerate() {
         if index > 0 {
-            sink.push_byte(b' ');
+            out.push_byte(b' ');
         }
-        write_node_value(doc, node, sink);
+        match doc.node(node) {
+            Some(DynNode::Array { .. } | DynNode::Object { .. }) => {
+                encode_node_json(doc, node, out).map_err(|error| {
+                    err_cold(
+                        QueryErrorKind::InvalidNode,
+                        0,
+                        format!("failed to encode jsonpath node: {error}"),
+                    )
+                })?;
+            }
+            _ => write_node_value(doc, node, out),
+        }
     }
+    Ok(())
 }
 
 /// Renders one custom-columns cell, using `<none>` when no non-null value exists.
@@ -702,21 +774,30 @@ pub(crate) fn execute_parts(
     scratch: &mut QueryScratch,
     out: &mut ScratchBuf,
     depth: usize,
+    allow_missing_keys: bool,
 ) -> Result<(), QueryError> {
     for part in parts {
         match part {
             Part::Literal(text) => out.push_str(text),
             Part::Expr(path) => {
-                path.eval_from(doc, from, scratch, depth)?;
+                path.eval_from_with_missing_keys(doc, from, scratch, depth, allow_missing_keys)?;
                 let slot = scratch.slot_mut(depth)?;
-                render_results(doc, &slot.current, out);
+                render_results(doc, &slot.current, out)?;
             }
             Part::Range { source, body } => {
-                source.eval_from(doc, from, scratch, depth)?;
+                source.eval_from_with_missing_keys(
+                    doc,
+                    from,
+                    scratch,
+                    depth,
+                    allow_missing_keys,
+                )?;
                 let source_nodes = scratch.take_current(depth)?;
                 let mut outcome: Result<(), QueryError> = Ok(());
                 for &item in &source_nodes {
-                    if let Err(error) = execute_parts(body, doc, item, scratch, out, depth + 1) {
+                    if let Err(error) =
+                        execute_parts(body, doc, item, scratch, out, depth + 1, allow_missing_keys)
+                    {
                         outcome = Err(error);
                         break;
                     }

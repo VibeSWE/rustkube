@@ -30,6 +30,11 @@ on:
         type: choice
         options: [both, external, intree]
         default: both
+      storage_profile:
+        description: "Paired CSI fixtures (block includes snapshots)"
+        type: choice
+        options: [filesystem, snapshot, block, modify, performance]
+        default: filesystem
       shards:
         description: "Parallel shards per side (1-2: with csi-sanity that is at most 6 concurrent jobs)"
         type: choice
@@ -126,6 +131,7 @@ jobs:
         env:
           SHA: ${{ steps.ref.outputs.sha }}
           SUITE: ${{ steps.ref.outputs.suite }}
+          PROFILE: ${{ inputs.storage_profile || 'filesystem' }}
           SHARDS: ${{ inputs.shards || '2' }}
           LIMIT: ${{ inputs.limit || '0' }}
         run: |
@@ -137,12 +143,13 @@ jobs:
           git archive "$SHA" tools/e2e-extended tools/storage-e2e | tar -x -C "$src"
           e2e=$RUNNER_TEMP/kt/kubernetes/test/bin/e2e.test
           td=$src/tools/storage-e2e
-          "$e2e" --list-tests --storage.testdriver="$td/local-csi.testdriver.yaml" > list.txt 2> list.err \
+          python3 -I "$td/fixtures.py" "$PROFILE" plan
+          "$e2e" --list-tests --storage.testdriver=plan/local.yaml > list.txt 2> list.err \
             || { tail -20 list.err; echo "e2e.test --list-tests failed"; exit 1; }
           python3 -I "$td/plan.py" --list list.txt --suite "$SUITE" --intree-names "$td/intree-representative.txt" \
             --shards "$SHARDS" --limit "$LIMIT" --out plan --baseline-driver hostpath.csi.k8s.io \
-            --verify-e2e "$e2e" --testdriver "$td/local-csi.testdriver.yaml" \
-            --baseline-testdriver "$td/hostpath-baseline.testdriver.yaml" --matrix-out matrix.json
+            --verify-e2e "$e2e" --testdriver plan/local.yaml \
+            --baseline-testdriver plan/hostpath.yaml --matrix-out matrix.json
           echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
 
       - name: Upload plan
@@ -275,6 +282,7 @@ jobs:
       RK_2N_IFACE: host0        # nspawn node interface
       RK_2N_DEBUG_CAPTURE: "1"
       RK_2N_LOCAL_CSI: "1"      # keep the server's built-in local.csi.rustkube.io driver + local-csi class
+      RK_2N_SETUP_CMD: "bash tools/storage-e2e/setup-local-profile.sh"
       RK_2N_E2E_EXTRA_ARGS: "--storage.testdriver=/var/tmp/rk-storage-e2e/local-csi.yaml"
     steps:
       - name: Free runner disk and stop Docker
@@ -320,7 +328,16 @@ jobs:
         run: |
           set -euo pipefail
           ssh -o BatchMode=yes rkA "mkdir -p /var/tmp/rk-storage-e2e"
-          scp -q -o BatchMode=yes tools/storage-e2e/local-csi.testdriver.yaml rkA:/var/tmp/rk-storage-e2e/local-csi.yaml
+          profile=$(cat dl/plan/profile)
+          if [[ $profile == block || $profile == snapshot ]]; then
+            ssh rkA 'sudo -n install -d -m 0700 /run/rk-snapshotter && sudo -n systemctl set-environment RK_LOCAL_CSI_SNAPSHOT_SOCKET=/run/rk-snapshotter/csi.sock'
+          fi
+          if [[ $profile == block || $profile == performance ]]; then
+            for node in rkA rkB; do
+              ssh "$node" 'sudo -n losetup -f && sudo -n systemctl set-environment RK_LOCAL_CSI_BLOCK=1'
+            done
+          fi
+          scp -q -o BatchMode=yes dl/plan/local.yaml rkA:/var/tmp/rk-storage-e2e/local-csi.yaml
 
       - name: Run the shard
         env:
@@ -401,7 +418,7 @@ jobs:
           td=$RUNNER_TEMP/hostpath.testdriver.yaml
           extra=()
           if [ "$SUITE" != intree ]; then
-            extra=(--setup-cmd "bash '$PWD/tools/storage-e2e/install-csi-hostpath.sh' --testdriver-out '$td'"
+            extra=(--setup-cmd "bash '$PWD/tools/storage-e2e/install-csi-hostpath.sh' --plan-dir '$PWD/plan' --testdriver-out '$td'"
                    --e2e-arg "--storage.testdriver=$td")
           fi
           bash tools/e2e-extended/run-upstream-kind.sh --focus-file "plan/$SHARD.up.focus" --out "results/$SHARD" \
@@ -442,15 +459,16 @@ jobs:
 
       - name: Diff
         env:
+          FAIL_ON_GAP: ${{ (github.event_name != 'workflow_dispatch' || inputs.upstream) && '--fail-on-gap' || '' }}
           NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
         run: |
           set -euo pipefail
           mkdir -p rk up report
           for d in dl/storage-e2e-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
           for d in dl/storage-e2e-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
-          rc=0  # an unmatched spec name fails the job, after the report is shown
+          rc=0  # Publish the report even when the comparison fails.
           python3 -I tools/storage-e2e/compare.py --plan dl/plan/plan.json --rk rk --up up \
-            --baseline-driver hostpath.csi.k8s.io --note "$NOTE" --out report || rc=$?
+            --baseline-driver hostpath.csi.k8s.io --note "$NOTE" --out report ${FAIL_ON_GAP:+"$FAIL_ON_GAP"} || rc=$?
           for d in dl/storage-e2e-csi-sanity-*/csi-sanity-*; do
             if [ -d "$d" ]; then cp -r "$d" report/; cat "$d/summary.txt" >> report/summary.txt 2>/dev/null || true; fi
           done

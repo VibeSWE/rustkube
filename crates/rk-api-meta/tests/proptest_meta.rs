@@ -65,6 +65,7 @@ fn proto(c: &dyn WireCodec) -> Vec<u8> {
 
 fn check_quantity_canonical_roundtrip(s: &str) -> Result<(), TestCaseError> {
     if let Ok(q) = Quantity::parse(s) {
+        prop_assert_eq!(q.is_zero(), q.as_nanos_i128() == Some(0));
         let again = Quantity::parse(q.as_str()).expect("canonical output parses");
         prop_assert_eq!(again.as_str(), q.as_str());
         prop_assert_eq!(&again, &q);
@@ -320,5 +321,37 @@ proptest! {
         let s = LabelSelector { match_labels: Some(subset), match_expressions: Vec::new() };
         prop_assert!(s.matches(&labels).expect("subset"));
         prop_assert!(one("Bogus", &values).matches(&labels).is_err());
+    }
+}
+
+#[test]
+fn quantity_equal_text_and_numeric_equivalents_agree() {
+    for (a, b) in [
+        ("100m", "100m"),
+        ("1Gi", "1073741824"),
+        ("1e3", "1k"),
+        ("1e40", "1e40"),
+        ("-1e40", "-10e39"),
+    ] {
+        let left = Quantity::parse(a).unwrap();
+        let right = Quantity::parse(b).unwrap();
+        assert_eq!(left.cmp(&right), Ordering::Equal, "{a} vs {b}");
+        assert_eq!(left, right);
+    }
+    assert_eq!(Quantity::default(), Quantity::parse("0").unwrap());
+    assert!(Quantity::parse("2Gi").unwrap() < Quantity::parse("10Gi").unwrap());
+}
+
+#[test]
+fn quantity_zero_after_parsing_and_arithmetic() {
+    for input in ["0", "-0", "+0", "-0.000", "0Mi", "0e30", "0.00000000000Gi"] {
+        let value = Quantity::parse(input).unwrap();
+        assert!(value.is_zero(), "{input}");
+        assert_eq!(value, Quantity::default());
+    }
+    for input in ["1n", "-1n", "1e40", "32Mi", "100m"] {
+        let value = Quantity::parse(input).unwrap();
+        assert!(!value.is_zero(), "{input}");
+        assert!(value.checked_sub(&value).unwrap().is_zero(), "{input}");
     }
 }

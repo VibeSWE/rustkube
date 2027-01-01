@@ -286,6 +286,9 @@ impl From<PatchError> for CmdError {
 
 impl From<QueryError> for CmdError {
     fn from(error: QueryError) -> Self {
+        if error.kind() == kctl_query::QueryErrorKind::MissingKey {
+            return err_cold(CmdErrorKind::Plain, error.detail());
+        }
         err_cold(CmdErrorKind::Transform, error.to_string())
     }
 }

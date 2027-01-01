@@ -564,6 +564,137 @@ fn service_health_check_node_port_is_immutable_and_range_is_configurable() {
     ));
 }
 
+/// `StrictIPCIDRValidation` rejects new legacy-format IPs and CIDRs, but an
+/// update never fails because of values the stored service already holds.
+#[test]
+fn service_update_keeps_legacy_ips_and_cidrs() {
+    let mut old = load_balancer();
+    old.spec.cluster_ip = "010.96.0.10".into();
+    old.spec.cluster_ips = vec!["010.96.0.10".into()];
+    old.spec.external_ips = vec!["::ffff:192.0.2.1".into()];
+    old.spec.load_balancer_source_ranges = vec![" 10.1.2.3/8 ".into()];
+    let errs = validate_service(&old);
+    for field in [
+        "spec.clusterIPs[0]",
+        "spec.externalIPs[0]",
+        "spec.LoadBalancerSourceRanges[0]",
+    ] {
+        assert!(errs.contains(T::Invalid, field), "{field}: {errs}");
+    }
+    assert_eq!(errs.len(), 3, "{errs}");
+
+    let mut new = old.clone();
+    new.metadata.labels = Some(fixtures::map(&[("tier", "front")]));
+    // Reordering and re-padding still match; the comparison is by value.
+    new.spec.external_ips.insert(0, "192.0.2.2".into());
+    new.spec.load_balancer_source_ranges = vec!["192.0.2.0/24".into(), "10.1.2.3/8".into()];
+    assert_valid(&validate_service_update(&new, &old));
+
+    // Only the newly added bad values are reported.
+    new.spec.external_ips.push("192.000.2.3".into());
+    new.spec
+        .load_balancer_source_ranges
+        .push("10.1.2.4/8".into());
+    let errs = validate_service_update(&new, &old);
+    assert!(errs.contains(T::Invalid, "spec.externalIPs[2]"), "{errs}");
+    assert!(
+        errs.contains(T::Invalid, "spec.LoadBalancerSourceRanges[2]"),
+        "{errs}"
+    );
+    assert_eq!(errs.len(), 2, "{errs}");
+}
+
+/// Being stored already excuses the format of an external IP, not its range.
+#[test]
+fn service_update_still_rejects_special_external_ips() {
+    let mut old = load_balancer();
+    old.spec.external_ips = vec!["::ffff:127.0.0.1".into()];
+    let errs = validate_service_update(&old.clone(), &old);
+    assert_only(&errs, T::Invalid, "spec.externalIPs[0]");
+    assert_eq!(
+        first_body(&errs).as_deref(),
+        Some(
+            r#"Invalid value: "::ffff:127.0.0.1": may not be in the loopback range (127.0.0.0/8, ::1/128)"#
+        )
+    );
+}
+
+/// An IPv4-mapped IPv6 address is IPv4, as in Go's `net.IP`.
+#[test]
+fn service_update_treats_mapped_cluster_ip_as_ipv4() {
+    let mut old = fixtures::service();
+    old.spec.cluster_ip = "::ffff:10.96.0.10".into();
+    old.spec.cluster_ips = vec!["::ffff:10.96.0.10".into()];
+    old.spec.ip_families = vec!["IPv4".into()];
+    assert_valid(&validate_service_update(&old.clone(), &old));
+    old.spec.ip_families = vec!["IPv6".into()];
+    assert_only(
+        &validate_service_update(&old.clone(), &old),
+        T::Invalid,
+        "spec.clusterIPs[0]",
+    );
+}
+
+#[test]
+fn service_source_ranges_annotation_is_validated() {
+    const KEY: &str = "service.beta.kubernetes.io/load-balancer-source-ranges";
+    let field = format!("metadata.annotations[{KEY}]");
+    let with = |mut svc: Service, value: &str| {
+        svc.metadata.annotations = Some(fixtures::map(&[(KEY, value)]));
+        svc
+    };
+    for ok in ["", "  ", "10.0.0.0/8", " 10.0.0.0/8 , 2001:db8::/32 "] {
+        assert_valid(&validate_service(&with(load_balancer(), ok)));
+    }
+    for bad in ["10.0.0.0", "10.0.0.0/8,", "10.0.0.0/8,10.1.2.3/8", "foo"] {
+        assert_only(
+            &validate_service(&with(load_balancer(), bad)),
+            T::Invalid,
+            &field,
+        );
+    }
+    let errs = validate_service(&with(fixtures::service(), "10.0.0.0/8"));
+    assert_only(&errs, T::Forbidden, &field);
+    assert_eq!(
+        first_body(&errs).as_deref(),
+        Some("Forbidden: may only be used when `type` is 'LoadBalancer'")
+    );
+
+    // The field wins over the annotation, which is then not looked at.
+    let mut both = with(load_balancer(), "foo");
+    both.spec.load_balancer_source_ranges = vec!["10.0.0.0/8".into()];
+    assert_valid(&validate_service(&both));
+
+    // An unchanged annotation is not re-validated; a changed one is, in full.
+    let old = with(load_balancer(), "10.1.2.3/8");
+    assert_valid(&validate_service_update(&old, &old));
+    let new = with(load_balancer(), "10.1.2.3/8,10.0.0.0/8");
+    assert_only(&validate_service_update(&new, &old), T::Invalid, &field);
+}
+
+#[test]
+fn service_topology_annotations_must_agree() {
+    const MODE: &str = "service.kubernetes.io/topology-mode";
+    const HINTS: &str = "service.kubernetes.io/topology-aware-hints";
+    let with = |annotations: &[(&str, &str)]| {
+        let mut svc = fixtures::service();
+        svc.metadata.annotations = Some(fixtures::map(annotations));
+        validate_service(&svc)
+    };
+    assert_valid(&with(&[(MODE, "Auto")]));
+    assert_valid(&with(&[(HINTS, "Auto")]));
+    assert_valid(&with(&[(MODE, "Auto"), (HINTS, "Auto")]));
+    let errs = with(&[(MODE, "Auto"), (HINTS, "Disabled")]);
+    assert_only(&errs, T::Invalid, &format!("metadata.annotations[{MODE}]"));
+    assert_eq!(
+        first_body(&errs).as_deref(),
+        Some(
+            "Invalid value: \"Auto\": must match \
+             annotations[service.kubernetes.io/topology-aware-hints] when both are specified"
+        )
+    );
+}
+
 #[test]
 fn service_release_secondary_family_requires_single_stack() {
     let mut old = fixtures::service();
@@ -2472,6 +2603,88 @@ fn limit_range_validation_types_ratios_and_update() {
     }]);
     let errs = validate_limit_range_update(&bad_new, &old);
     assert_only(&errs, T::Invalid, "spec.limits[0].min[cpu]");
+}
+
+/// `ValidateLimitRange` does not reject negative quantities, and compares the
+/// ratio with `Quantity.Value()` / `MilliValue()`, which saturate towards the
+/// sign of the value. The `past int64` rows are upstream `TestValidateLimitRange`
+/// cases, the others follow from `AsScaledInt64`.
+#[test]
+fn limit_range_ratio_saturates_like_upstream() {
+    use rk_api_core::core_v1::LimitRangeItem;
+    use rk_api_core::validation::validate_limit_range;
+
+    let check = |min: &str, max: &str, ratio: &str| {
+        validate_limit_range(&make_limit_range(vec![LimitRangeItem {
+            type_: "Container".into(),
+            min: Some(fixtures::resources(&[("memory", min)])),
+            max: Some(fixtures::resources(&[("memory", max)])),
+            max_limit_request_ratio: Some(fixtures::resources(&[("memory", ratio)])),
+            ..LimitRangeItem::default()
+        }]))
+    };
+    let path = "spec.limits[0].maxLimitRequestRatio[memory]";
+
+    // Both bounds saturate to MinInt64 milli-units, so max/min is 1:
+    // `min` past int64 as a whole number, then only in milli-units.
+    assert_valid(&check("-20E", "-1E", "1"));
+    assert_valid(&check("-100P", "-50P", "1"));
+
+    // A saturated negative ratio stays below one and cannot exceed max/min.
+    let errs = check("1", "2", "-10E");
+    assert_only(&errs, T::Invalid, path);
+    assert!(
+        errs.to_string().contains("ratio -10E is less than 1"),
+        "{errs}"
+    );
+
+    // When only max saturates, the milli-unit quotient stays negative.
+    let errs = check("1", "-10E", "1");
+    assert_eq!(errs.len(), 2, "{errs}");
+    assert!(errs.contains(T::Invalid, "spec.limits[0].min[memory]"));
+    assert!(
+        errs.to_string()
+            .contains("ratio 1 is greater than max/min = -9223372036854776.000000"),
+        "{errs}"
+    );
+
+    for (min, max, ratio, limit) in [
+        ("-20E", "-1E", "2", "1.000000"),
+        ("-100P", "-50P", "2", "1.000000"),
+        // Only `min` saturates: the sign of the quotient is kept.
+        ("-20E", "10", "1", "-0.000000"),
+        // Past int64 on the positive side.
+        (
+            "9223372036854775808",
+            "18446744073709551616",
+            "2",
+            "1.000000",
+        ),
+        (
+            "9223372036854775808",
+            "18446744073709551616",
+            "3",
+            "1.000000",
+        ),
+    ] {
+        let errs = check(min, max, ratio);
+        assert_only(&errs, T::Invalid, path);
+        let want = format!("ratio {ratio} is greater than max/min = {limit}");
+        assert!(errs.to_string().contains(&want), "{min}..{max}: {errs}");
+    }
+
+    // A zero `min` divides to an infinity, which Go prints as `-Inf`.
+    let errs = check("0", "-1", "1");
+    assert!(
+        errs.contains(T::Invalid, "spec.limits[0].min[memory]"),
+        "{errs}"
+    );
+    assert!(
+        errs.to_string()
+            .contains("ratio 1 is greater than max/min = -Inf"),
+        "{errs}"
+    );
+    assert_valid(&check("0", "1", "1000"));
 }
 
 #[test]
@@ -5299,4 +5512,57 @@ mod pod_subresources {
             assert!(!opts.allow_user_namespaces_with_volume_devices, "{field}");
         }
     }
+}
+
+#[test]
+fn endpoints_update_ignores_only_unchanged_legacy_subset_errors() {
+    use rk_api_core::validation::validate_endpoints_update;
+    let mut old = Endpoints {
+        metadata: fixtures::meta("web", "default", &[]),
+        subsets: vec![EndpointSubset {
+            addresses: vec![EndpointAddress {
+                ip: "::ffff:127.0.0.1".into(),
+                ..Default::default()
+            }],
+            ports: vec![EndpointPort {
+                port: 0,
+                protocol: "TCP".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    old.metadata.resource_version = "10".into();
+    let create = validate_endpoints(&old);
+    assert_eq!(
+        create
+            .iter()
+            .filter(|e| e.field == "subsets[0].addresses[0].ip")
+            .count(),
+        2,
+        "{create}"
+    );
+    assert!(
+        create.contains(T::Invalid, "subsets[0].ports[0].port"),
+        "{create}"
+    );
+    let mut new = old.clone();
+    new.metadata.labels = Some([("app".into(), "web".into())].into());
+    assert_valid(&validate_endpoints_update(&new, &old));
+    new.metadata.name = "renamed".into();
+    assert_only(
+        &validate_endpoints_update(&new, &old),
+        T::Immutable,
+        "metadata.name",
+    );
+    new.metadata.name.clone_from(&old.metadata.name);
+    new.subsets[0].ports[0].port = 80;
+    let errors = validate_endpoints_update(&new, &old);
+    assert!(
+        errors.contains(T::Invalid, "subsets[0].addresses[0].ip"),
+        "{errors}"
+    );
+    new.subsets[0].addresses[0].ip = "10.0.0.1".into();
+    assert_valid(&validate_endpoints_update(&new, &old));
 }

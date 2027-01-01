@@ -734,6 +734,17 @@ fn parse_request_inner<'a>(
     let path = decode_path_inner(raw_path, pbuf, allow_dots)?;
     let raw = collect_query(raw_query, qbuf);
     let mut info = route(method, path, raw.routing())?;
+    // Only a collection GET/HEAD derives a name from ListOptions. Legacy
+    // /watch/ requests already have their verb and retain their path name.
+    let collection_read =
+        info.is_resource_request() && info.verb == Verb::Get && info.name.is_empty();
+    if collection_read {
+        info.verb = if info.query.watch() {
+            Verb::Watch
+        } else {
+            Verb::List
+        };
+    }
     let scope = if has_body {
         match (info.kind, info.verb) {
             (RequestKind::Resource, Verb::Delete) => SCOPE_COMMON,
@@ -743,7 +754,11 @@ fn parse_request_inner<'a>(
     } else {
         scope_for(info.kind, info.verb)
     };
-    match raw.convert(scope, info.is_long_running()) {
+    match raw.convert(
+        scope,
+        info.is_long_running(),
+        collection_read.then_some(&mut info.name),
+    ) {
         Ok(q) => {
             info.query = q;
             Ok((info, None))
@@ -1054,7 +1069,7 @@ fn route<'a>(
 }
 
 /// Resolves `resource/name/subresource/...` from segment `i` and applies the
-/// list/watch/deletecollection verb rewrites.
+/// deletecollection verb rewrite.
 fn resource_parts<'a>(
     path: &'a str,
     s: &Segs<'a>,
@@ -1065,7 +1080,7 @@ fn resource_parts<'a>(
 ) -> RequestInfo<'a> {
     let parts = s.n - i;
     let resource = s.get(i);
-    let mut name = Cow::Borrowed(if parts >= 2 { s.get(i + 1) } else { "" });
+    let name = Cow::Borrowed(if parts >= 2 { s.get(i + 1) } else { "" });
     let (subresource, mut rest) = if verb == Verb::Proxy {
         ("", s.rest(path, i + 2))
     } else if parts >= 3 {
@@ -1078,16 +1093,6 @@ fn resource_parts<'a>(
     let bare_proxy = (verb == Verb::Proxy && parts == 2) || (parts == 3 && subresource == "proxy");
     if rest.is_empty() && bare_proxy && path.len() > 1 && path.ends_with('/') {
         rest = "/";
-    }
-    if name.is_empty() && verb == Verb::Get {
-        verb = if query.watch() {
-            Verb::Watch
-        } else {
-            Verb::List
-        };
-        if let Some(n) = query.field_selector_name() {
-            name = n;
-        }
     }
     if name.is_empty() && verb == Verb::Delete {
         verb = Verb::DeleteCollection;
@@ -1230,6 +1235,8 @@ enum DryRun<'a> {
 
 /// Located but not yet converted query parameters.
 struct RawQuery<'a> {
+    /// Successfully decoded slots. Repeated dryRun values are handled separately.
+    present: u32,
     slots: [Loc<'a>; PARAMS.len()],
     decoded: &'a [u8],
     dry_run: DryRun<'a>,
@@ -1265,6 +1272,7 @@ fn decode_key<'k>(raw: &'k str, tmp: &'k mut [u8; MAX_PARAM_KEY_LEN]) -> Option<
 /// malformed escapes are ignored like `url.Request.Query()`.
 fn collect_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> RawQuery<'a> {
     buf.clear();
+    let mut present = 0;
     let mut slots = [Loc::Unset; PARAMS.len()];
     let mut dry_run = DryRun::Unset;
     for pair in raw.split('&').filter(|p| !p.is_empty()) {
@@ -1292,22 +1300,24 @@ fn collect_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> RawQuery<'a> {
         let Some(slot) = slots.get_mut(idx) else {
             continue;
         };
-        if !matches!(slot, Loc::Unset) {
+        if present & bit(idx) != 0 {
             continue;
         }
-        if !v.contains(['%', '+']) {
-            *slot = Loc::Raw(v);
-            continue;
-        }
-        let start = buf.len();
-        if append_decoded(v.as_bytes(), true, buf).is_some() {
-            *slot = Loc::Buf(start, buf.len());
+        *slot = if !v.contains(['%', '+']) {
+            Loc::Raw(v)
         } else {
-            buf.truncate(start);
-        }
+            let start = buf.len();
+            if append_decoded(v.as_bytes(), true, buf).is_none() {
+                buf.truncate(start);
+                continue;
+            }
+            Loc::Buf(start, buf.len())
+        };
+        present |= bit(idx);
     }
     let decoded: &'a [u8] = buf;
     RawQuery {
+        present,
         slots,
         decoded,
         dry_run,
@@ -1351,7 +1361,13 @@ impl<'a> RawQuery<'a> {
     }
 
     /// Converts the parameters selected by `scope` (a `bit(P_*)` mask).
-    fn convert(&self, scope: u32, long_running: bool) -> Result<QueryOptions<'a>, WireError> {
+    fn convert(
+        &self,
+        scope: u32,
+        long_running: bool,
+        collection_name: Option<&mut Cow<'a, str>>,
+    ) -> Result<QueryOptions<'a>, WireError> {
+        let mut selected_name = None;
         let mut opts = QueryOptions::default();
         if scope & bit(P_DRY_RUN) != 0 {
             match self.dry_run {
@@ -1368,16 +1384,30 @@ impl<'a> RawQuery<'a> {
                 }
             }
         }
-        for idx in 0..PARAMS.len() {
-            if scope & bit(idx) == 0 {
-                continue;
-            }
+        // Visit populated options in conversion order to preserve error precedence.
+        let mut pending = scope & self.present;
+        while pending != 0 {
+            let idx = pending.trailing_zeros() as usize;
+            pending &= pending - 1;
             if let Some(v) = self.value(idx) {
                 // Exempt requests still decode handler options such as timeoutSeconds.
                 if idx == P_TIMEOUT && long_running && v.is_err() {
                     continue;
                 }
-                opts.apply(idx, v?)?;
+                let value = v?;
+                if idx == P_FIELD_SELECTOR {
+                    selected_name = parse_field_selector(value)?;
+                    opts.field_selector = value;
+                } else {
+                    opts.apply(idx, value)?;
+                }
+            }
+        }
+        // NewRequestInfo discards partial ListOptions on conversion errors.
+        // The independent deadline check below does not affect name resolution.
+        if let (Some(dest), Some(raw)) = (collection_name, selected_name) {
+            if let Some(name) = selector_path_name(raw) {
+                *dest = name;
             }
         }
         // Upstream `staging/src/k8s.io/apiserver/pkg/endpoints/filters/request_deadline.go:64-88`:
@@ -1400,7 +1430,7 @@ impl<'a> RawQuery<'a> {
 /// are ignored like `url.Request.Query()`. [`parse_request`] instead converts
 /// only what the routed handler decodes ([`parse_query_for`]).
 pub fn parse_query<'a>(raw: &'a str, buf: &'a mut Vec<u8>) -> Result<QueryOptions<'a>, WireError> {
-    collect_query(raw, buf).convert(SCOPE_ALL, false)
+    collect_query(raw, buf).convert(SCOPE_ALL, false, None)
 }
 
 /// Like [`parse_query`] but converts only the options struct the handler of
@@ -1414,6 +1444,7 @@ pub fn parse_query_for<'a>(
     collect_query(raw, buf).convert(
         scope_for(RequestKind::Resource, verb),
         matches!(verb, Verb::Watch | Verb::Proxy),
+        None,
     )
 }
 
@@ -1527,8 +1558,7 @@ impl<'a> QueryOptions<'a> {
     #[must_use]
     pub fn field_selector_name(&self) -> Option<Cow<'a, str>> {
         let v = parse_field_selector(self.field_selector).ok().flatten()?;
-        let v = unescape_selector_value(v);
-        is_valid_path_segment_name(&v).then_some(v)
+        selector_path_name(v)
     }
 
     /// `TableOptions.includeObject`, validated the way upstream validates it:
@@ -1570,10 +1600,6 @@ impl<'a> QueryOptions<'a> {
             6 => self.limit = parse_i64(v)?,
             7 => self.continue_token = v,
             8 => self.label_selector = v,
-            9 => {
-                parse_field_selector(v)?;
-                self.field_selector = v;
-            }
             10 => {
                 if !v.is_empty() {
                     self.set(F_PRETTY_SET, F_PRETTY, parse_go_bool(v));
@@ -1703,30 +1729,8 @@ enum BadFieldTerm {
 fn parse_field_selector(sel: &str) -> Result<Option<&str>, WireError> {
     let mut best: Option<(&str, &str)> = None;
     let mut first_err: Option<(&str, BadFieldTerm)> = None;
-    let mut start = 0;
-    let mut in_slash = false;
-    let bytes = sel.as_bytes();
-    for i in 0..=bytes.len() {
-        if let Some(&c) = bytes.get(i) {
-            if in_slash {
-                in_slash = false;
-                continue;
-            }
-            match c {
-                b'\\' => {
-                    in_slash = true;
-                    continue;
-                }
-                b',' => {}
-                _ => continue,
-            }
-        }
-        let part = sel.get(start..i).unwrap_or("");
-        start = i + 1;
-        if part.is_empty() {
-            continue;
-        }
-        let Some((lhs, op, rhs)) = split_term(part) else {
+    for part in field_selector_terms(sel) {
+        let Some((lhs, negate, rhs)) = split_field_term(part) else {
             if first_err.is_none_or(|(p, _)| part < p) {
                 first_err = Some((part, BadFieldTerm::Unparsed));
             }
@@ -1738,7 +1742,7 @@ fn parse_field_selector(sel: &str) -> Result<Option<&str>, WireError> {
             }
             continue;
         }
-        if lhs == "metadata.name" && op != "!=" && best.is_none_or(|(p, _)| part < p) {
+        if lhs == "metadata.name" && !negate && best.is_none_or(|(p, _)| part < p) {
             best = Some((part, rhs));
         }
     }
@@ -1752,20 +1756,44 @@ fn parse_field_selector(sel: &str) -> Result<Option<&str>, WireError> {
     Ok(best.map(|(_, v)| v))
 }
 
-/// `fields.splitTerm`: the first `!=`, `==` or `=` splits the term.
-fn split_term(term: &str) -> Option<(&str, &'static str, &str)> {
-    let b = term.as_bytes();
-    for i in 0..b.len() {
-        let rest = b.get(i..).unwrap_or_default();
-        for op in ["!=", "==", "="] {
-            if rest.starts_with(op.as_bytes()) {
-                let lhs = term.get(..i)?;
-                let rhs = term.get(i + op.len()..)?;
-                return Some((lhs, op, rhs));
+/// Nonempty field selector terms in input order, retaining value escapes.
+/// A comma is escaped only after an odd run of backslashes. Scanning just
+/// the delimiters lets the common single-term case skip decoding UTF-8.
+#[inline]
+pub fn field_selector_terms(sel: &str) -> impl Iterator<Item = &str> {
+    let mut start = 0;
+    sel.match_indices(',')
+        .map(|(i, _)| i)
+        .chain([sel.len()])
+        .filter_map(move |end| {
+            let part = sel.get(start..end)?;
+            if end != sel.len()
+                && part.ends_with('\\')
+                && part.bytes().rev().take_while(|&c| c == b'\\').count() % 2 == 1
+            {
+                return None;
             }
-        }
+            start = end + 1;
+            (!part.is_empty()).then_some(part)
+        })
+}
+
+/// Splits at the first `!=`, `==` or `=`, returning the field, whether the
+/// comparison is negated, and the still-escaped value.
+#[inline]
+#[must_use]
+pub fn split_field_term(term: &str) -> Option<(&str, bool, &str)> {
+    let (lhs, rhs) = term.split_once('=')?;
+    if let Some(field) = lhs.strip_suffix('!') {
+        Some((field, true, rhs))
+    } else {
+        Some((lhs, false, rhs.strip_prefix('=').unwrap_or(rhs)))
     }
-    None
+}
+
+fn selector_path_name(raw: &str) -> Option<Cow<'_, str>> {
+    let name = unescape_selector_value(raw);
+    is_valid_path_segment_name(&name).then_some(name)
 }
 
 /// `fields.UnescapeValue` of a value [`check_selector_value`] accepted:
@@ -2193,6 +2221,32 @@ mod tests {
     }
 
     #[test]
+    fn sparse_query_preserves_first_decoded_value_scope_and_error_order() {
+        let mut buf = Vec::new();
+        let q = parse_query_for(
+            "limit=1%ZZ&limit=%32&limit=3&watch=&shardSelector=x%28y%29&force=%FF",
+            &mut buf,
+            Verb::List,
+        )
+        .unwrap();
+        assert_eq!(q.limit, 2);
+        assert!(q.watch());
+        assert_eq!(q.shard_selector, "x(y)");
+        assert_eq!(q.force(), None);
+        for raw in [
+            "limit=bad&timeoutSeconds=oops",
+            "timeoutSeconds=oops&limit=bad",
+        ] {
+            let err = parse_query_for(raw, &mut buf, Verb::List).unwrap_err();
+            assert_eq!(
+                err.detail(),
+                r#"strconv.ParseInt: parsing "oops": invalid syntax"#
+            );
+        }
+        assert_eq!(parse_query("", &mut buf).unwrap(), QueryOptions::default());
+    }
+
+    #[test]
     fn query_conversions() {
         let mut b = Vec::new();
         let q = parse_query(
@@ -2367,6 +2421,62 @@ mod tests {
         let q = parse_query("includeObject=Object", &mut b).unwrap();
         assert_eq!(q.table_include_object().unwrap(), IncludeObject::Object);
         assert!(parse_query("includeObject=Bogus", &mut b).is_ok());
+    }
+
+    #[test]
+    fn field_term_boundaries_and_operator_precedence() {
+        let raw = r",x=one\,two,y=a\\,z=b\\\,c,,名字=值,";
+        assert_eq!(
+            field_selector_terms(raw).collect::<Vec<_>>(),
+            [r"x=one\,two", r"y=a\\", r"z=b\\\,c", "名字=值"]
+        );
+        assert_eq!(split_field_term("a!==b"), Some(("a", true, "=b")));
+        assert_eq!(split_field_term("a===b"), Some(("a", false, "=b")));
+        assert_eq!(split_field_term("a!b=c"), Some(("a!b", false, "c")));
+        assert_eq!(split_field_term("名字==值"), Some(("名字", false, "值")));
+        assert!(parse_field_selector("x=a\\").is_err());
+    }
+
+    #[test]
+    fn collection_name_requires_valid_list_options() {
+        let mut scratch = UrlScratch::new();
+        for (query, verb) in [
+            ("limit=oops", Verb::List),
+            ("watch=true&timeoutSeconds=oops", Verb::Watch),
+            ("watch=0&limit=9223372036854775808", Verb::List),
+        ] {
+            let target = format!("/api/v1/pods?fieldSelector=metadata.name%3Ddemo&{query}");
+            let (info, error) =
+                parse_request_with_body_lenient(Method::Get, &target, false, &mut scratch).unwrap();
+            assert!(error.is_some());
+            assert_eq!(info.verb, verb);
+            assert!(info.name.is_empty(), "{query}");
+        }
+        // The request deadline is independent of ListOptions conversion.
+        let (info, error) = parse_request_with_body_lenient(
+            Method::Get,
+            "/api/v1/pods?fieldSelector=metadata.name%3Ddemo&timeout=invalid",
+            false,
+            &mut scratch,
+        )
+        .unwrap();
+        assert!(error.is_some());
+        assert_eq!(info.name, "demo");
+    }
+
+    #[test]
+    fn selector_names_apply_only_to_collection_reads() {
+        for (method, path, name) in [
+            (Method::Head, "/api/v1/pods", "demo"),
+            (Method::Get, "/api/v1/watch/pods", ""),
+            (Method::Get, "/api/v1/watch/pods/other", "other"),
+            (Method::Delete, "/api/v1/pods", ""),
+            (Method::Get, "/api/v1/pods/other", "other"),
+        ] {
+            let target = format!("{path}?fieldSelector=metadata.name%3Ddemo");
+            let info = parse(method, &target).unwrap();
+            assert_eq!(info.name, name, "{method:?} {path}");
+        }
     }
 
     #[test]

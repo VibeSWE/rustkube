@@ -189,13 +189,20 @@ mod tests {
         let (lease_wh, lease_ws) = MockWatchStream::pair();
         client.enqueue_watch(node_ws);
         client.enqueue_watch(pod_ws);
-        client.enqueue_watch(lease_ws);
+        // MockClient assigns streams in request order, but the factory starts
+        // informers concurrently. Give the Lease informer its own watch queue.
+        let lease_client = MockClient::default();
+        lease_client
+            .seed_object(&lease_ref, make_lease_raw("2", 1_000))
+            .unwrap();
+        lease_client.enqueue_watch(lease_ws);
+        let lease_factory = SharedInformerFactory::new(lease_client);
 
         let factory = SharedInformerFactory::new(client.clone());
         let inf = NodeLifecycleInformers {
             nodes: factory.informer::<NodeObj>().unwrap(),
             pods: factory.informer::<PodObj>().unwrap(),
-            leases: factory
+            leases: lease_factory
                 .informer_with::<Kube<Lease>>(
                     InformerConfig::default()
                         .with_scope(NamespaceScope::namespaced(NODE_LEASE_NAMESPACE.to_owned())),
@@ -212,6 +219,7 @@ mod tests {
             .into_controller(ControllerConfig::default(), &inf)
             .unwrap();
         let inf_handle = factory.start().unwrap();
+        let lease_handle = lease_factory.start().unwrap();
         let stop = ShutdownController::new();
         let run_ctrl = Arc::clone(&ctrl);
         let sig = stop.signal();
@@ -230,7 +238,25 @@ mod tests {
             let raw = make_lease_raw(rv, 1_000 + i64::try_from(i).unwrap());
             client.seed_object(&lease_ref, raw.clone()).unwrap();
             assert!(lease_wh.push_event(ClientWatchEvent::Modified(raw)));
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            // The manual clock must not outrun the asynchronous watch handler.
+            let expected = MicroTime::from_unix(1_000 + i64::try_from(i).unwrap(), 0);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    let observed = ctrl
+                        .reconciler()
+                        .health
+                        .lock()
+                        .unwrap()
+                        .get("node-1")
+                        .and_then(|entry| entry.renew);
+                    if observed == Some(expected) {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("lease renewal was not observed");
         }
         // Cross initial 40s timer (t=50s, 20s after last renewal at t=30s): re-arms in place.
         clock.advance(Duration::from_secs(20));
@@ -256,5 +282,6 @@ mod tests {
         stop.shutdown();
         drop(task.await);
         inf_handle.shutdown_and_join().await;
+        lease_handle.shutdown_and_join().await;
     }
 }

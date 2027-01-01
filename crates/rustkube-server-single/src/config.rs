@@ -12,6 +12,10 @@ use std::time::Duration;
 use rk_controller_runtime::LeaderElectionConfig;
 use rk_raft_store::ha::NodeId;
 
+mod ipv6;
+use ipv6::usable_global_ipv6;
+pub use ipv6::{Ipv6NodeNetwork, NodeNetworkPairs, configure_node_ips};
+
 pub use crate::agent_join::AgentJoin;
 use crate::error::{ServerError, err_config};
 use crate::ha_voter::{DEFAULT_CLUSTER_TOKEN, DEFAULT_RAFT_DNS_SUFFIX, HaVoterConfig, MAX_VOTERS};
@@ -373,6 +377,8 @@ pub struct ServerConfig {
     pub node_name: String,
     /// Node `InternalIP`.
     pub node_ip: IpAddr,
+    /// Optional operator-routed IPv6 network for this node.
+    pub ipv6_node_network: Option<Ipv6NodeNetwork>,
     /// Storage backend.
     pub storage: StorageMode,
     /// WAL tuning ([`StorageMode::Durable`] only).
@@ -628,9 +634,8 @@ pub struct ServerConfig {
     /// Serves the cluster-TLS authenticated/authorized `/metrics` endpoint with
     /// storage controller histograms and scrape-time PV/AD snapshots.
     pub controller_manager_port: u16,
-    /// Loopback-only (`127.0.0.1`) HTTPS scheduler `/metrics` port
-    /// (`--scheduler-port`; `0` disables, upstream uses `10259`). Serves the
-    /// cluster-TLS authenticated/authorized `/metrics` endpoint.
+    /// Authenticated cluster-TLS scheduler `/metrics` on 127.0.0.1.
+    /// `--scheduler-port` defaults to 0 (off). Upstream uses 10259.
     pub scheduler_port: u16,
     /// Extra PEM CA bundle (`--proxy-backend-ca`) that `https:` non-kubelet
     /// node-port backends reached through `nodes/proxy` may chain to, in
@@ -708,6 +713,8 @@ pub struct ServerConfig {
     /// scheduler, bootstrap, and metrics/healthz while skipping the in-process
     /// kubelet, container runtime, CNI, `rk-proxy`, and local-node registration.
     pub disable_agent: bool,
+    /// Leave scheduling to an external scheduler on a standalone control plane.
+    pub disable_scheduler: bool,
     /// `true` when `server` chose control plane only on its own because a non-root user
     /// gave no node flags (the runtime, CNI and Service proxy need root). Only adds a
     /// start-up note saying so; behaviour is exactly `--disable-agent`.
@@ -1133,6 +1140,7 @@ impl ServerConfig {
             advertise_host: None,
             metrics_bind_addr: Some(DEFAULT_METRICS_BIND_ADDR),
             node_name: DEFAULT_NODE_NAME.to_owned(),
+            ipv6_node_network: None,
             node_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             storage: StorageMode::Durable,
             wal: WalTuning::default(),
@@ -1211,6 +1219,7 @@ impl ServerConfig {
             aggregation_resolver: None,
             psa_exemptions: rk_admission::PodSecurityExemptions::default(),
             disable_agent: false,
+            disable_scheduler: false,
             unprivileged_control_plane: false,
             pki_dir: None,
             kms: None,
@@ -1557,6 +1566,7 @@ impl ServerConfig {
         if self.pod_cidr.prefix > 30 {
             return Err(err_config("--pod-cidr is too small"));
         }
+        self.validate_ipv6_node_network()?;
         self.node_cidr_policy().map_err(err_config)?;
         if self.audit_capacity == 0 {
             return Err(err_config("--audit-capacity must be >= 1"));
@@ -1582,6 +1592,13 @@ impl ServerConfig {
                     "--volume-plugin-dir must be a non-empty absolute path",
                 ));
             }
+        }
+        if self.disable_scheduler
+            && (!self.disable_agent || self.ha.is_some() || self.scheduler_port != 0)
+        {
+            return Err(err_config(
+                "--disable-scheduler requires --no-agent without HA or --scheduler-port",
+            ));
         }
         if self.disable_agent && self.managed_runtime.is_some() {
             return Err(err_config(
@@ -1957,25 +1974,6 @@ fn resolve_wildcard_external_host(
     }
 }
 
-/// Returns `Some(v6)` when `ip` is a global unicast IPv6 address (matching Go
-/// `net.IP.IsGlobalUnicast`: not unspecified, loopback, multicast, or
-/// link-local `fe80::/10`, and not an IPv4-mapped address).
-#[must_use]
-fn usable_global_ipv6(ip: Ipv6Addr) -> Option<Ipv6Addr> {
-    let [seg0, ..] = ip.segments();
-    let is_unicast_link_local = (seg0 & 0xffc0) == 0xfe80;
-    if !ip.is_unspecified()
-        && !ip.is_loopback()
-        && !ip.is_multicast()
-        && !is_unicast_link_local
-        && ip.to_ipv4_mapped().is_none()
-    {
-        Some(ip)
-    } else {
-        None
-    }
-}
-
 /// Resolves the host's primary global unicast IPv6 address without sending any
 /// packets, matching upstream `chooseHostInterface(preferIPv6)`
 /// (`staging/src/k8s.io/apimachinery/pkg/util/net/interface.go:144-179, :441-472`).
@@ -2145,21 +2143,8 @@ fn choose_host_ipv4() -> Option<Ipv4Addr> {
     None
 }
 
-/// RFC 1123 subdomain (Kubernetes object names; matches upstream
-/// `apimachinery/pkg/util/validation.IsDNS1123Subdomain`).
-#[must_use]
-pub fn is_dns1123_subdomain(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 253
-        && s.split('.').all(|label| {
-            let b = label.as_bytes();
-            !b.is_empty()
-                && b.iter()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
-                && b.first().is_some_and(u8::is_ascii_alphanumeric)
-                && b.last().is_some_and(u8::is_ascii_alphanumeric)
-        })
-}
+mod dns;
+pub use dns::is_dns1123_subdomain;
 
 /// What the split-out managed runtime (`crate::managed_rt`) reads from the
 /// server configuration.

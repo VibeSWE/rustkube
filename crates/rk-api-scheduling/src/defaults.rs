@@ -1,5 +1,5 @@
 //! `scheduling.k8s.io/v1` defaulting: port of
-//! `k8s.io/kubernetes/pkg/apis/scheduling/v1/defaults.go` (Kubernetes v1.37.3).
+//! `k8s.io/kubernetes/pkg/apis/scheduling/v1/defaults.go` (Kubernetes v1.38.0).
 
 use crate::scheduling_v1::PriorityClass;
 

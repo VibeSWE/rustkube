@@ -332,6 +332,26 @@ fn status_decodes_from_protobuf_envelope() {
 }
 
 #[test]
+fn partial_metadata_decodes_null_label_and_annotation_values_as_empty_strings() {
+    // Null label/annotation map values decode as empty strings (matching Go map[string]string).
+    let null_maps = decode_partial_object_metadata_json(
+        br#"{"apiVersion":"v1","kind":"Pod","metadata":{"name":"p","labels":{"tier":null,"a":"1"},"annotations":{"note":null}}}"#,
+    )
+    .expect("null map values");
+    assert_eq!(
+        null_maps.metadata.labels,
+        vec![
+            ("a".to_owned(), "1".to_owned()),
+            ("tier".to_owned(), String::new()),
+        ]
+    );
+    assert_eq!(
+        null_maps.metadata.annotations,
+        vec![("note".to_owned(), String::new())]
+    );
+}
+
+#[test]
 fn partial_object_metadata_json_decoding() {
     let json = br#"{
         "apiVersion": "meta.k8s.io/v1",

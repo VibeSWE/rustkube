@@ -60,7 +60,7 @@ pub enum BackendSelection {
 /// How capacity is enforced.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuotaMode {
-    /// Kernel-enforced btrfs qgroup `max_rfer` limits (`EDQUOT` on writes).
+    /// Kernel-enforced btrfs qgroup or XFS project limits (`EDQUOT` on writes).
     Enforced,
     /// Recorded and reported (`NodeGetVolumeStats` flags overuse as an
     /// abnormal `VolumeCondition`), not kernel-enforced; carries why.
@@ -68,7 +68,7 @@ pub enum QuotaMode {
 }
 
 impl QuotaMode {
-    /// Whether qgroup limits are applied.
+    /// Whether the kernel enforces capacity limits.
     #[must_use]
     pub fn is_enforced(&self) -> bool {
         matches!(self, Self::Enforced)
@@ -821,6 +821,7 @@ pub fn is_btrfs_subvol_root(fd: BorrowedFd<'_>) -> Result<bool, Status> {
 /// The volume store.
 #[derive(Debug)]
 pub struct Storage {
+    xfs: Option<crate::xfs::Pool>,
     kind: BackendKind,
     quota: QuotaMode,
     btrfs: Option<Btrfs>,
@@ -863,7 +864,9 @@ impl Storage {
                 }
             }
         };
+        let xfs = crate::xfs::Pool::configured(root)?;
         let quota = match kind {
+            BackendKind::Portable if xfs.is_some() => QuotaMode::Enforced,
             BackendKind::Portable => {
                 QuotaMode::Advisory("portable backend: no kernel quota".to_owned())
             }
@@ -879,6 +882,7 @@ impl Storage {
             ));
         }
         Ok(Self {
+            xfs,
             kind,
             quota,
             btrfs: (kind == BackendKind::Btrfs).then_some(btrfs),
@@ -1176,6 +1180,22 @@ impl Storage {
         Ok(found)
     }
 
+    pub(crate) fn uses_xfs(&self) -> bool {
+        self.xfs.is_some()
+    }
+
+    pub(crate) fn initial_limit(
+        &self,
+        fd: BorrowedFd<'_>,
+        subvolume: bool,
+        bytes: u64,
+    ) -> Result<bool, Status> {
+        if let Some(pool) = &self.xfs {
+            return pool.limit(fd, bytes, true);
+        }
+        self.set_quota(fd, subvolume, Some(bytes))
+    }
+
     /// Applies `bytes` as the kernel quota of the subvolume pinned by
     /// `fd` (`None` lifts it). No-op (returns `false`) unless quotas are
     /// enforced and it is a subvolume; `true` means the limit is now
@@ -1196,6 +1216,13 @@ impl Storage {
         subvolume: bool,
         bytes: Option<u64>,
     ) -> Result<bool, Status> {
+        if let Some(pool) = &self.xfs {
+            return pool.limit(
+                fd,
+                bytes.ok_or_else(|| error::invalid("XFS volumes require a limit"))?,
+                false,
+            );
+        }
         match (self.btrfs(), subvolume && self.quota.is_enforced()) {
             (Some(b), true) => b
                 .qgroup_limit(bytes, &crate::confine::proc_fd_path(fd))

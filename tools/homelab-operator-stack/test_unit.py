@@ -1662,6 +1662,24 @@ class OperatorSelectionTests(Base):
 
 
 class FullRunTests(Base):
+    def test_ready_operators_do_not_wait_for_undeclared_apiservices(self) -> None:
+        from unittest.mock import patch
+
+        original = self.M.OperatorStackRun._wait
+        empty: list[float] = []
+
+        def observe(run, probe, timeout, *args, **kwargs):
+            result = original(run, probe, timeout, *args, **kwargs)
+            if result == {}:
+                empty.append(timeout)
+            return result
+
+        with patch.object(self.M.OperatorStackRun, "_wait", observe):
+            rc, rep, _, logs = self.run_main(FakeCluster())
+        self.assertEqual(rc, 0, logs)
+        self.assertTrue(rep["counts_for_gate"])
+        self.assertEqual(empty, [])
+
     def test_full_rustkube_run_counts_for_gate(self) -> None:
         fake = FakeCluster()
         rc, rep, _, logs = self.run_main(fake)

@@ -95,7 +95,7 @@ fn label_selector_json(s: &LabelSelector) -> String {
 // Shared field rules.
 // ---------------------------------------------------------------------------
 
-/// `validateProvisioner`: required, and a qualified name once lower-cased.
+/// The `driverName` / `provisioner` rule: required, and a qualified name once lower-cased.
 fn validate_provisioner(provisioner: &str, path: &FieldPath) -> ErrorList {
     if provisioner.is_empty() {
         return FieldError::required(path, "").into();
@@ -221,15 +221,28 @@ fn validate_allowed_topologies(terms: &[TopologySelectorTerm], path: &FieldPath)
     errs
 }
 
-/// `ValidateStorageClass`.
+/// `storageClassStrategy.Validate` followed by the declarative
+/// `Validate_StorageClass` of a create (`provisioner` is `+k8s:required`).
 #[must_use]
 pub fn validate_storage_class(sc: &StorageClass) -> ErrorList {
+    let mut errs = validate_storage_class_handwritten(sc);
+    if sc.provisioner.is_empty() {
+        errs.push(FieldError::required(&FieldPath::new("provisioner"), ""));
+    }
+    errs
+}
+
+/// The handwritten `ValidateStorageClass`: since v1.38 it checks only the
+/// format of `provisioner`; its presence is enforced declaratively.
+fn validate_storage_class_handwritten(sc: &StorageClass) -> ErrorList {
     let mut errs =
         validate_object_meta(&sc.metadata, false, name_is_dns_subdomain, &metadata_path());
-    errs.append(validate_provisioner(
-        &sc.provisioner,
-        &FieldPath::new("provisioner"),
-    ));
+    if !sc.provisioner.is_empty() {
+        errs.append(validate_provisioner(
+            &sc.provisioner,
+            &FieldPath::new("provisioner"),
+        ));
+    }
     errs.append(validate_parameters(
         sc.parameters.as_ref(),
         true,
@@ -261,30 +274,35 @@ pub fn validate_storage_class(sc: &StorageClass) -> ErrorList {
     errs
 }
 
-/// `storageClassStrategy.ValidateUpdate`: [`validate_storage_class`] plus
-/// `ValidateStorageClassUpdate` (`parameters`, `provisioner`,
-/// `reclaimPolicy` and `volumeBindingMode` are immutable).
+/// `storageClassStrategy.ValidateUpdate` followed by the declarative
+/// `Validate_StorageClass` of an update, in upstream's error order:
+/// `provisioner`, `parameters`, `reclaimPolicy` and `volumeBindingMode` are
+/// immutable.
+///
+/// Declarative rules skip an unchanged field, so a stored empty
+/// `provisioner` stays updatable, while clearing a set one reports both the
+/// immutable and the required error.
 #[must_use]
 pub fn validate_storage_class_update(new: &StorageClass, old: &StorageClass) -> ErrorList {
-    let mut errs = validate_storage_class(new);
+    let mut errs = validate_storage_class_handwritten(new);
     errs.append(validate_object_meta_update(
         &new.metadata,
         &old.metadata,
         &metadata_path(),
     ));
+    if new.provisioner != old.provisioner {
+        let path = FieldPath::new("provisioner");
+        errs.push(FieldError::immutable(&path, BadValue::Null));
+        if new.provisioner.is_empty() {
+            errs.push(FieldError::required(&path, ""));
+        }
+    }
     let empty = BTreeMap::new();
     errs.append(validate_declared_immutable(
         new.parameters.as_ref().unwrap_or(&empty),
         old.parameters.as_ref().unwrap_or(&empty),
         &FieldPath::new("parameters"),
     ));
-    if !new.provisioner.is_empty() {
-        errs.append(validate_declared_immutable(
-            &new.provisioner,
-            &old.provisioner,
-            &FieldPath::new("provisioner"),
-        ));
-    }
     errs.append(validate_declared_immutable(
         &new.reclaim_policy,
         &old.reclaim_policy,
@@ -937,9 +955,9 @@ mod tests {
         assert_eq!(
             bodies(&validate_storage_class(&bad)),
             [
-                "provisioner: Required value",
                 "reclaimPolicy: Unsupported value: \"Recycle\": supported values: \"Delete\", \"Retain\"",
                 "volumeBindingMode: Unsupported value: \"Later\": supported values: \"Immediate\", \"WaitForFirstConsumer\"",
+                "provisioner: Required value",
             ]
         );
     }
@@ -1000,11 +1018,44 @@ mod tests {
         assert_eq!(
             bodies(&validate_storage_class_update(&new, &old)),
             [
-                "parameters: Invalid value: null: field is immutable",
                 "provisioner: Invalid value: null: field is immutable",
+                "parameters: Invalid value: null: field is immutable",
                 "reclaimPolicy: Invalid value: null: field is immutable",
             ]
         );
+    }
+
+    /// The `provisioner` cases of upstream's v1.38
+    /// `testDeclarativeValidateUpdate`, plus the unchanged-empty ratchet.
+    #[test]
+    fn storage_class_update_provisioner_set_and_unset() {
+        const IMMUTABLE: &str = "provisioner: Invalid value: null: field is immutable";
+        let set = sc("fast");
+        let mut unset = set.clone();
+        unset.provisioner = String::new();
+
+        // Set to unset: both errors, immutable first.
+        assert_eq!(
+            bodies(&validate_storage_class_update(&unset, &set)),
+            [IMMUTABLE, "provisioner: Required value"]
+        );
+        // Unset to set.
+        assert_eq!(
+            bodies(&validate_storage_class_update(&set, &unset)),
+            [IMMUTABLE]
+        );
+        // Unchanged: a stored empty provisioner does not block other edits...
+        let mut edited = unset.clone();
+        edited.allow_volume_expansion = Some(true);
+        assert_eq!(
+            bodies(&validate_storage_class_update(&edited, &unset)),
+            Vec::<String>::new()
+        );
+        // ...but the handwritten format check is not ratcheted.
+        let mut malformed = set;
+        malformed.provisioner = "kubernetes.io/invalid/provisioner".to_owned();
+        let errs = validate_storage_class_update(&malformed, &malformed);
+        assert!(errs.contains(FieldErrorType::Invalid, "provisioner"));
     }
 
     fn va(name: &str) -> VolumeAttachment {

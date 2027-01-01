@@ -120,6 +120,20 @@ pub fn validate_network_policy_port(port: &NetworkPolicyPort, port_path: &FieldP
     errs
 }
 
+/// Go's `net.IPNet.Contains`: an IPv4-mapped IPv6 network or address counts as
+/// IPv4. Strict validation rejects new mapped CIDRs, but an update may keep the
+/// ones already stored in the old object.
+fn ip_net_contains(network: IpAddr, prefix: u8, addr: IpAddr) -> bool {
+    let canonical = network.to_canonical();
+    // A masked network is only still IPv4-mapped when its prefix is >= 96.
+    let prefix = if canonical.is_ipv4() && network.is_ipv6() {
+        prefix.saturating_sub(96)
+    } else {
+        prefix
+    };
+    cidr_contains(canonical, prefix, addr.to_canonical())
+}
+
 /// `ValidateIPBlock` (`pkg/apis/networking/validation/validation.go:250`).
 #[must_use]
 pub fn validate_ip_block(
@@ -151,7 +165,9 @@ pub fn validate_ip_block(
         let Some((_, except_net, except_mask_len)) = parse_cidr_sloppy(except_str) else {
             continue;
         };
-        if !cidr_contains(cidr_net, cidr_mask_len, except_net) || cidr_mask_len >= except_mask_len {
+        // The prefix lengths are compared as written, like upstream's `Mask.Size()`.
+        if !ip_net_contains(cidr_net, cidr_mask_len, except_net) || cidr_mask_len >= except_mask_len
+        {
             errs.push(FieldError::invalid(
                 &except_path,
                 except_str.as_str(),

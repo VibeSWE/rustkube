@@ -16,6 +16,8 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 
 import compare  # noqa: E402
+import focused  # noqa: E402
+import local_ssd  # noqa: E402
 import plan  # noqa: E402
 
 LIST = os.path.join(REPO, "tools", "e2e-disruptive", "upstream-e2e-v1.38.0-list-tests.txt")
@@ -25,6 +27,46 @@ WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-extended.yml")
 def matches(rx, name, description="Kubernetes e2e suite"):
     """Ginkgo matches --focus against '<suite description> <spec text>'."""
     return re.search(rx, f"{description} {name}") is not None
+
+
+class ConntrackGuestTest(unittest.TestCase):
+    def test_existing_images_and_symlinks_are_never_overwritten(self):
+        import subprocess
+        script = os.path.join(HERE, "conntrack-guest.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, "base")
+            with open(source, "wb") as f:
+                f.write(b"unchanged")
+            for name in ("disk.qcow2", "kernel", "ramfs"):
+                path = os.path.join(tmp, name)
+                for target in (source, source + ".missing"):
+                    os.symlink(target, path)
+                    result = subprocess.run(["bash", script, source], cwd=tmp)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(os.readlink(path), target)
+                    os.unlink(path)
+            with open(source, "rb") as f:
+                self.assertEqual(f.read(), b"unchanged")
+            self.assertEqual(os.listdir(tmp), ["base"])
+
+
+class LocalSsdTest(unittest.TestCase):
+    def test_binds_only_unique_mounted_filesystems(self):
+        def disk(i, node):
+            fs = f"12345678-1234-1234-1234-{i:012d}"
+            return dict(uuid=fs, type="disk", serial=f"rk-local-{i}", rota=False,
+                        fstype="ext4", mountpoints=[f"/mnt/rk-local/{node}/{fs}"])
+        a, b = disk(1, "rkA"), disk(2, "rkB")
+        result = local_ssd.bindings(["rkB", "rkA"], [a, b])
+        self.assertEqual(result["rkA"], "Bind=" + a["mountpoints"][0] +
+                         ":/mnt/disks/by-uuid/google-local-ssds-scsi-fs/" + a["uuid"])
+        for changes in (dict(rota=True), dict(mountpoints=["/"]), dict(uuid=""),
+                        dict(serial="rk-local-1"), dict(type="part"), dict(fstype="swap"),
+                        dict(uuid=a["uuid"], mountpoints=["/mnt/rk-local/rkB/" + a["uuid"]])):
+            with self.assertRaises(ValueError):
+                local_ssd.bindings(["rkA", "rkB"], [a, {**b, **changes}])
+        with self.assertRaises(ValueError):
+            local_ssd.bindings(["rkA", "rkA"], [a])
 
 
 class ClassifyTest(unittest.TestCase):
@@ -71,6 +113,37 @@ class RegexTest(unittest.TestCase):
 
 
 class PlanTest(unittest.TestCase):
+    def test_dualstack_venue_requires_both_families_on_each_node(self):
+        import runpy
+        check = runpy.run_path(os.path.join(HERE, "check-dualstack.py"))["check_nodes"]
+        nodes = [{"metadata": {"name": f"node-{n}"},
+                  "status": {"addresses": [{"type": "InternalIP", "address": ip}
+                                           for ip in (f"192.0.2.{n}", f"fd77:1::{n}")]},
+                  "spec": {"podCIDRs": [f"10.247.{n}.0/24", f"fd77:2:0:{n}::/64"]}} for n in (1, 2)]
+        check(nodes)
+        nodes[1]["status"]["addresses"].pop()
+        with self.assertRaises(ValueError):
+            check(nodes)
+
+    def test_network_specs_have_a_matching_venue(self):
+        for name in self.names:
+            if "sig-network" not in plan.tags(name) or plan._base_exclusion(plan.tags(name)):
+                continue
+            tiers = [t for t in ("all", "features", "dualstack", "ipv6-egress") if plan.in_tier(name, t)]
+            self.assertEqual(len(tiers), 1, name)
+            if "[Feature:Networking-IPv6]" in name:
+                self.assertEqual(tiers, ["ipv6-egress"])
+
+    def test_dualstack_exact_pinned_set(self):
+        names = plan.read_list(LIST)
+        expected = {n for n in names if "[Feature:IPv6DualStack]" in n}
+        self.assertEqual(len(expected), 23)
+        self.assertEqual({n for n in names if plan.in_tier(n, "dualstack")}, expected)
+        for name in expected:
+            self.assertFalse(plan.in_tier(name, "all"))
+            for tag in ("[Provider:gce]", "[sig-windows]", "[Feature:Unknown]"):
+                self.assertFalse(plan.in_tier(name + tag, "dualstack"))
+
     @classmethod
     def setUpClass(cls):
         cls.names = plan.read_list(LIST)
@@ -97,6 +170,17 @@ class PlanTest(unittest.TestCase):
         self.assertFalse(any("[Alpha]" in n or "[Feature:OffByDefault]" in n or "[Feature:SELinux]" in n for n in f))
         for feat in plan.FEATURE_PROBES:
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in f), f"missing probe Feature:{feat}")
+
+    def test_linux_feature_rechecks_stay_visible(self):
+        features = [name for name in self.names if plan.in_tier(name, "features")]
+        self.assertEqual(sum("with v1beta2 API" in n for n in features), 2)
+        self.assertEqual(sum("Feature:NodeLogQuery" in n and "Windows" not in n for n in features), 4)
+        for part in ("change the type and ports of a UDP service", "load balancer cleanup finalizer",
+                     "only allow access from service loadbalancer source ranges"):
+            self.assertEqual(sum(part in n for n in features), 1)
+        default = [name for name in self.names if plan.in_tier(name, "all")]
+        self.assertEqual(sum("SelfSubjectReview testing SSR in different API groups" in n for n in default), 3)
+        self.assertTrue(any("TCP CLOSE_WAIT timeout" in n for n in default))
 
     def test_zones_tier(self):
         z = {n for n in self.names if plan.in_tier(n, "zones")}
@@ -219,6 +303,35 @@ def junit(path, cases):
 
 
 class CompareTest(unittest.TestCase):
+    def test_storage_coverage_keeps_both_in_tree_sides(self):
+        spec = "[sig-storage] In-tree Volumes [Driver: iscsi] case"
+        with tempfile.TemporaryDirectory() as d:
+            rows, _, _ = compare.compare([spec], {spec: "skip"}, {})
+            compare.write_storage_coverage(d, rows, {spec: "Requires 3 zones"}, {})
+            with open(os.path.join(d, "storage-coverage.tsv")) as report:
+                _, rk, up = report.read().splitlines()
+            self.assertIn("rustkube\tiscsi\tskip\tmulti-zone topology\tRequires 3 zones", rk)
+            self.assertIn("upstream\tiscsi\tmissing\t\tno matching JUnit result", up)
+            self.assertEqual(compare.prerequisite(spec, "skipping test until flakiness is resolved"),
+                             "upstream-disabled")
+
+
+    def test_skip_parity_requires_evidence_and_never_counts_a_pass(self):
+        name = "[sig-network] example"
+        cases = [(name, "skip")]
+        for up, expected in [(cases, 0), ([], 1), ([(name, "pass")], 1)]:
+            rc, counts, _ = self.run_one([name], cases, up, "--fail-on-unmatched-skip")
+            self.assertEqual((rc, counts["unmatched_skips"]), (expected, expected))
+            self.assertNotIn("both-pass", counts["buckets"])
+        self.assertFalse(compare.shared_skip(name, "", ""))
+        self.assertFalse(compare.shared_skip(name, "unspecified", "unspecified"))
+        self.assertFalse(compare.shared_skip(name, "requires zones", "requires CSI"))
+        prefix = "expected SelfSubjectReview API group/version, got []v1.APIGroup{"
+        auth = "[sig-auth] SelfSubjectReview testing SSR in different API groups authentication/v1beta1"
+        self.assertTrue(compare.shared_skip(auth, prefix + "a}", prefix + "b}"))
+        self.assertFalse(compare.shared_skip(name, prefix + "a}", prefix + "b}"))
+        self.assertEqual(self.run_one([name], cases, cases, "--fail-on-incomplete")[0], 1)
+
     def test_buckets(self):
         b = compare.bucket
         self.assertEqual(b("fail", "pass"), "gap")
@@ -292,10 +405,25 @@ class CompareTest(unittest.TestCase):
         rc, c, _ = self.run_one([n], [(ran.replace(">", "&gt;"), "fail")], [(ran.replace(">", "&gt;"), "pass")])
         self.assertEqual((rc, c["buckets"], c["unmatched"]), (0, {"gap": 1}, 0))
 
+    def test_retry_cannot_erase_a_failure(self):
+        n = "[sig-node] transient"
+        with tempfile.TemporaryDirectory() as retry:
+            junit(os.path.join(retry, "junit_01.xml"), [(n, "pass")])
+            for status in ("skip", "fail", "pass", "missing"):
+                cases = [] if status == "missing" else [(n, status)]
+                rc, counts, _ = self.run_one([n], cases, [(n, "pass")],
+                                              "--retry", retry, "--fail-on-incomplete")
+                self.assertEqual(rc, int(status != "pass"))
+                self.assertEqual(counts["buckets"].get("both-pass", 0), int(status == "pass"))
+
     def test_fail_on_gap(self):
         x, y = "[sig-a] x", "[sig-a] y"
         for rk, up, want in (
             ([(x, "pass")], [(x, "pass")], 0),
+            ([], [], 1),
+            ([], [(x, "skip")], 1),
+            ([], [(x, "fail")], 1),
+            ([(x, "skip")], [(x, "skip")], 0),
             ([(x, "fail")], [(x, "fail")], 0),  # the venue, not RustKube
             ([(x, "fail")], [(x, "pass")], 1),
             ([(x, "skip")], [(x, "pass")], 1),
@@ -439,13 +567,14 @@ class PinsTest(unittest.TestCase):
         for part in ("'rkA rkB rkC' || 'rkA rkB'", "'3' || '2'", "${SSH:+--ssh}", "RK_2N_E2E_SSH: ", 'RK_NSPAWN_NODE_SSH="$RK_NSPAWN_NODE_SSH"'):
             self.assertIn(part, wf)
 
-    def test_features_tier_can_pass_upstream(self):
+    def test_features_tier_configures_both_venues(self):
         # Without these, nine of its specs failed on both sides, so the diff said nothing about RustKube.
         with open(os.path.join(HERE, "run-upstream-kind.sh")) as f:
             kind = f.read()
         for part in ('resource.k8s.io/v1beta2: "true"', "enableSystemLogHandler: true", "enableSystemLogQuery: true",
                      "exclude-from-external-load-balancers- ", "cloud-provider-kind --gateway-channel disabled"):
             self.assertIn(part, kind)
+        self.assertIn("--features) FEATURES=1; SSH=1;", kind)
         # Only this tier: the others run on a plain cluster, and a dead provider ends the shard.
         self.assertEqual(kind.count('if [ "$FEATURES" = 1 ]; then'), 3)
         self.assertLess(kind.index("--timeout=180s >/dev/null \\\n    || { tail -40 \"$OUT/cloud-provider-kind.log"), kind.index('"$T/ginkgo" --procs'))
@@ -542,12 +671,40 @@ class PinsTest(unittest.TestCase):
     def test_workflow_wires_the_tools(self):
         with open(WORKFLOW) as f:
             wf = f.read()
+        self.assertIn('extra+=(--fail-on-incomplete)', wf)
+        self.assertIn("EXPECT_UPSTREAM: ${{ github.event_name == 'schedule' || inputs.upstream }}", wf)
+        self.assertIn('extra+=(--baseline "$base" --fail-on-regression)', wf)
+        self.assertIn('if [[ "$EXPECT_UPSTREAM" == true ]]; then extra+=(--fail-on-gap)', wf)
         for needle in ("tools/e2e-extended/plan.py", "tools/e2e-extended/compare.py",
                        "tools/e2e-extended/run-upstream-kind.sh", "tools/e2e-extended/run-upstream-host.sh",
                        "tools/e2e-extended/run-rustkube-host.sh", "tools/e2e-extended/iscsi-two-nodes.sh", "--verify-e2e", "nightly-2n.sh",
                        "89e7fd9a555575ac5a2ba9a093474fbb094ba2692d41ecffbe179ab067487b29",
                        "empty focus", 'RK_2N_LOCAL_CSI: "1"', 'RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"'):
             self.assertIn(needle, wf)
+
+
+class ExtendedFocusTest(unittest.TestCase):
+    def test_only_exact_success_counts(self):
+        name = "[sig-network] literal (a+b) [Privileged]"
+        passed = f'<testcase name="[It] {name}" status="passed"/>'
+        other = '<testcase name="[It] other" status="skipped"><skipped/></testcase>'
+
+        def verify(cases, exit_code=0, succeeded="true", reason=""):
+            report = ET.fromstring(
+                f'<testsuite><properties><property name="SuiteSucceeded" value="{succeeded}"/>'
+                f'<property name="SpecialSuiteFailureReason" value="{reason}"/></properties>'
+                f'{cases}</testsuite>')
+            focused.verify(name, report, f"EXIT={exit_code}\n")
+
+        verify(passed + other)
+        for cases in ["", other, passed * 2, passed.replace("passed", "skipped"),
+                      passed.replace("/>", "><skipped/></testcase>"),
+                      passed + passed.replace(name, "other"), passed + "<failure/>"]:
+            with self.subTest(cases=cases), self.assertRaises(ValueError):
+                verify(cases)
+        for kwargs in [dict(exit_code=1), dict(succeeded="false"), dict(reason="interrupted")]:
+            with self.assertRaises(ValueError):
+                verify(passed, **kwargs)
 
 
 if __name__ == "__main__":

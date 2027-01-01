@@ -110,12 +110,16 @@ class ListTest(unittest.TestCase):
         ser = plan.build_plan(rows, "serial", 1)
         self.assertEqual(d["selected"], 446)
         self.assertEqual(d["selected"] + s["selected"], a["selected"])
-        self.assertEqual(ser["selected"], 9)
+        self.assertEqual(ser["selected"], 14)
         names = {x for sh in d["shards"] for x in sh["names"]}
         self.assertFalse(any("[Slow]" in x or "[Serial]" in x for x in names))
         ser_names = [x for sh in ser["shards"] for x in sh["names"]]
         self.assertTrue(all("[Serial]" in x and "[NodeConformance]" in x for x in ser_names))
-        self.assertFalse(any("[Disruptive]" in x or "[Flaky]" in x or "[Alpha]" in x or "[Feature:" in x for x in ser_names))
+        self.assertFalse(any("[Disruptive]" in x or "[Flaky]" in x or "[Alpha]" in x or
+                             "[Feature:" in x.replace("[Feature:NodeSwap]", "") for x in ser_names))
+        self.assertEqual(sum("[Feature:NodeSwap]" in x for x in ser_names), 5)
+        self.assertFalse(plan.is_pure_serial("[Serial] [Feature:NodeSwap]"))
+        self.assertFalse(plan.is_pure_serial("[Serial] [NodeConformance] [Feature:NodeSwap]", ("kubelet-config",)))
         self.assertEqual(sum(1 for x in ser_names if "KubeletPSI" in x), 3)
         self.assertTrue(any("/configz" in x for x in ser_names))
         self.assertTrue(any("MirrorPod" in x for x in ser_names))
@@ -135,11 +139,19 @@ class ListTest(unittest.TestCase):
 
     def test_isolated_cases(self):
         rows = plan.read_list(LIST)
-        covered = {n for tier in ("all", "serial", "phase2")
-                   for s in plan.build_plan(rows, tier, 5)["shards"] for n in s["names"]}
-        gaps = set(dict(rows)) - covered
-        self.assertEqual(len(gaps), 30)
-        for tier, count in (("config", 3), ("restart", 3), ("oom", 5), ("tls", 2), ("noswap", 5),
+        owner = {}
+        for tier in ("all", "serial", "phase2", *plan.ISOLATED):
+            for s in plan.build_plan(rows, tier, 5)["shards"]:
+                for n in s["names"]:
+                    # No case runs in two tiers.
+                    self.assertNotIn(n, owner, f"{tier} and {owner.get(n)}")
+                    owner[n] = tier
+        # Together the tiers leave no [NodeConformance] case out.
+        self.assertEqual(set(owner), set(dict(rows)))
+        self.assertEqual({t for n, t in owner.items() if "[Feature:NodeSwap]" in n}, {"serial"})
+        gaps = {n for n, t in owner.items() if t in plan.ISOLATED}
+        self.assertEqual(len(gaps), 25)
+        for tier, count in (("config", 3), ("restart", 3), ("oom", 5), ("tls", 2),
                             ("cri-write", 6), ("cpu", 2), ("sriov", 1), ("cri-metrics", 1),
                             ("registry", 1), ("runtime-outage", 1)):
             shards = plan.build_plan(rows, tier, 1)["shards"]
@@ -153,7 +165,6 @@ class ListTest(unittest.TestCase):
                 plan.build_plan(rows, tier, 1, registered=set())
             with self.assertRaises(ValueError):
                 plan.build_plan(rows, tier, 1, limit=1)
-        # Together the tiers leave no [NodeConformance] case out.
         self.assertEqual(gaps, set())
 
     def test_only_the_sriov_case_loads_the_device_plugin_image(self):

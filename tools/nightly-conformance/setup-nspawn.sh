@@ -15,6 +15,11 @@
 # RK_NSPAWN_NODE_SSH (default 0: set to 1 to give root on the first node a key to every node, for the specs that
 # stop a node's kubelet over SSH; nightly-2n.sh RK_2N_E2E_SSH=1 uses it),
 # RK_NSPAWN_XFS (default 0: set to 1 to install xfsprogs and load xfs module for VolumeSourceXFS tests).
+# RK_NSPAWN_LOCAL_SSD=1 exposes a separate pre-mounted filesystem per node
+# for local-volume tests. See tools/e2e-extended/local_ssd.py for the layout.
+# RK_NSPAWN_DATA_DISK=1 uses the guest disk created by prepare-lab-disk.sh.
+# Attach it as virtio-blk with serial=rk-lab-data. Each node gets a separate
+# directory. Mount it again before restarting nodes after a guest reboot.
 set -euo pipefail
 exec 9>/var/tmp/setup-nspawn.lock; flock -n 9 || { echo "another setup-nspawn.sh is running"; exit 75; }
 DRV=${1:?driver user}
@@ -45,6 +50,44 @@ NODES=${RK_NSPAWN_NODES:-rkA rkB}
 NET=${RK_NSPAWN_NET:-10.77.0}
 [[ "$NET" =~ ^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$ ]] || { echo "bad RK_NSPAWN_NET '$NET'"; exit 2; }
 node_ip() { echo "$NET.$(($(printf '%d' "'${1#rk}") - 54))"; } # rkA .11, rkB .12, ... ("A" is 65)
+LOCAL_SSD=${RK_NSPAWN_LOCAL_SSD:-0}
+[[ $LOCAL_SSD =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_LOCAL_SSD"; exit 2; }
+declare -A SSD_BINDS=()
+if [[ $LOCAL_SSD == 1 ]]; then
+  # NODES is validated above. Never silently fall back to the root filesystem.
+  read -ra node_list <<< "$NODES"
+  bindings=$(python3 -IB "$(dirname "$0")/../e2e-extended/local_ssd.py" "${node_list[@]}")
+  while read -r node bind; do SSD_BINDS[$node]=$bind; done <<< "$bindings"
+fi
+DATA_DISK=${RK_NSPAWN_DATA_DISK:-0}
+[[ "$DATA_DISK" =~ ^[01]$ ]] || { echo "bad RK_NSPAWN_DATA_DISK"; exit 2; }
+# Give one node a separate flush queue. Set RK_NSPAWN_SECOND_DISK_NODE
+# to rkB when the remote rk-lab-data SSD has lower tail latency than the
+# local rk-control disk, or rkA when the local disk is faster.
+SECOND_NODE=${RK_NSPAWN_SECOND_DISK_NODE:-}
+NETPOOL=${RK_NSPAWN_NETPOOL:-0}
+[[ $NETPOOL =~ ^[01]$ ]] || exit 2
+if [[ -n $SECOND_NODE ]]; then
+  [[ $SECOND_NODE =~ ^rk[A-H]$ && " $NODES " == *" $SECOND_NODE "* ]] || exit 2
+fi
+if [[ -n $SECOND_NODE || $NETPOOL == 1 ]]; then
+  [[ $DATA_DISK == 1 ]] || { echo "set RK_NSPAWN_DATA_DISK=1" >&2; exit 2; }
+fi
+mount_lab_disk() {
+  local label=$1 disk=/dev/disk/by-id/virtio-$1 data=/mnt/$1
+  [[ -b $disk && $(blkid -s LABEL -o value "$disk") == "$label" ]] || {
+    echo "missing dedicated $label disk" >&2; exit 1
+  }
+  mkdir -p "$data"
+  mountpoint -q "$data" || mount -t ext4 -o noatime,nodiscard "$disk" "$data"
+  findmnt -n -t ext4 -S "$(readlink -f "$disk")" -M "$data" >/dev/null
+}
+if [[ $DATA_DISK == 1 ]]; then mount_lab_disk rk-lab-data; fi
+if [[ -n $SECOND_NODE ]]; then mount_lab_disk rk-control; fi
+if [[ $NETPOOL == 1 ]]; then
+  [[ $LOOPS != 0 ]] || { echo "network block needs RK_NSPAWN_LOOP" >&2; exit 2; }
+  install -d /mnt/rk-lab-data/pool
+fi
 apt-get -o Acquire::Retries=5 update -q >/dev/null
 apt-get -o Acquire::Retries=5 install -y -q systemd-container debootstrap >/dev/null
 modprobe -a overlay br_netfilter nf_tables nf_conntrack veth ip_tables iptable_nat iptable_filter xt_MASQUERADE \
@@ -113,26 +156,40 @@ printf '[Service]\nDelegate=yes\nCPUWeight=100\nEnvironment=SYSTEMD_NSPAWN_API_V
 # (5) Opt-in loop devices (storage venue): the upstream local-volume e2e driver runs `losetup -f` on the
 # node, so the node needs /dev/loop-control plus device nodes for whatever index the kernel hands out.
 LOOP_BINDS=""
+loop_rules=/etc/tmpfiles.d/rk-nspawn-loop.conf
+loop_module=/etc/modules-load.d/rk-nspawn-loop.conf
 if [ "$LOOPS" -gt 0 ]; then
   modprobe loop 2>/dev/null || true
   [ -c /dev/loop-control ] || { echo "RK_NSPAWN_LOOP=$LOOPS but the host has no /dev/loop-control"; exit 1; }
   printf '[Service]\nDeviceAllow=/dev/loop-control rwm\nDeviceAllow=block-loop rwm\n' \
     > /etc/systemd/system/systemd-nspawn@.service.d/20-rk-loop.conf
   LOOP_BINDS="Bind=/dev/loop-control"
+  # /dev is volatile. Recreate the otherwise missing high loop indices
+  # before nspawn binds them on subsequent boots of the storage guest.
+  mkdir -p /etc/tmpfiles.d /etc/modules-load.d
+  printf 'loop\n' > "$loop_module"
+  : > "$loop_rules"
   for i in $(seq 0 $((LOOPS - 1))); do
-    [ -b "/dev/loop$i" ] || mknod -m 0660 "/dev/loop$i" b 7 "$i"
+    printf 'b /dev/loop%s :0660 - - - 7:%s\n' "$i" "$i" >> "$loop_rules"
     LOOP_BINDS="$LOOP_BINDS
 Bind=/dev/loop$i"
   done
+  systemd-tmpfiles --create "$loop_rules"
 else
-  rm -f /etc/systemd/system/systemd-nspawn@.service.d/20-rk-loop.conf
+  rm -f /etc/systemd/system/systemd-nspawn@.service.d/20-rk-loop.conf "$loop_rules" "$loop_module"
 fi
 systemctl daemon-reload
 NK=$(mktemp -d); trap 'rm -rf "$NK"' EXIT
 [ "$NSSH" = 0 ] || { ssh-keygen -q -t ed25519 -N '' -f "$NK/key"; echo rk > "$NK/user"; }
 for M in $NODES; do
   R=/var/lib/machines/$M; IP=$(node_ip "$M")
-  machinectl terminate "$M" 2>/dev/null || true
+  # machinectl terminate returns before nspawn has unmounted the guest.
+  # Wait for the unit that machinectl start created before replacing its root.
+  systemctl stop "systemd-nspawn@$M.service"
+  if machinectl show "$M" >/dev/null 2>&1; then
+    echo "VENUE_BROKEN $M: machine still registered after stopping nspawn" >&2
+    exit 1
+  fi
   rm -rf "$R"; cp -a "$B" "$R"
   echo "$M" > "$R/etc/hostname"; printf '127.0.0.1 localhost\n127.0.1.1 %s\n' "$M" > "$R/etc/hosts"
   mkdir -p "$R/etc/systemd/network"
@@ -148,9 +205,11 @@ for M in $NODES; do
   RKH=$(chroot "$R" getent passwd rk | cut -d: -f6)/.ssh   # the node user's ssh dir, inside the node root
   install -d -m 0700 "$R$RKH"; cp "$S/id_ed25519.pub" "$R$RKH/authorized_keys"
   if [ "$NSSH" = 1 ]; then
+    install -d -m 0700 "$R/var/lib/rk-e2e-ssh"
+    touch "$R/var/lib/rk-e2e-ssh/nspawn"
     cat "$NK/key.pub" >> "$R$RKH/authorized_keys"
     chroot "$R" usermod -aG systemd-journal rk # the specs read a node's journal without sudo
-    [ "$M" != "${NODES%% *}" ] || { install -d -m 0700 "$R/var/lib/rk-e2e-ssh"; install -m 0600 "$NK/key" "$NK/user" "$R/var/lib/rk-e2e-ssh/"; }
+    [ "$M" != "${NODES%% *}" ] || install -m 0600 "$NK/key" "$NK/user" "$R/var/lib/rk-e2e-ssh/"
   fi
   chroot "$R" chown -R rk:rk "$RKH"
   echo "$IP $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
@@ -165,6 +224,18 @@ PrivateUsers=no
 [Network]
 Bridge=br-rk
 EOF
+  if [[ $DATA_DISK == 1 ]]; then
+    data=/mnt/rk-lab-data
+    if [[ $M == "$SECOND_NODE" ]]; then data=/mnt/rk-control; fi
+    install -d -m 0700 "$data/$M"
+    printf '[Files]\nBind=%s/%s:/var/lib/rk-two-node\n' "$data" "$M" >> "/etc/systemd/nspawn/$M.nspawn"
+  fi
+  if [[ $NETPOOL == 1 ]]; then
+    printf 'Bind=/mnt/rk-lab-data/pool:/srv/rk-netpool\n' >> "/etc/systemd/nspawn/$M.nspawn"
+  fi
+  if [[ $LOCAL_SSD == 1 ]]; then
+    printf '[Files]\n%s\n' "${SSD_BINDS[$M]}" >> "/etc/systemd/nspawn/$M.nspawn"
+  fi
   if [ -n "$LOOP_BINDS" ]; then printf '[Files]\n%s\n' "$LOOP_BINDS" >> "/etc/systemd/nspawn/$M.nspawn"; fi
   grep -q "^$IP $M\$" /etc/hosts || echo "$IP $M" >> /etc/hosts
 done
@@ -182,9 +253,34 @@ Host $NODES
   CheckHostIP no
 EOF
 chown "$DRV:$DRV" "$S/config"; chmod 0600 "$S/config"
+if [ "${RK_2N_DUAL_STACK:-}" = 1 ]; then
+  [ "$NODES" = "rkA rkB" ] || { echo "dual-stack requires rkA rkB"; exit 2; }
+  modprobe sctp
+  modprobe ip6table_nat
+  if [ "${RK_2N_IPV6_EGRESS:-}" = 1 ]; then
+    ip -6 route show default | grep -q '^default' || { echo "ipv6-egress requires an IPv6 default route"; exit 4; }
+    sysctl -qw net.ipv6.conf.all.forwarding=1
+    ip -6 addr add fd77:1::ff/64 dev br-rk nodad
+    ip6tables -t nat -A POSTROUTING -s fd77:1::/64 ! -o br-rk -j MASQUERADE
+    ip6tables -I FORWARD -i br-rk -s fd77:1::/64 -j ACCEPT
+    ip6tables -I FORWARD -o br-rk -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+  fi
+fi
 for M in $NODES; do machinectl start "$M"; done
 for M in $NODES; do
   for i in $(seq 1 60); do sudo -u "$DRV" ssh -o BatchMode=yes -o ConnectTimeout=3 "$M" true 2>/dev/null && break; sleep 2; done
+  if [ "${RK_2N_DUAL_STACK:-}" = 1 ]; then
+    case "$M" in rkA) local_id=1; peer=2 ;; rkB) local_id=2; peer=1 ;; esac
+    # Locally generated packets need an initial route before nftables OUTPUT
+    # can DNAT the Service VIP. The isolated nodes have no IPv6 default route.
+    sudo -u "$DRV" ssh -o BatchMode=yes "$M" "sudo -n sysctl -qw net.ipv6.conf.all.disable_ipv6=0 net.ipv6.conf.default.disable_ipv6=0 net.ipv6.conf.host0.disable_ipv6=0 net.ipv6.conf.all.forwarding=1 &&
+      sudo -n ip -6 addr add fd77:1::$local_id/64 dev host0 nodad &&
+      sudo -n ip -6 route add fd77:3::/112 dev host0 src fd77:1::$local_id &&
+      sudo -n ip -6 route add fd77:2:0:$peer::/64 via fd77:1::$peer dev host0"
+    if [ "${RK_2N_IPV6_EGRESS:-}" = 1 ]; then
+      sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'sudo -n ip -6 route add default via fd77:1::ff dev host0'
+    fi
+  fi
   # Fail closed: a venue without these turns ~20 conformance specs into venue failures.
   sudo -u "$DRV" ssh -o BatchMode=yes "$M" 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control && sudo -n test -w /proc/sys/kernel/shm_rmid_forced && grep -Eq "^Seccomp:[[:space:]]+0$" /proc/self/status' || {
     echo "VENUE_BROKEN $M: cpu not in container root subtree_control, /proc/sys read-only, or Seccomp != 0"

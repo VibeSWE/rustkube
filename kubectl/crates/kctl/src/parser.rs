@@ -335,12 +335,28 @@ fn take_bool(idx: &mut usize, inline: Option<&str>, flag: &str) -> Result<bool, 
 }
 
 fn apply_template_flag(output: &mut Option<String>, value: &str) {
-    let prefix = match output.as_deref().map(str::trim) {
-        Some("jsonpath") => "jsonpath",
-        Some("jsonpath-as-json") => "jsonpath-as-json",
-        _ => "go-template",
-    };
-    *output = Some(format!("{prefix}={value}"));
+    if value.is_empty() {
+        return;
+    }
+    match output.as_deref().map(str::trim) {
+        None | Some("") => {
+            *output = Some(format!("go-template={value}"));
+        }
+        Some(
+            fmt @ ("jsonpath"
+            | "jsonpath-file"
+            | "jsonpath-as-json"
+            | "go-template"
+            | "template"
+            | "go-template-file"
+            | "templatefile"
+            | "custom-columns"
+            | "custom-columns-file"),
+        ) => {
+            *output = Some(format!("{fmt}={value}"));
+        }
+        Some(_) => {}
+    }
 }
 
 pub(crate) fn contains_global_flag(tokens: &[&str]) -> bool {
@@ -405,6 +421,8 @@ pub(crate) fn global_flag_takes_value(token: &str) -> bool {
             | "--output"
             | "-l"
             | "--selector"
+            | "-L"
+            | "--label-columns"
             | "-k"
             | "--kustomize"
             | "--template"
@@ -1207,12 +1225,44 @@ fn parse_output_format(raw: &str) -> Result<OutputFormat, KctlError> {
         "json" => Ok(OutputFormat::Json),
         "yaml" | "yml" => Ok(OutputFormat::Yaml),
         other => {
-            if let Some(expr) = other.strip_prefix("jsonpath=") {
+            if matches!(
+                other,
+                "jsonpath"
+                    | "jsonpath-file"
+                    | "jsonpath-as-json"
+                    | "go-template"
+                    | "template"
+                    | "go-template-file"
+                    | "templatefile"
+            ) {
+                Err(err_cold(
+                    2,
+                    "template format specified but no template given",
+                ))
+            } else if let Some(expr) = other.strip_prefix("jsonpath=") {
+                if expr.is_empty() {
+                    return Err(err_cold(
+                        2,
+                        "template format specified but no template given",
+                    ));
+                }
                 Ok(OutputFormat::JsonPath(expr.to_owned()))
+            } else if let Some(path) = other.strip_prefix("jsonpath-file=") {
+                if path.is_empty() {
+                    return Err(err_cold(
+                        2,
+                        "template format specified but no template given",
+                    ));
+                }
+                Ok(OutputFormat::JsonPathFile(PathBuf::from(path)))
             } else if let Some(expr) = other.strip_prefix("jsonpath-as-json=") {
+                if expr.is_empty() {
+                    return Err(err_cold(
+                        2,
+                        "template format specified but no template given",
+                    ));
+                }
                 Ok(OutputFormat::JsonPathAsJson(expr.to_owned()))
-            } else if other == "jsonpath-as-json" {
-                Ok(OutputFormat::JsonPathAsJson(String::new()))
             } else if let Some(spec) = other.strip_prefix("custom-columns=") {
                 Ok(OutputFormat::CustomColumns(spec.to_owned()))
             } else if let Some(path) = other.strip_prefix("custom-columns-file=") {
@@ -1221,11 +1271,23 @@ fn parse_output_format(raw: &str) -> Result<OutputFormat, KctlError> {
                 .strip_prefix("go-template=")
                 .or_else(|| other.strip_prefix("template="))
             {
+                if source.is_empty() {
+                    return Err(err_cold(
+                        2,
+                        "template format specified but no template given",
+                    ));
+                }
                 Ok(OutputFormat::GoTemplate(source.to_owned()))
             } else if let Some(path) = other
                 .strip_prefix("go-template-file=")
                 .or_else(|| other.strip_prefix("templatefile="))
             {
+                if path.is_empty() {
+                    return Err(err_cold(
+                        2,
+                        "template format specified but no template given",
+                    ));
+                }
                 Ok(OutputFormat::GoTemplateFile(PathBuf::from(path)))
             } else {
                 Err(err_cold(
@@ -1318,6 +1380,10 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             args.watch_only = take_bool(&mut idx, inline, "--watch-only")?;
             continue;
         }
+        if let Some(inline) = match_long(arg, "--output-watch-events") {
+            args.output_watch_events = take_bool(&mut idx, inline, "--output-watch-events")?;
+            continue;
+        }
         if let Some(inline) = match_long(arg, "--server-print") {
             args.server_print = take_bool(&mut idx, inline, "--server-print")?;
             continue;
@@ -1354,6 +1420,13 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
         }
         if let Some(inline) = match_long(arg, "--show-labels") {
             args.output.show_labels = take_bool(&mut idx, inline, "--show-labels")?;
+            continue;
+        }
+        if let Some(inline) =
+            match_long(arg, "--label-columns").or_else(|| match_short_value(arg, "-L"))
+        {
+            let value = take_value(rest, &mut idx, inline, "--label-columns")?;
+            push_comma_values(&mut args.output.label_columns, value);
             continue;
         }
         if let Some(inline) = match_long(arg, "--show-kind") {
@@ -1401,7 +1474,7 @@ fn parse_get(rest: &[&str], globals: GlobalFlags) -> Result<InvocationKind, Kctl
             continue;
         }
         if let Some(inline) = match_long(arg, "--show-managed-fields") {
-            args.output.show_managed_fields = take_bool(&mut idx, inline, "--show-managed-fields")?;
+            args.show_managed_fields = take_bool(&mut idx, inline, "--show-managed-fields")?;
             continue;
         }
         if arg.starts_with('-') {
@@ -2921,12 +2994,27 @@ fn parse_api_resources(rest: &[&str], globals: GlobalFlags) -> Result<Invocation
     let mut idx = 0usize;
     while let Some(&arg) = rest.get(idx) {
         if let Some(inline) = match_long(arg, "--namespaced") {
-            args.namespaced = take_bool(&mut idx, inline, "--namespaced")?;
+            args.namespaced = Some(take_bool(&mut idx, inline, "--namespaced")?);
             continue;
         }
         if let Some(inline) = match_long(arg, "--api-group") {
             let value = take_value(rest, &mut idx, inline, "--api-group")?;
             args.api_group = Some(value.to_owned());
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--verbs") {
+            let value = take_value(rest, &mut idx, inline, "--verbs")?;
+            push_comma_values(&mut args.verbs, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--categories") {
+            let value = take_value(rest, &mut idx, inline, "--categories")?;
+            push_comma_values(&mut args.categories, value);
+            continue;
+        }
+        if let Some(inline) = match_long(arg, "--sort-by") {
+            let value = take_value(rest, &mut idx, inline, "--sort-by")?;
+            args.sort_by = Some(value.to_owned());
             continue;
         }
         if let Some(inline) = match_long(arg, "--no-headers") {
@@ -5635,6 +5723,84 @@ mod tests {
             panic!("expected api-resources");
         };
         assert!(!args.cached);
+        assert_eq!(args.namespaced, None);
+        assert_eq!(args.api_group, None);
+
+        let invocation = parse_invocation(&["api-resources", "--namespaced"]);
+        let InvocationKind::ApiResources { args, .. } = invocation.kind() else {
+            panic!("expected api-resources");
+        };
+        assert_eq!(args.namespaced, Some(true));
+
+        let invocation = parse_invocation(&["api-resources", "--namespaced=false", "--api-group="]);
+        let InvocationKind::ApiResources { args, .. } = invocation.kind() else {
+            panic!("expected api-resources");
+        };
+        assert_eq!(args.namespaced, Some(false));
+        assert_eq!(args.api_group.as_deref(), Some(""));
+
+        let invocation = parse_invocation(&[
+            "api-resources",
+            "--namespaced=true",
+            "--namespaced=false",
+            "--api-group",
+            "",
+        ]);
+        let InvocationKind::ApiResources { args, .. } = invocation.kind() else {
+            panic!("expected api-resources");
+        };
+        assert_eq!(args.namespaced, Some(false));
+        assert_eq!(args.api_group.as_deref(), Some(""));
+
+        let invocation = parse_invocation(&[
+            "api-resources",
+            "--verbs=get,list",
+            "--verbs",
+            "watch",
+            "--categories=all",
+            "--sort-by=kind",
+        ]);
+        let InvocationKind::ApiResources { args, .. } = invocation.kind() else {
+            panic!("expected api-resources");
+        };
+        assert_eq!(args.verbs, vec!["get", "list", "watch"]);
+        assert_eq!(args.categories, vec!["all"]);
+        assert_eq!(args.sort_by.as_deref(), Some("kind"));
+
+        let invocation = parse_invocation(&[
+            "get",
+            "pods",
+            "-L",
+            "app,tier",
+            "--label-columns=env",
+            "-o",
+            "jsonpath-file",
+            "--template",
+            "/tmp/q.txt",
+        ]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(args.output.label_columns, vec!["app", "tier", "env"]);
+        assert_eq!(
+            args.output.format,
+            OutputFormat::JsonPathFile(PathBuf::from("/tmp/q.txt"))
+        );
+
+        let invocation = parse_invocation(&[
+            "get",
+            "pods",
+            "-o",
+            "go-template-file",
+            "--template=/tmp/t.tmpl",
+        ]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(
+            args.output.format,
+            OutputFormat::GoTemplateFile(PathBuf::from("/tmp/t.tmpl"))
+        );
 
         let invocation = parse_invocation(&["delete", "pod/x", "--interactive"]);
         let InvocationKind::Delete { args, .. } = invocation.kind() else {
@@ -5646,6 +5812,81 @@ mod tests {
             panic!("expected delete");
         };
         assert!(!args.interactive);
+    }
+
+    #[test]
+    fn parses_get_template_flag_combinations_and_rejects_empty_templates() {
+        let invocation =
+            parse_invocation(&["get", "pods", "-o", "json", "--template={{.metadata.name}}"]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(args.output.format, OutputFormat::Json);
+
+        let invocation = parse_invocation(&[
+            "get",
+            "pods",
+            "-o",
+            "custom-columns",
+            "--template=NAME:.metadata.name",
+        ]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(
+            args.output.format,
+            OutputFormat::CustomColumns("NAME:.metadata.name".to_owned())
+        );
+
+        for missing_tmpl in [
+            &["get", "pods", "-o", "jsonpath"][..],
+            &["get", "pods", "-o", "jsonpath="][..],
+            &["get", "pods", "-o", "jsonpath-file"][..],
+            &["get", "pods", "-o", "jsonpath-as-json"][..],
+            &["get", "pods", "-o", "jsonpath", "--template="][..],
+        ] {
+            let err = parse_full("kctl", missing_tmpl).expect_err("missing template must fail");
+            assert!(
+                err.to_string()
+                    .contains("template format specified but no template given"),
+                "{missing_tmpl:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn parses_get_chunk_size_and_rejects_invalid_pagination_flags() {
+        let invocation = parse_invocation(&["get", "pods", "--chunk-size=0"]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(args.chunk_size, Some(0));
+
+        let invocation = parse_invocation(&["get", "pods", "--chunk-size", "25"]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(args.chunk_size, Some(25));
+
+        let invocation = parse_invocation(&["get", "pods", "--chunk-size=+5", "--chunk-size=2"]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert_eq!(args.chunk_size, Some(2));
+
+        for invalid in [
+            &["get", "pods", "--chunk-size=-1"][..],
+            &["get", "pods", "--chunk-size", "-1"][..],
+            &["get", "pods", "--chunk-size=abc"][..],
+            &["get", "pods", "--chunk-size="][..],
+            &["get", "pods", "--chunk-size=4294967296"][..],
+            &["get", "pods", "--chunk-size"][..],
+            &["get", "pods", "--limit=2"][..],
+            &["get", "pods", "--limit", "2"][..],
+        ] {
+            let err = parse_full("kctl", invalid).expect_err("invalid pagination flag must fail");
+            assert_eq!(err.exit_code(), 2, "{invalid:?}: {err}");
+        }
     }
 
     #[test]
@@ -6215,5 +6456,41 @@ mod tests {
         assert!(!args.leave_stdin_open);
         assert!(!args.quiet);
         assert_eq!(args.pod_running_timeout_secs, None);
+    }
+
+    #[test]
+    fn parses_get_output_watch_events_flag() {
+        let invocation = parse_invocation(&["get", "pods", "-w", "--output-watch-events"]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert!(args.watch);
+        assert!(!args.watch_only);
+        assert!(args.output_watch_events);
+
+        let invocation =
+            parse_invocation(&["get", "pods", "--watch-only", "--output-watch-events=true"]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert!(!args.watch);
+        assert!(args.watch_only);
+        assert!(args.output_watch_events);
+
+        let invocation =
+            parse_invocation(&["get", "pods", "--watch", "--output-watch-events=false"]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert!(args.watch);
+        assert!(!args.output_watch_events);
+
+        let invocation = parse_invocation(&["get", "pods", "--output-watch-events"]);
+        let InvocationKind::Get { args, .. } = invocation.kind() else {
+            panic!("expected get");
+        };
+        assert!(!args.watch);
+        assert!(!args.watch_only);
+        assert!(args.output_watch_events);
     }
 }

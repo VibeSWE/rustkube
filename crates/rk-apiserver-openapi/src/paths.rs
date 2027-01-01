@@ -1366,18 +1366,6 @@ fn connect_paths(
     }
 }
 
-/// `(method, action, operationId, description, query, body, responses)` of
-/// one subresource verb.
-type SubOp = (
-    &'static str,
-    &'static str,
-    String,
-    String,
-    &'static [Param],
-    Body,
-    Vec<(&'static str, Option<Value>)>,
-);
-
 fn subresource_ops(
     c: &ResCtx<'_>,
     defs: &mut Definitions<'_>,
@@ -1397,11 +1385,30 @@ fn subresource_ops(
     let gvk = gvk_value(sg, sv, &s.kind);
     let suffix = upper_first(&s.name);
     let (p, k, ns) = (&c.gv.prefix, &c.r.kind, c.ns);
+    // Construct each operation in its verb arm. Keeping the query slice
+    // in a large intermediate tuple can corrupt its length in optimized
+    // Forge builds (notably POST pods/{name}/binding).
+    let operation = |method: &'static str, id, desc, query: &'static [Param], body, responses| Op {
+        method,
+        id,
+        desc,
+        tag: c.gv.tag.clone(),
+        action: Some(method),
+        gvk: Some(gvk.clone()),
+        query,
+        body,
+        responses,
+        produces: &MT_PLAIN,
+        consumes: if method == "patch" {
+            c.patch_consumes()
+        } else {
+            &MT_ANY
+        },
+    };
     let mut ops = Vec::new();
     for verb in &s.verbs {
-        let (method, action, id, desc, query, body, responses): SubOp = match verb.as_str() {
-            "get" => (
-                "get",
+        ops.push(match verb.as_str() {
+            "get" => operation(
                 "get",
                 format!("read{p}{ns}{k}{suffix}"),
                 format!("read {} of the specified {k}", s.name),
@@ -1409,8 +1416,7 @@ fn subresource_ops(
                 Body::None,
                 vec![("200", Some(schema.clone())), ("401", None)],
             ),
-            "update" => (
-                "put",
+            "update" => operation(
                 "put",
                 format!("replace{p}{ns}{k}{suffix}"),
                 format!("replace {} of the specified {k}", s.name),
@@ -1422,8 +1428,7 @@ fn subresource_ops(
                     ("401", None),
                 ],
             ),
-            "patch" => (
-                "patch",
+            "patch" => operation(
                 "patch",
                 format!("patch{p}{ns}{k}{suffix}"),
                 format!("partially update {} of the specified {k}", s.name),
@@ -1435,8 +1440,7 @@ fn subresource_ops(
                     ("401", None),
                 ],
             ),
-            "create" => (
-                "post",
+            "create" => operation(
                 "post",
                 format!("create{p}{ns}{k}{suffix}"),
                 format!("create {} of a {k}", s.name),
@@ -1450,23 +1454,6 @@ fn subresource_ops(
                 ],
             ),
             _ => continue,
-        };
-        ops.push(Op {
-            method,
-            id,
-            desc,
-            tag: c.gv.tag.clone(),
-            action: Some(action),
-            gvk: Some(gvk.clone()),
-            query,
-            body,
-            responses,
-            produces: &MT_PLAIN,
-            consumes: if method == "patch" {
-                c.patch_consumes()
-            } else {
-                &MT_ANY
-            },
         });
     }
     ops

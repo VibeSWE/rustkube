@@ -201,6 +201,8 @@ pub struct KubeletConfig {
     /// `spec.podCIDR` written at registration (a joined `rustkube agent`
     /// owns its pod range; `None` leaves allocation to the control plane).
     pub pod_cidr: Option<String>,
+    /// Routed secondary subnet for this node.
+    pub secondary_pod_cidr: Option<String>,
     /// Cluster DNS server IPs injected into `ClusterFirst` pod `/etc/resolv.conf`
     /// (empty disables automatic `/etc/resolv.conf` generation in hermetic tests).
     pub cluster_dns: Vec<String>,
@@ -328,6 +330,7 @@ impl KubeletConfig {
             delete_terminated_pods: true,
             volume_refresh_interval: defaults::VOLUME_REFRESH,
             pod_cidr: None,
+            secondary_pod_cidr: None,
             cluster_dns: Vec::new(),
             cluster_domain: "cluster.local".to_owned(),
             resolv_conf_path: PathBuf::from("/etc/resolv.conf"),

@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
+use kctl_client::client::PageResourceVersion;
 use kctl_client::{GetOptions, Gvr, KubeClient, ListOptions, WatchEventType, WatchOptions};
 use kctl_discovery::ApiResource;
-use kctl_dyndoc::{DocBuilder, DynDoc, NodeId, ScratchBuf};
+use kctl_dyndoc::{DocBuilder, DynDoc, NodeId, ScratchBuf, encode_node_json};
 use kctl_query::QueryScratch;
 use kctl_table::{TableFormatOptions, TableScratch, format_table_doc};
 use kctl_wire::{MIME_JSON, Table};
@@ -12,11 +13,14 @@ use kctl_wire::{MIME_JSON, Table};
 use crate::context::CommandContext;
 use crate::error::{CmdError, CmdErrorKind, err_cold};
 use crate::manifest::{
-    collect_all_source_docs_async, doc_kind, doc_name, doc_namespace, is_one_source_file,
-    namespace_for, qualified_singular_name, require_doc_name, resolve_doc_resource_async,
-    singular_name, split_list_items, write_status_line,
+    collect_all_source_docs_async, doc_kind, doc_namespace, is_one_source_file, namespace_for,
+    qualified_singular_name, require_doc_name, resolve_doc_resource_async, split_list_items,
 };
-use crate::output::{OutputFormat, OutputOptions, compile_jsonpath, render_output_list};
+use crate::output::{
+    OutputFormat, OutputOptions, TableStreamState, compile_jsonpath, is_table_doc,
+    prepare_watch_output_format, render_output_list, render_watch_custom_columns_object,
+    render_watch_event, render_watch_table_object, sort_docs_in_place,
+};
 use crate::resource_args::{ResourceArgs, parse_resource_args, resolve_type, resolve_types};
 
 /// Arguments for the `get` command.
@@ -52,17 +56,31 @@ pub struct GetArgs {
     pub subresource: Option<String>,
     /// When `true`, stream watch events after the initial result.
     pub watch: bool,
-    /// When `true`, stream watch events without performing an initial list (`--watch-only`).
+    /// When `true`, fetch initial state silently and stream subsequent watch events (`--watch-only`).
     pub watch_only: bool,
+    /// When `true`, emit watch event objects when `--watch` or `--watch-only` is used
+    /// (`--output-watch-events`). Existing objects are output as initial `ADDED` events.
+    pub output_watch_events: bool,
     /// Output rendering options.
     pub output: OutputOptions,
     /// Raw API path and query string (`--raw /api/v1`); bypasses resource rendering.
     pub raw: Option<String>,
     /// Skip objects that are not found instead of returning an error.
     pub ignore_not_found: bool,
+    /// Preserve server-returned `metadata.managedFields` when rendering objects
+    /// (`--show-managed-fields`).
+    pub show_managed_fields: bool,
     /// Request server-side `Table` output for human-readable formats (`--server-print`).
     /// When `false`, regular JSON is fetched and tables are rendered client-side.
     pub server_print: bool,
+}
+
+impl GetArgs {
+    // OmitManagedFieldsPrinter acts on the top-level object. A WatchEvent
+    // envelope has no ObjectMeta, so its nested object is left intact.
+    fn keep_managed_fields(&self) -> bool {
+        self.show_managed_fields || self.output_watch_events
+    }
 }
 
 impl Default for GetArgs {
@@ -84,9 +102,11 @@ impl Default for GetArgs {
             subresource: None,
             watch: false,
             watch_only: false,
+            output_watch_events: false,
             output: OutputOptions::default(),
             raw: None,
             ignore_not_found: false,
+            show_managed_fields: false,
             server_print: true,
         }
     }
@@ -216,6 +236,13 @@ fn normalized_chunk_size(chunk_size: Option<u32>) -> Option<u32> {
     }
 }
 
+fn effective_chunk_size(args: &GetArgs) -> Option<u32> {
+    if !args.watch && !args.watch_only && effective_sort_by(args).is_some() {
+        return None;
+    }
+    normalized_chunk_size(args.chunk_size)
+}
+
 fn table_result_is_empty(docs: &[DynDoc], table: Option<&Table>) -> bool {
     if !docs.is_empty() {
         return false;
@@ -229,6 +256,7 @@ fn is_structured_output(format: &OutputFormat) -> bool {
         OutputFormat::Json
             | OutputFormat::Yaml
             | OutputFormat::JsonPath(_)
+            | OutputFormat::JsonPathFile(_)
             | OutputFormat::JsonPathAsJson(_)
             | OutputFormat::GoTemplate(_)
             | OutputFormat::GoTemplateFile(_)
@@ -245,14 +273,20 @@ fn output_renders_item_metadata(format: &OutputFormat) -> bool {
         OutputFormat::Json
             | OutputFormat::Yaml
             | OutputFormat::JsonPath(_)
+            | OutputFormat::JsonPathFile(_)
             | OutputFormat::JsonPathAsJson(_)
             | OutputFormat::GoTemplate(_)
+            | OutputFormat::GoTemplateFile(_)
     )
 }
 
 fn item_metadata_rewrite_enabled(format: &OutputFormat, item_count: usize) -> bool {
     match format {
-        OutputFormat::Json | OutputFormat::Yaml | OutputFormat::JsonPathAsJson(_) => true,
+        OutputFormat::Json
+        | OutputFormat::Yaml
+        | OutputFormat::JsonPathAsJson(_)
+        | OutputFormat::JsonPathFile(_)
+        | OutputFormat::GoTemplateFile(_) => true,
         OutputFormat::JsonPath(expr) | OutputFormat::GoTemplate(expr) => {
             item_count <= ITEM_METADATA_REWRITE_LIMIT
                 || expr.contains("apiVersion")
@@ -260,6 +294,231 @@ fn item_metadata_rewrite_enabled(format: &OutputFormat, item_count: usize) -> bo
         }
         _ => false,
     }
+}
+
+fn item_has_managed_fields(doc: &DynDoc, item: NodeId) -> bool {
+    doc.get_field(item, "metadata")
+        .and_then(|metadata| doc.get_field(metadata, "managedFields"))
+        .is_some()
+}
+
+fn copy_metadata_without_managed_fields(
+    builder: &mut DocBuilder<'_>,
+    doc: &DynDoc,
+    metadata_id: NodeId,
+) -> Result<NodeId, CmdError> {
+    let Some(entries) = doc.object(metadata_id) else {
+        return Ok(builder.copy_subtree(doc, metadata_id));
+    };
+    let mut pairs: Vec<(&str, NodeId)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let key = doc.entry_key(entry);
+        if key != "managedFields" {
+            pairs.push((key, builder.copy_subtree(doc, entry.val)));
+        }
+    }
+    builder.push_object(&pairs).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Decode,
+            format!("failed to strip managedFields from metadata: {error}"),
+        )
+    })
+}
+
+fn copy_item_without_managed_fields(
+    builder: &mut DocBuilder<'_>,
+    doc: &DynDoc,
+    item: NodeId,
+) -> Result<NodeId, CmdError> {
+    if !item_has_managed_fields(doc, item) {
+        return Ok(builder.copy_subtree(doc, item));
+    }
+    let Some(entries) = doc.object(item) else {
+        return Ok(builder.copy_subtree(doc, item));
+    };
+    let mut pairs: Vec<(&str, NodeId)> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let key = doc.entry_key(entry);
+        if key == "metadata" {
+            let new_meta = copy_metadata_without_managed_fields(builder, doc, entry.val)?;
+            pairs.push((key, new_meta));
+        } else {
+            pairs.push((key, builder.copy_subtree(doc, entry.val)));
+        }
+    }
+    builder.push_object(&pairs).map_err(|error| {
+        err_cold(
+            CmdErrorKind::Decode,
+            format!("failed to strip managedFields: {error}"),
+        )
+    })
+}
+
+fn strip_managed_fields_doc(doc: &DynDoc) -> Result<Option<DynDoc>, CmdError> {
+    let root = doc.root();
+    if let Some(items_id) = doc.get_field(root, "items") {
+        if let Some(items) = doc.array(items_id) {
+            let root_has = item_has_managed_fields(doc, root);
+            let any_item_has = items.iter().any(|&item| item_has_managed_fields(doc, item));
+            if !root_has && !any_item_has {
+                return Ok(None);
+            }
+            let mut out = DynDoc::new_null();
+            {
+                let mut builder = out.builder();
+                let root_entries = doc.object(root).unwrap_or(&[]);
+                let mut pairs: Vec<(&str, NodeId)> = Vec::with_capacity(root_entries.len());
+                for entry in root_entries {
+                    let key = doc.entry_key(entry);
+                    if key == "items" {
+                        let mut new_items = Vec::with_capacity(items.len());
+                        for &item in items {
+                            new_items.push(copy_item_without_managed_fields(
+                                &mut builder,
+                                doc,
+                                item,
+                            )?);
+                        }
+                        let items_node = builder.push_array(&new_items);
+                        pairs.push(("items", items_node));
+                    } else if key == "metadata" && root_has {
+                        let new_meta =
+                            copy_metadata_without_managed_fields(&mut builder, doc, entry.val)?;
+                        pairs.push((key, new_meta));
+                    } else {
+                        pairs.push((key, builder.copy_subtree(doc, entry.val)));
+                    }
+                }
+                let new_root = builder.push_object(&pairs).map_err(|error| {
+                    err_cold(
+                        CmdErrorKind::Decode,
+                        format!("failed to rebuild list without managedFields: {error}"),
+                    )
+                })?;
+                builder.set_root(new_root);
+            }
+            return Ok(Some(out));
+        }
+    }
+    if !item_has_managed_fields(doc, root) {
+        return Ok(None);
+    }
+    let mut out = DynDoc::new_null();
+    {
+        let mut builder = out.builder();
+        let new_root = copy_item_without_managed_fields(&mut builder, doc, root)?;
+        builder.set_root(new_root);
+    }
+    Ok(Some(out))
+}
+
+fn omits_managed_fields_by_default(format: &OutputFormat) -> bool {
+    matches!(format, OutputFormat::Json | OutputFormat::Yaml)
+}
+
+fn format_printer_name(format: &OutputFormat) -> String {
+    match format {
+        OutputFormat::Default => String::new(),
+        OutputFormat::Wide => "wide".to_owned(),
+        OutputFormat::Name => "name".to_owned(),
+        OutputFormat::Json => "json".to_owned(),
+        OutputFormat::Yaml => "yaml".to_owned(),
+        OutputFormat::JsonPath(expr) => format!("jsonpath={expr}"),
+        OutputFormat::JsonPathFile(path) => format!("jsonpath-file={}", path.display()),
+        OutputFormat::JsonPathAsJson(expr) => format!("jsonpath-as-json={expr}"),
+        OutputFormat::CustomColumns(spec) => format!("custom-columns={spec}"),
+        OutputFormat::CustomColumnsFile(path) => format!("custom-columns-file={}", path.display()),
+        OutputFormat::GoTemplate(source) => format!("go-template={source}"),
+        OutputFormat::GoTemplateFile(path) => format!("go-template-file={}", path.display()),
+    }
+}
+
+fn effective_sort_by(args: &GetArgs) -> Option<&str> {
+    args.sort_by
+        .as_deref()
+        .filter(|expr| !expr.trim().is_empty())
+        .or_else(|| {
+            args.output
+                .sort_by
+                .as_deref()
+                .filter(|expr| !expr.trim().is_empty())
+        })
+}
+
+#[allow(clippy::print_stderr)]
+fn warn_watch_sort_by(watch_only: bool) {
+    if watch_only {
+        eprintln!("warning: --watch-only requested, --sort-by will be ignored");
+    } else {
+        eprintln!(
+            "warning: --watch requested, --sort-by will be ignored for watch events received"
+        );
+    }
+}
+
+fn validate_raw_get(args: &GetArgs) -> Result<(), CmdError> {
+    if !args.resources.is_empty() || !args.names.is_empty() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "arguments may not be passed when --raw is specified",
+        ));
+    }
+    if !matches!(args.output.format, OutputFormat::Default) {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "--raw and --output are mutually exclusive",
+        ));
+    }
+    if args.watch || args.watch_only || has_selector(args.selector.as_deref()) {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "--raw may not be specified with other flags that filter the server request or alter the output",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_get_output(output: &OutputOptions) -> Result<(), CmdError> {
+    if output.show_labels && !output.is_table() {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!(
+                "--show-labels option cannot be used with {} printer",
+                format_printer_name(&output.format)
+            ),
+        ));
+    }
+    if !output.label_columns.is_empty()
+        && matches!(
+            output.format,
+            OutputFormat::CustomColumns(_) | OutputFormat::CustomColumnsFile(_)
+        )
+    {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            format!(
+                "--label-columns option cannot be used with {} printer",
+                format_printer_name(&output.format)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn strip_managed_fields_if_needed(
+    docs: &mut [DynDoc],
+    show_managed_fields: bool,
+    format: &OutputFormat,
+) -> Result<(), CmdError> {
+    if show_managed_fields || !omits_managed_fields_by_default(format) {
+        return Ok(());
+    }
+    for doc in docs.iter_mut() {
+        if let Some(stripped) = strip_managed_fields_doc(doc)? {
+            *doc = stripped;
+        }
+    }
+    Ok(())
 }
 
 fn item_has_nonempty_string_field(doc: &DynDoc, item: NodeId, key: &str) -> bool {
@@ -453,11 +712,128 @@ fn emit_no_resources_found(namespace: Option<&str>) {
     }
 }
 
+fn first_table_row(doc: &DynDoc) -> Option<NodeId> {
+    doc.get_field(doc.root(), "rows")
+        .and_then(|rows| doc.array(rows))
+        .and_then(|rows| rows.first().copied())
+}
+
+fn canonical_node_json(doc: &DynDoc, id: NodeId) -> Option<Vec<u8>> {
+    let mut buf = ScratchBuf::new();
+    encode_node_json(doc, id, &mut buf).ok()?;
+    Some(buf.as_slice().to_vec())
+}
+
+/// Snapshot identity of the single object fetched before starting a named `--watch`.
+///
+/// Named watches start at `resourceVersion=0` (matching upstream `kubectl`), so the server emits a
+/// synthetic initial `ADDED` event for the existing object. Recording the initial snapshot lets
+/// `watch_resource` suppress only that duplicate `ADDED` event without hiding real changes,
+/// whether the initial fetch and watch events are server `Table`s or plain objects.
+struct InitialWatchedObject {
+    resource_version: Option<String>,
+    uid: Option<String>,
+    raw_object_json: Option<Vec<u8>>,
+    raw_row_json: Option<Vec<u8>>,
+}
+
+impl InitialWatchedObject {
+    fn from_fetched_doc(doc: &DynDoc, is_table: bool) -> Self {
+        if is_table {
+            let row = first_table_row(doc);
+            let row_obj = row
+                .and_then(|row_id| doc.get_field(row_id, "object"))
+                .filter(|&id| !doc.is_null(id));
+            let row_rv = row_obj.and_then(|obj| metadata_str(doc, obj, "resourceVersion"));
+            let resource_version = row_rv
+                .or_else(|| list_resource_version(doc))
+                .map(str::to_owned);
+            let uid = row_obj
+                .and_then(|obj| metadata_str(doc, obj, "uid"))
+                .map(str::to_owned);
+            let (raw_object_json, raw_row_json) = if resource_version.is_none() {
+                (
+                    row_obj.and_then(|obj| canonical_node_json(doc, obj)),
+                    row.and_then(|row_id| canonical_node_json(doc, row_id)),
+                )
+            } else {
+                (None, None)
+            };
+            Self {
+                resource_version,
+                uid,
+                raw_object_json,
+                raw_row_json,
+            }
+        } else {
+            let root = doc.root();
+            let resource_version = metadata_str(doc, root, "resourceVersion").map(str::to_owned);
+            let uid = metadata_str(doc, root, "uid").map(str::to_owned);
+            let raw_object_json = resource_version
+                .is_none()
+                .then(|| canonical_node_json(doc, root))
+                .flatten();
+            Self {
+                resource_version,
+                uid,
+                raw_object_json,
+                raw_row_json: None,
+            }
+        }
+    }
+
+    fn matches_watch_event(&self, event_doc: &DynDoc, event_is_table: bool) -> bool {
+        let (event_uid, event_rv, event_obj, event_row) = if event_is_table {
+            let Some(row) = first_table_row(event_doc) else {
+                return false;
+            };
+            let row_obj = event_doc
+                .get_field(row, "object")
+                .filter(|&id| !event_doc.is_null(id));
+            let uid = row_obj.and_then(|obj| metadata_str(event_doc, obj, "uid"));
+            let rv = row_obj
+                .and_then(|obj| metadata_str(event_doc, obj, "resourceVersion"))
+                .or_else(|| list_resource_version(event_doc));
+            (uid, rv, row_obj, Some(row))
+        } else {
+            let root = event_doc.root();
+            (
+                metadata_str(event_doc, root, "uid"),
+                metadata_str(event_doc, root, "resourceVersion"),
+                Some(root),
+                None,
+            )
+        };
+        if let (Some(initial_uid), Some(event_uid)) = (self.uid.as_deref(), event_uid) {
+            if initial_uid != event_uid {
+                return false;
+            }
+        }
+        if let Some(initial_rv) = self.resource_version.as_deref() {
+            return event_rv == Some(initial_rv);
+        }
+        if let (Some(initial_obj), Some(event_obj_id)) =
+            (self.raw_object_json.as_deref(), event_obj)
+        {
+            if let Some(event_obj_json) = canonical_node_json(event_doc, event_obj_id) {
+                return event_obj_json.as_slice() == initial_obj;
+            }
+        }
+        if let (Some(initial_row), Some(event_row_id)) = (self.raw_row_json.as_deref(), event_row) {
+            if let Some(event_row_json) = canonical_node_json(event_doc, event_row_id) {
+                return event_row_json.as_slice() == initial_row;
+            }
+        }
+        false
+    }
+}
+
 /// Objects received for one resource, in the form the server sent them.
 struct Fetched {
     resource: ApiResource,
     docs: Vec<DynDoc>,
     table: Option<Table>,
+    last_watch_object: Option<InitialWatchedObject>,
 }
 
 impl Fetched {
@@ -466,12 +842,19 @@ impl Fetched {
             resource,
             docs: Vec::new(),
             table: None,
+            last_watch_object: None,
         }
     }
 
     fn add_table(&mut self, table: Table) {
         match &mut self.table {
-            Some(existing) => existing.rows.extend(table.rows),
+            Some(existing) => {
+                if existing.column_definitions.is_empty() && !table.column_definitions.is_empty() {
+                    existing.column_definitions = table.column_definitions;
+                }
+                existing.continue_token = table.continue_token;
+                existing.rows.extend(table.rows);
+            }
             None => self.table = Some(table),
         }
     }
@@ -488,10 +871,15 @@ impl Fetched {
         target: &Target,
         as_table: bool,
     ) -> Result<bool, CmdError> {
+        let mut extra_query = Vec::new();
+        if as_table && effective_sort_by(args).is_some() {
+            extra_query.push(("includeObject".to_owned(), "Object".to_owned()));
+        }
         let opts = GetOptions {
             subresource: args.subresource.clone(),
             as_table,
             accept: (!as_table).then(|| MIME_JSON.to_owned()),
+            extra_query,
             ..GetOptions::default()
         };
         let response = match client
@@ -513,7 +901,11 @@ impl Fetched {
             Err(error) => return Err(CmdError::from(error)),
         };
         let doc = response.json_doc()?;
-        if as_table && kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
+        let is_table = as_table && is_table_doc(&doc);
+        if args.watch || args.watch_only {
+            self.last_watch_object = Some(InitialWatchedObject::from_fetched_doc(&doc, is_table));
+        }
+        if is_table {
             self.add_table(Table::from_doc(&doc)?);
         } else {
             self.docs.push(doc);
@@ -530,7 +922,7 @@ impl Fetched {
     ) -> Result<(), CmdError> {
         let gvr = self.resource.gvr();
         if output.is_table() && args.server_print {
-            return fetch_table_list(
+            let _ = fetch_table_list(
                 client,
                 &gvr,
                 namespace,
@@ -538,12 +930,13 @@ impl Fetched {
                 &mut self.table,
                 &mut self.docs,
             )
-            .await;
+            .await?;
+            return Ok(());
         }
         let opts = ListOptions {
             label_selector: args.selector.clone(),
             field_selector: args.field_selector.clone(),
-            chunk_size: normalized_chunk_size(args.chunk_size),
+            chunk_size: effective_chunk_size(args),
             ..ListOptions::default()
         };
         self.docs = client.list_all_pages(&gvr, namespace, &opts).await?;
@@ -622,7 +1015,8 @@ async fn get_and_print(
         if fetched.is_empty() && args.ignore_not_found {
             Ok(())
         } else {
-            let docs: Vec<DynDoc> = fetched.into_iter().flat_map(|group| group.docs).collect();
+            let mut docs: Vec<DynDoc> = fetched.into_iter().flat_map(|group| group.docs).collect();
+            strip_managed_fields_if_needed(&mut docs, args.keep_managed_fields(), &output.format)?;
             let as_list = !one_item || docs.len() != 1;
             render_output_list(&docs, None, "", false, as_list, output, out)
         }
@@ -656,6 +1050,8 @@ fn print_groups(
         let mut group_output = output.clone();
         if several_kinds {
             group_output.show_kind = true;
+            group_output.kind_prefix = Some(name_resource.clone());
+        } else if group_output.show_kind && group_output.kind_prefix.is_none() {
             group_output.kind_prefix = Some(name_resource.clone());
         }
         let mut buffer: Vec<u8> = Vec::new();
@@ -696,6 +1092,16 @@ pub async fn run_get(
     args: &GetArgs,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    validate_get_output(&args.output)?;
+    if args.raw.is_some() {
+        validate_raw_get(args)?;
+    }
+    if args.output_watch_events && !(args.watch || args.watch_only) {
+        return Err(err_cold(
+            CmdErrorKind::Usage,
+            "--output-watch-events option can only be used with --watch or --watch-only",
+        ));
+    }
     let client = ctx.require_client()?;
     if let Some(raw) = &args.raw {
         if !raw.starts_with('/') {
@@ -713,7 +1119,7 @@ pub async fn run_get(
         return Ok(());
     }
     if args.filename.is_some() || !args.extra_filenames.is_empty() || args.kustomize.is_some() {
-        return run_get_from_sources(ctx, client, args, out).await;
+        return Box::pin(run_get_from_sources(ctx, client, args, out)).await;
     }
     let requests = parse_requests(ctx, args).await?;
     if args.subresource.is_some() && requests.iter().any(|request| request.targets.is_empty()) {
@@ -723,10 +1129,22 @@ pub async fn run_get(
         ));
     }
     let mut output = args.output.clone();
-    if args.sort_by.is_some() {
-        output.sort_by = args.sort_by.clone();
-    }
+    output.sort_by = effective_sort_by(args).map(str::to_owned);
     let watching = args.watch || args.watch_only;
+    if watching {
+        let count: usize = requests.iter().map(|r| r.targets.len().max(1)).sum();
+        if count > 1 {
+            return Err(err_cold(
+                CmdErrorKind::Usage,
+                format!(
+                    "watch is only supported on individual resources and resource collections - {count} resources were found"
+                ),
+            ));
+        }
+    }
+    if watching && output.sort_by.is_some() {
+        warn_watch_sort_by(args.watch_only);
+    }
     let one_collection = matches!(requests.as_slice(), [request] if request.targets.is_empty());
     if !watching && !one_collection {
         return get_and_print(ctx, client, args, requests, Vec::new(), &output, out).await;
@@ -743,27 +1161,49 @@ pub async fn run_get(
         if multiple {
             request_output.show_kind = true;
             request_output.kind_prefix = Some(name_resource.clone());
+        } else if request_output.show_kind && request_output.kind_prefix.is_none() {
+            request_output.kind_prefix = Some(name_resource.clone());
         }
-        if args.watch_only {
-            watch_resource(
-                client,
-                resource,
-                &gvr,
-                namespace.as_deref(),
-                args,
-                &request_output,
-                ctx.request_timeout_secs(),
-                ctx.verbosity(),
-                out,
-            )
-            .await?;
-            continue;
-        }
+        let mut emitted_any = false;
+        let mut table_state = TableStreamState::default();
         let mut docs: Vec<DynDoc> = Vec::new();
         let mut table: Option<Table> = None;
+        let mut watch_rv: Option<String> = None;
+        let mut initial_watched: Option<InitialWatchedObject> = None;
         if request.targets.is_empty() {
-            if request_output.is_table() && request_output.sort_by.is_none() && args.server_print {
-                let rendered = try_render_table_fast(
+            if args.watch_only {
+                if request_output.is_table() && args.server_print {
+                    watch_rv = fetch_table_list(
+                        client,
+                        &gvr,
+                        namespace.as_deref(),
+                        args,
+                        &mut table,
+                        &mut docs,
+                    )
+                    .await?;
+                    if let Some(table_ref) = table.as_ref() {
+                        table_state.record_suppressed_table(table_ref);
+                    }
+                } else {
+                    let opts = ListOptions {
+                        label_selector: args.selector.clone(),
+                        field_selector: args.field_selector.clone(),
+                        chunk_size: effective_chunk_size(args),
+                        accept: Some(MIME_JSON.to_owned()),
+                        ..ListOptions::default()
+                    };
+                    let listed = client
+                        .list_all_pages_with_meta(&gvr, namespace.as_deref(), &opts)
+                        .await?;
+                    watch_rv = listed.resource_version;
+                }
+            } else if request_output.is_table()
+                && request_output.sort_by.is_none()
+                && args.server_print
+                && !args.output_watch_events
+            {
+                let (rendered, rv) = try_render_table_fast(
                     client,
                     &gvr,
                     namespace.as_deref(),
@@ -772,15 +1212,23 @@ pub async fn run_get(
                     &request_output,
                     &mut table,
                     &mut docs,
+                    &mut table_state,
                     out,
                 )
                 .await?;
+                watch_rv = rv;
                 if !rendered {
+                    if let Some(table_ref) = table.as_ref() {
+                        table_state.record_initial_table(table_ref);
+                    }
                     if table_result_is_empty(&docs, table.as_ref()) {
-                        if !args.ignore_not_found {
+                        if !args.ignore_not_found && !args.watch {
                             emit_no_resources_found(namespace.as_deref());
                         }
                     } else {
+                        if table.is_none() {
+                            table_state.record_initial_non_table(true);
+                        }
                         render_output_list(
                             &docs,
                             table.as_ref(),
@@ -792,9 +1240,11 @@ pub async fn run_get(
                         )?;
                     }
                 }
-            } else if let OutputFormat::JsonPath(expr) = &request_output.format {
+            } else if let OutputFormat::JsonPath(expr) = &request_output.format
+                && !args.output_watch_events
+            {
                 if request_output.sort_by.is_none() {
-                    let rendered = try_render_jsonpath_fast(
+                    let (rendered, rv) = try_render_jsonpath_fast(
                         client,
                         resource,
                         &gvr,
@@ -806,7 +1256,13 @@ pub async fn run_get(
                         out,
                     )
                     .await?;
+                    watch_rv = rv;
                     if !rendered {
+                        strip_managed_fields_if_needed(
+                            &mut docs,
+                            args.keep_managed_fields(),
+                            &request_output.format,
+                        )?;
                         render_output_list(
                             &docs,
                             table.as_ref(),
@@ -821,16 +1277,23 @@ pub async fn run_get(
                     let opts = ListOptions {
                         label_selector: args.selector.clone(),
                         field_selector: args.field_selector.clone(),
-                        chunk_size: normalized_chunk_size(args.chunk_size),
+                        chunk_size: effective_chunk_size(args),
                         ..ListOptions::default()
                     };
-                    docs = client
-                        .list_all_pages(&gvr, namespace.as_deref(), &opts)
+                    let listed = client
+                        .list_all_pages_with_meta(&gvr, namespace.as_deref(), &opts)
                         .await?;
+                    docs = listed.items;
+                    watch_rv = listed.resource_version;
                     inject_item_metadata_if_needed(
                         &mut docs,
                         &resource.api_version(),
                         &resource.kind,
+                        &request_output.format,
+                    )?;
+                    strip_managed_fields_if_needed(
+                        &mut docs,
+                        args.keep_managed_fields(),
                         &request_output.format,
                     )?;
                     render_output_list(
@@ -844,7 +1307,7 @@ pub async fn run_get(
                     )?;
                 }
             } else if request_output.is_table() && args.server_print {
-                fetch_table_list(
+                watch_rv = fetch_table_list(
                     client,
                     &gvr,
                     namespace.as_deref(),
@@ -853,43 +1316,89 @@ pub async fn run_get(
                     &mut docs,
                 )
                 .await?;
-                if table_result_is_empty(&docs, table.as_ref()) {
-                    if !args.ignore_not_found {
-                        emit_no_resources_found(namespace.as_deref());
-                    }
-                } else {
-                    render_output_list(
-                        &docs,
+                if args.output_watch_events {
+                    render_initial_watch_events(
+                        &mut docs,
                         table.as_ref(),
                         &name_resource,
                         show_namespace,
-                        true,
                         &request_output,
+                        &mut emitted_any,
+                        &mut table_state,
                         out,
                     )?;
+                } else {
+                    if let Some(table_ref) = table.as_ref() {
+                        table_state.record_initial_table(table_ref);
+                    }
+                    if table_result_is_empty(&docs, table.as_ref()) {
+                        if !args.ignore_not_found && !args.watch {
+                            emit_no_resources_found(namespace.as_deref());
+                        }
+                    } else {
+                        if table.is_none() {
+                            table_state.record_initial_non_table(true);
+                        }
+                        render_output_list(
+                            &docs,
+                            table.as_ref(),
+                            &name_resource,
+                            show_namespace,
+                            true,
+                            &request_output,
+                            out,
+                        )?;
+                    }
                 }
             } else {
                 let opts = ListOptions {
                     label_selector: args.selector.clone(),
                     field_selector: args.field_selector.clone(),
-                    chunk_size: normalized_chunk_size(args.chunk_size),
+                    chunk_size: effective_chunk_size(args),
                     accept: Some(MIME_JSON.to_owned()),
                     ..ListOptions::default()
                 };
-                docs = client
-                    .list_all_pages(&gvr, namespace.as_deref(), &opts)
+                let listed = client
+                    .list_all_pages_with_meta(&gvr, namespace.as_deref(), &opts)
                     .await?;
+                docs = listed.items;
+                watch_rv = listed.resource_version;
+                if watching {
+                    prepare_watch_output_format(&mut request_output.format)?;
+                }
                 inject_item_metadata_if_needed(
                     &mut docs,
                     &resource.api_version(),
                     &resource.kind,
                     &request_output.format,
                 )?;
-                if request_output.is_table() && docs.is_empty() {
-                    if !args.ignore_not_found {
+                strip_managed_fields_if_needed(
+                    &mut docs,
+                    args.keep_managed_fields(),
+                    &request_output.format,
+                )?;
+                if args.output_watch_events {
+                    render_initial_watch_events(
+                        &mut docs,
+                        table.as_ref(),
+                        &name_resource,
+                        show_namespace,
+                        &request_output,
+                        &mut emitted_any,
+                        &mut table_state,
+                        out,
+                    )?;
+                } else if request_output.is_table() && docs.is_empty() {
+                    if !args.ignore_not_found && !args.watch {
                         emit_no_resources_found(namespace.as_deref());
                     }
+                } else if args.watch && request_output.is_custom_columns() && docs.is_empty() {
+                    // Upstream `kubectl get --watch -o custom-columns*` iterates extracted list
+                    // items, so an empty initial list emits nothing until the first watch event.
                 } else {
+                    if request_output.is_table() {
+                        table_state.record_initial_non_table(!docs.is_empty());
+                    }
                     render_output_list(
                         &docs,
                         table.as_ref(),
@@ -899,35 +1408,92 @@ pub async fn run_get(
                         &request_output,
                         out,
                     )?;
+                    if !docs.is_empty() {
+                        emitted_any = true;
+                    }
                 }
             }
         } else {
             let table_request =
                 request_output.is_table() && args.subresource.is_none() && args.server_print;
             let mut fetched = Fetched::new(resource.clone());
+            let mut found_any = false;
             for target in &request.targets {
-                fetched
+                found_any |= fetched
                     .fetch_object(client, args, target, table_request)
                     .await?;
             }
-            render_output_list(
-                &fetched.docs,
-                fetched.table.as_ref(),
-                &name_resource,
-                show_namespace,
-                false,
-                &request_output,
-                out,
-            )?;
+            if !found_any {
+                continue;
+            }
+            initial_watched = fetched.last_watch_object.take();
+            if watching {
+                // Upstream `kubectl` starts named watches from resourceVersion=0 (~now) rather than
+                // the single object's resourceVersion, which may have fallen outside the watch window.
+                watch_rv = Some("0".to_owned());
+            }
+            if args.watch_only {
+                if request_output.is_table() {
+                    if let Some(table_ref) = fetched.table.as_ref() {
+                        table_state.record_suppressed_table(table_ref);
+                    }
+                }
+            } else {
+                if watching {
+                    prepare_watch_output_format(&mut request_output.format)?;
+                }
+                strip_managed_fields_if_needed(
+                    &mut fetched.docs,
+                    args.keep_managed_fields(),
+                    &request_output.format,
+                )?;
+                if args.output_watch_events {
+                    render_initial_watch_events(
+                        &mut fetched.docs,
+                        fetched.table.as_ref(),
+                        &name_resource,
+                        show_namespace,
+                        &request_output,
+                        &mut emitted_any,
+                        &mut table_state,
+                        out,
+                    )?;
+                } else {
+                    if request_output.is_table() {
+                        if let Some(table_ref) = fetched.table.as_ref() {
+                            table_state.record_initial_table(table_ref);
+                        } else {
+                            table_state.record_initial_non_table(!fetched.docs.is_empty());
+                        }
+                    }
+                    render_output_list(
+                        &fetched.docs,
+                        fetched.table.as_ref(),
+                        &name_resource,
+                        show_namespace,
+                        false,
+                        &request_output,
+                        out,
+                    )?;
+                    if !fetched.docs.is_empty() {
+                        emitted_any = true;
+                    }
+                }
+            }
         }
-        if args.watch {
+        if watching {
             watch_resource(
                 client,
                 resource,
                 &gvr,
                 namespace.as_deref(),
+                request.targets.first(),
+                watch_rv.as_deref(),
+                initial_watched,
                 args,
-                &request_output,
+                &mut request_output,
+                emitted_any,
+                table_state,
                 ctx.request_timeout_secs(),
                 ctx.verbosity(),
                 out,
@@ -1005,9 +1571,7 @@ async fn run_get_from_sources(
         }
     }
     let mut output = args.output.clone();
-    if args.sort_by.is_some() {
-        output.sort_by = args.sort_by.clone();
-    }
+    output.sort_by = effective_sort_by(args).map(str::to_owned);
     if !args.watch && !args.watch_only {
         return get_and_print(ctx, client, args, groups, source_errors, &output, out).await;
     }
@@ -1017,30 +1581,83 @@ async fn run_get_from_sources(
         let Some(target) = group.targets.first() else {
             continue;
         };
-        if !args.watch_only {
-            let table_request =
-                output.is_table() && args.subresource.is_none() && args.server_print;
-            let mut fetched = Fetched::new(group.resource.clone());
-            fetched
-                .fetch_object(client, args, target, table_request)
-                .await?;
-            render_output_list(
-                &fetched.docs,
-                fetched.table.as_ref(),
-                &qualified_singular_name(&group.resource),
-                args.all_namespaces && group.resource.is_namespaced(),
-                false,
-                &output,
-                out,
+        let name_resource = qualified_singular_name(&group.resource);
+        let mut group_output = output.clone();
+        if group_output.show_kind && group_output.kind_prefix.is_none() {
+            group_output.kind_prefix = Some(name_resource.clone());
+        }
+        let mut emitted_any = false;
+        let mut table_state = TableStreamState::default();
+        let show_namespace = args.all_namespaces && group.resource.is_namespaced();
+        let table_request =
+            group_output.is_table() && args.subresource.is_none() && args.server_print;
+        let mut fetched = Fetched::new(group.resource.clone());
+        let found = fetched
+            .fetch_object(client, args, target, table_request)
+            .await?;
+        if !found {
+            continue;
+        }
+        let initial_watched = fetched.last_watch_object.take();
+        let watch_rv = Some("0");
+        if args.watch_only {
+            if group_output.is_table() {
+                if let Some(table_ref) = fetched.table.as_ref() {
+                    table_state.record_suppressed_table(table_ref);
+                }
+            }
+        } else {
+            prepare_watch_output_format(&mut group_output.format)?;
+            strip_managed_fields_if_needed(
+                &mut fetched.docs,
+                args.keep_managed_fields(),
+                &group_output.format,
             )?;
+            if args.output_watch_events {
+                render_initial_watch_events(
+                    &mut fetched.docs,
+                    fetched.table.as_ref(),
+                    &name_resource,
+                    show_namespace,
+                    &group_output,
+                    &mut emitted_any,
+                    &mut table_state,
+                    out,
+                )?;
+            } else {
+                if group_output.is_table() {
+                    if let Some(table_ref) = fetched.table.as_ref() {
+                        table_state.record_initial_table(table_ref);
+                    } else {
+                        table_state.record_initial_non_table(!fetched.docs.is_empty());
+                    }
+                }
+                render_output_list(
+                    &fetched.docs,
+                    fetched.table.as_ref(),
+                    &name_resource,
+                    show_namespace,
+                    false,
+                    &group_output,
+                    out,
+                )?;
+                if !fetched.docs.is_empty() {
+                    emitted_any = true;
+                }
+            }
         }
         watch_resource(
             client,
             &group.resource,
             &gvr,
             target.namespace.as_deref(),
+            Some(target),
+            watch_rv,
+            initial_watched,
             args,
-            &output,
+            &mut group_output,
+            emitted_any,
+            table_state,
             ctx.request_timeout_secs(),
             ctx.verbosity(),
             out,
@@ -1060,38 +1677,45 @@ async fn try_render_table_fast(
     output: &OutputOptions,
     table: &mut Option<Table>,
     docs: &mut Vec<DynDoc>,
+    table_state: &mut TableStreamState,
     out: &mut impl std::io::Write,
-) -> Result<bool, CmdError> {
+) -> Result<(bool, Option<String>), CmdError> {
     let first_opts = ListOptions {
         label_selector: args.selector.clone(),
         field_selector: args.field_selector.clone(),
-        chunk_size: normalized_chunk_size(args.chunk_size),
-        include_object: args.sort_by.as_ref().map(|_| "Object".to_owned()),
+        chunk_size: effective_chunk_size(args),
+        include_object: effective_sort_by(args).map(|_| "Object".to_owned()),
         as_table: true,
         ..ListOptions::default()
     };
     let response = client.list(gvr, namespace, &first_opts).await?;
     let doc = response.json_doc()?;
+    let mut rv = PageResourceVersion::default();
+    rv.observe(list_resource_version(&doc));
     let next = list_continue_token(&doc);
-    if kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
+    if is_table_doc(&doc) {
         if next.is_none() {
             let rows_empty = doc
                 .get_field(doc.root(), "rows")
                 .and_then(|id| doc.array(id))
                 .is_none_or(<[_]>::is_empty);
             if rows_empty {
-                if !args.ignore_not_found {
+                if args.watch {
+                    table_state.record_table_doc(&doc, false);
+                } else if !args.ignore_not_found {
                     emit_no_resources_found(namespace);
                 }
-                return Ok(true);
+                return Ok((true, rv.into_option()));
             }
+            let wide = matches!(output.format, OutputFormat::Wide);
             let table_opts = TableFormatOptions {
-                wide: matches!(output.format, OutputFormat::Wide),
+                wide,
                 no_headers: output.no_headers,
                 show_labels: output.show_labels,
                 show_kind: output.show_kind,
                 all_namespaces: show_namespace,
                 kind_prefix: output.kind_prefix.as_deref(),
+                label_columns: (!output.label_columns.is_empty()).then_some(&output.label_columns),
             };
             let mut scratch = TableScratch::new();
             let mut buffer = ScratchBuf::new();
@@ -1099,17 +1723,20 @@ async fn try_render_table_fast(
             out.write_all(buffer.as_slice()).map_err(|error| {
                 err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
             })?;
-            return Ok(true);
+            if args.watch {
+                table_state.record_table_doc(&doc, true);
+            }
+            return Ok((true, rv.into_option()));
         }
         *table = Some(Table::from_doc(&doc)?);
-        fetch_table_pages_from(client, gvr, namespace, args, next, table, docs).await?;
-        return Ok(false);
+        fetch_table_pages_from(client, gvr, namespace, args, next, table, docs, &mut rv).await?;
+        return Ok((false, rv.into_option()));
     }
     docs.extend(split_list_items(&doc)?);
     if next.is_some() {
-        fetch_table_pages_from(client, gvr, namespace, args, next, table, docs).await?;
+        fetch_table_pages_from(client, gvr, namespace, args, next, table, docs, &mut rv).await?;
     }
-    Ok(false)
+    Ok((false, rv.into_option()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1123,7 +1750,7 @@ async fn try_render_jsonpath_fast(
     format: &OutputFormat,
     docs: &mut Vec<DynDoc>,
     out: &mut impl std::io::Write,
-) -> Result<bool, CmdError> {
+) -> Result<(bool, Option<String>), CmdError> {
     let fallback_api_version = resource.api_version();
     let fallback = (
         Some(fallback_api_version.as_str()),
@@ -1132,54 +1759,57 @@ async fn try_render_jsonpath_fast(
     let first_opts = ListOptions {
         label_selector: args.selector.clone(),
         field_selector: args.field_selector.clone(),
-        chunk_size: normalized_chunk_size(args.chunk_size),
+        chunk_size: effective_chunk_size(args),
         accept: Some(MIME_JSON.to_owned()),
         ..ListOptions::default()
     };
     let response = client.list(gvr, namespace, &first_opts).await?;
     let raw_doc = response.json_doc()?;
+    let mut rv = PageResourceVersion::default();
+    rv.observe(list_resource_version(&raw_doc));
     let next = list_continue_token(&raw_doc);
     let normalized = normalize_list_doc(&raw_doc, format, fallback.0, fallback.1)?;
     let doc = normalized.as_ref().unwrap_or(&raw_doc);
-    if next.is_none() {
+    // A typed server list carries its own kind and resourceVersion. Only
+    // item-only expressions can bypass kubectl's generic List envelope.
+    if next.is_none() && expr.starts_with("{.items[") && !expr[1..].contains('{') {
         let compiled = compile_jsonpath(expr)?;
         let mut scratch = QueryScratch::new();
         let mut buffer = ScratchBuf::new();
-        compiled.eval(doc, &mut scratch, &mut buffer)?;
-        if !args.output.allow_missing_template_keys && buffer.as_slice().is_empty() {
-            let trimmed = expr.trim();
-            let trimmed = trimmed.strip_prefix('{').unwrap_or(trimmed);
-            let trimmed = trimmed.strip_suffix('}').unwrap_or(trimmed);
-            let key = trimmed.rsplit('.').next().unwrap_or(trimmed);
-            return Err(err_cold(CmdErrorKind::Plain, format!("{key} is not found")));
-        }
+        compiled.eval_with_missing_keys(
+            doc,
+            &mut scratch,
+            &mut buffer,
+            args.output.allow_missing_template_keys,
+        )?;
         out.write_all(buffer.as_slice()).map_err(|error| {
             err_cold(CmdErrorKind::Io, format!("failed to write output: {error}"))
         })?;
-        return Ok(true);
+        return Ok((true, rv.into_option()));
     }
     docs.extend(split_list_items(doc)?);
     let mut continue_token = next;
     for _page in 1..10_000usize {
         let Some(token) = continue_token.take() else {
-            return Ok(false);
+            return Ok((false, rv.into_option()));
         };
         let opts = ListOptions {
             label_selector: args.selector.clone(),
             field_selector: args.field_selector.clone(),
-            chunk_size: normalized_chunk_size(args.chunk_size),
+            chunk_size: effective_chunk_size(args),
             continue_token: Some(token),
             accept: Some(MIME_JSON.to_owned()),
             ..ListOptions::default()
         };
         let page = client.list(gvr, namespace, &opts).await?;
         let page_doc = page.json_doc()?;
+        rv.observe(list_resource_version(&page_doc));
         let page_normalized = normalize_list_doc(&page_doc, format, fallback.0, fallback.1)?;
         let page_doc = page_normalized.as_ref().unwrap_or(&page_doc);
         docs.extend(split_list_items(page_doc)?);
         continue_token = list_continue_token(page_doc);
         if continue_token.is_none() {
-            return Ok(false);
+            return Ok((false, rv.into_option()));
         }
     }
     Err(err_cold(
@@ -1195,10 +1825,13 @@ async fn fetch_table_list(
     args: &GetArgs,
     table: &mut Option<Table>,
     docs: &mut Vec<DynDoc>,
-) -> Result<(), CmdError> {
-    fetch_table_pages_from(client, gvr, namespace, args, None, table, docs).await
+) -> Result<Option<String>, CmdError> {
+    let mut rv = PageResourceVersion::default();
+    fetch_table_pages_from(client, gvr, namespace, args, None, table, docs, &mut rv).await?;
+    Ok(rv.into_option())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_table_pages_from(
     client: &KubeClient,
     gvr: &Gvr,
@@ -1207,25 +1840,35 @@ async fn fetch_table_pages_from(
     initial_continue: Option<String>,
     table: &mut Option<Table>,
     docs: &mut Vec<DynDoc>,
+    rv: &mut PageResourceVersion,
 ) -> Result<(), CmdError> {
     let mut continue_token = initial_continue;
     for _page in 0..10_000usize {
         let opts = ListOptions {
             label_selector: args.selector.clone(),
             field_selector: args.field_selector.clone(),
-            chunk_size: normalized_chunk_size(args.chunk_size),
+            chunk_size: effective_chunk_size(args),
             continue_token: continue_token.clone(),
-            include_object: args.sort_by.as_ref().map(|_| "Object".to_owned()),
+            include_object: effective_sort_by(args).map(|_| "Object".to_owned()),
             as_table: true,
             ..ListOptions::default()
         };
         let response = client.list(gvr, namespace, &opts).await?;
         let doc = response.json_doc()?;
-        if kctl_dyndoc_root_str(&doc, "kind") == Some("Table") {
+        rv.observe(list_resource_version(&doc));
+        if is_table_doc(&doc) {
             let decoded = Table::from_doc(&doc)?;
             continue_token.clone_from(&decoded.continue_token);
             match table {
-                Some(existing) => existing.rows.extend(decoded.rows),
+                Some(existing) => {
+                    if existing.column_definitions.is_empty()
+                        && !decoded.column_definitions.is_empty()
+                    {
+                        existing.column_definitions = decoded.column_definitions;
+                    }
+                    existing.continue_token = decoded.continue_token;
+                    existing.rows.extend(decoded.rows);
+                }
                 None => *table = Some(decoded),
             }
         } else {
@@ -1246,16 +1889,29 @@ async fn fetch_table_pages_from(
 
 fn list_continue_token(doc: &DynDoc) -> Option<String> {
     let root = doc.root();
-    let metadata = doc.get_field(root, "metadata")?;
-    let token = doc.get_field(metadata, "continue")?;
-    doc.as_str(token)
+    doc.get_field(root, "metadata")
+        .and_then(|metadata| doc.get_field(metadata, "continue"))
+        .or_else(|| doc.get_field(root, "continue"))
+        .and_then(|token| doc.as_str(token))
         .filter(|value| !value.is_empty())
         .map(str::to_owned)
 }
 
-fn kctl_dyndoc_root_str<'a>(doc: &'a DynDoc, key: &str) -> Option<&'a str> {
+fn metadata_str<'a>(doc: &'a DynDoc, node: NodeId, key: &str) -> Option<&'a str> {
+    doc.get_field(node, "metadata")
+        .and_then(|metadata| doc.get_field(metadata, key))
+        .and_then(|value| doc.as_str(value))
+        .filter(|value| !value.is_empty())
+}
+
+fn list_resource_version(doc: &DynDoc) -> Option<&str> {
     let root = doc.root();
-    doc.get_field(root, key).and_then(|id| doc.as_str(id))
+    metadata_str(doc, root, "resourceVersion")
+        .or_else(|| {
+            doc.get_field(root, "resourceVersion")
+                .and_then(|value| doc.as_str(value))
+        })
+        .filter(|value| !value.is_empty())
 }
 
 #[allow(clippy::print_stderr)]
@@ -1266,25 +1922,112 @@ fn report_watch_timeout(verbosity: u8) {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn render_initial_watch_events(
+    docs: &mut Vec<DynDoc>,
+    table: Option<&Table>,
+    name_resource: &str,
+    show_namespace: bool,
+    output: &OutputOptions,
+    emitted_any: &mut bool,
+    table_state: &mut TableStreamState,
+    out: &mut impl std::io::Write,
+) -> Result<(), CmdError> {
+    if output.is_table() {
+        if let Some(table) = table {
+            let empty = DynDoc::new_null();
+            return render_watch_event(
+                WatchEventType::Added,
+                &empty,
+                Some(table),
+                name_resource,
+                show_namespace,
+                output,
+                emitted_any,
+                table_state,
+                out,
+            );
+        }
+    }
+    if docs.len() > 1 {
+        if let Some(expr) = output.sort_by.as_deref() {
+            sort_docs_in_place(docs, expr)?;
+        }
+    }
+    for doc in docs.iter() {
+        render_watch_event(
+            WatchEventType::Added,
+            doc,
+            None,
+            name_resource,
+            show_namespace,
+            output,
+            emitted_any,
+            table_state,
+            out,
+        )?;
+    }
+    Ok(())
+}
+
+fn build_watch_options(
+    target: Option<&Target>,
+    resource_version: Option<&str>,
+    args: &GetArgs,
+    output: &OutputOptions,
+) -> WatchOptions {
+    let request_table = output.is_table() && args.subresource.is_none() && args.server_print;
+    let mut extra_query = Vec::new();
+    if request_table && effective_sort_by(args).is_some() {
+        extra_query.push(("includeObject".to_owned(), "Object".to_owned()));
+    }
+    WatchOptions {
+        resource_version: resource_version
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned),
+        label_selector: args.selector.clone(),
+        // WatchSingle uses a collection watch restricted to the requested name.
+        field_selector: target.map_or_else(
+            || args.field_selector.clone(),
+            |target| {
+                let mut selector = String::from("metadata.name=");
+                for ch in target.name.chars() {
+                    if matches!(ch, '\\' | ',' | '=') {
+                        selector.push('\\');
+                    }
+                    selector.push(ch);
+                }
+                Some(selector)
+            },
+        ),
+        allow_watch_bookmarks: true,
+        as_table: request_table,
+        extra_query,
+        ..WatchOptions::default()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn watch_resource(
     client: &KubeClient,
     resource: &ApiResource,
     gvr: &Gvr,
     namespace: Option<&str>,
+    target: Option<&Target>,
+    resource_version: Option<&str>,
+    mut pending_initial_added: Option<InitialWatchedObject>,
     args: &GetArgs,
-    output: &OutputOptions,
+    output: &mut OutputOptions,
+    mut emitted_any: bool,
+    mut table_state: TableStreamState,
     request_timeout_secs: Option<u64>,
     verbosity: u8,
     out: &mut impl std::io::Write,
 ) -> Result<(), CmdError> {
+    prepare_watch_output_format(&mut output.format)?;
+    let output: &OutputOptions = output;
     let name_resource = qualified_singular_name(resource);
     let show_namespace = args.all_namespaces && resource.is_namespaced();
-    let opts = WatchOptions {
-        label_selector: args.selector.clone(),
-        field_selector: args.field_selector.clone(),
-        allow_watch_bookmarks: true,
-        ..WatchOptions::default()
-    };
+    let opts = build_watch_options(target, resource_version, args, output);
     let deadline = request_timeout_secs
         .filter(|seconds| *seconds > 0)
         .map(|seconds| tokio::time::Instant::now() + std::time::Duration::from_secs(seconds));
@@ -1336,12 +2079,46 @@ async fn watch_resource(
                 },
             ));
         }
-        let doc = event.json_doc()?;
-        if output.is_table() && event.event_type == WatchEventType::Deleted {
-            let kind = singular_name(resource);
-            let name = doc_name(&doc).unwrap_or("");
-            let line = format!("{kind}/{name} deleted");
-            write_status_line(out, &line)?;
+        let mut doc = event.json_doc()?;
+        let event_is_table = is_table_doc(&doc);
+        if event_is_table {
+            table_state.observe_columns_if_empty(&doc);
+        }
+        if let Some(initial) = pending_initial_added.take() {
+            if event.event_type == WatchEventType::Added
+                && initial.matches_watch_event(&doc, event_is_table)
+            {
+                continue;
+            }
+        }
+        if !args.keep_managed_fields() && omits_managed_fields_by_default(&output.format) {
+            if let Some(stripped) = strip_managed_fields_doc(&doc)? {
+                doc = stripped;
+            }
+        }
+        if args.output_watch_events {
+            render_watch_event(
+                event.event_type,
+                &doc,
+                None,
+                &name_resource,
+                show_namespace,
+                output,
+                &mut emitted_any,
+                &mut table_state,
+                out,
+            )?;
+        } else if output.is_table() {
+            render_watch_table_object(&doc, show_namespace, output, &mut table_state, out)?;
+        } else if output.is_custom_columns() {
+            render_watch_custom_columns_object(
+                &doc,
+                &name_resource,
+                show_namespace,
+                output,
+                &mut emitted_any,
+                out,
+            )?;
         } else {
             render_output_list(
                 std::slice::from_ref(&doc),

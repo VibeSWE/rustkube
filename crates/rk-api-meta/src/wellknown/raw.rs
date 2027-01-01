@@ -436,6 +436,36 @@ pub struct Any {
 
 const _: () = assert!(core::mem::size_of::<Any>() <= 24);
 
+// Typed Table cells already have a known JSON kind. Encode the scalar
+// directly, using the same HTML-safe writer as the canonical JSON path.
+impl From<&str> for Any {
+    fn from(value: &str) -> Self {
+        Self {
+            json: json::string_cell(value),
+        }
+    }
+}
+
+impl From<i64> for Any {
+    fn from(value: i64) -> Self {
+        Self {
+            json: value.to_string().into_bytes(),
+        }
+    }
+}
+
+impl From<bool> for Any {
+    fn from(value: bool) -> Self {
+        Self {
+            json: if value {
+                b"true".to_vec()
+            } else {
+                b"false".to_vec()
+            },
+        }
+    }
+}
+
 impl Any {
     /// Canonicalises one JSON value.
     pub fn from_json(raw: &[u8]) -> Result<Self, Error> {
@@ -641,6 +671,36 @@ mod tests {
         let mut none = Vec::new();
         RawExtension::default().write_proto(&mut none);
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn typed_cells_match_canonical_json() {
+        for value in [
+            "",
+            "null",
+            "123",
+            "雪🦀",
+            "\0\r\n\t\"\\",
+            "<>&\u{2028}\u{2029}",
+        ] {
+            let mut encoded = Vec::new();
+            json::write_str(value, &mut encoded);
+            let cell = Any::from(value);
+            assert_eq!(cell, Any::from_json(&encoded).unwrap());
+            assert_eq!(cell.capacity(), encoded.len());
+        }
+        for value in [i64::MIN, -1, 0, 1, 9_007_199_254_740_993, i64::MAX] {
+            assert_eq!(
+                Any::from(value),
+                Any::from_json(value.to_string().as_bytes()).unwrap()
+            );
+        }
+        for value in [false, true] {
+            assert_eq!(
+                Any::from(value),
+                Any::from_json(value.to_string().as_bytes()).unwrap()
+            );
+        }
     }
 
     #[test]

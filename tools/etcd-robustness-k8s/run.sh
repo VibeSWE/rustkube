@@ -312,8 +312,15 @@ if (( real_disk == 0 )) && [[ "${RK_ETCD_SHIM_ALLOW_VOLATILE:-0}" == "1" ]]; the
     allow_volatile_flag="-rk-allow-volatile=true"
 fi
 
+# Budget for serial disk-backed runs as well as the usual parallel suite.
+# Keep the 15-minute minimum for small suites and the per-run deadlines in Go.
+waves=$(( (expected_runs + parallel - 1) / parallel ))
+suite_seconds=$(( waves * 30 ))
+if (( suite_seconds < 900 )); then
+    suite_seconds=900
+fi
 test_args=(
-    test -v -count=1 -timeout=15m
+    test -v -count=1 -timeout="${suite_seconds}s"
     -parallel="${parallel}"
     -run '^TestRustKubeRobustnessK8s$'
     ./robustness

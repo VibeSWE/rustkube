@@ -112,7 +112,9 @@ AGENT_BINS = ("rustkube", "rustkube-anchor", "rustkube-rt", "rustkube-launch")
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 PROC = Path("/proc")
 DEFAULT_REMOTE_BASE = "/var/lib/rk-two-node"
-DEFAULT_IMAGE = "docker.io/library/alpine:3.21"
+# All bootstrap pods share this image. Pin the multi-platform Alpine 3.21
+# index on the public mirror so cold starts don't depend on Docker Hub auth.
+DEFAULT_IMAGE = "mirror.gcr.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
 
 DEFAULT_API_PORT = 16443
 DEFAULT_METRICS_PORT = 16260
@@ -282,8 +284,8 @@ class Plan:
     k3s_cidrs: list[str] = field(default_factory=lambda: list(K3S_DEFAULT_CIDRS))
     k3s_node_port_range: str = K3S_DEFAULT_NODE_PORT_RANGE
     agent_proxy: bool = True
-    # Keep the server's built-in local.csi.rustkube.io driver (default off: `--no-local-csi`, so a
-    # server node that also hosts K3s never touches its local-path storage). Only for venues without
+    # Keep every node's built-in local.csi.rustkube.io driver (default off: `--no-local-csi`, so a
+    # node that also hosts K3s never touches its local-path storage). Only for venues without
     # K3s (the nspawn storage e2e venue).
     local_csi: bool = False
     # Pass `--allow-insecure-apiservice-tls` so aggregated APIServices setting
@@ -307,9 +309,10 @@ class Plan:
     # Workers answer to `systemctl <verb> kubelet` as an installed node does (KUBELET_ALIAS, restarted
     # when killed, `/healthz` on 10248), for the upstream specs that stop a node's kubelet over SSH.
     kubelet_service: bool = False
-    # Both kubelets serve node log queries, and node A gets a kubelet.service whose journal holds the
-    # node agent's lines of the server log, which the upstream NodeLogQuery specs read back over SSH.
+    # NodeLogQuery picks the first Linux node in list order. Both nodes need a real
+    # kubelet.service journal, since a systemd alias does not change _SYSTEMD_UNIT.
     node_log_query: bool = False
+    dual_stack: bool = False
 
     # ---- roles -----------------------------------------------------------
     def roles(self) -> tuple[str, ...]:
@@ -329,6 +332,12 @@ class Plan:
     # ---- names -----------------------------------------------------------
     def node_name(self, role: str) -> str:
         return f"{PREFIX}-{self.run_id}-{'cp' if role == 'server' else 'wk' + role.removeprefix('agent')}"
+
+    def journal_hosts(self) -> str:
+        """NodeExec sends node names to the SSH bastion, not the machine names."""
+        expect(self.node_log_query and re.fullmatch("[a-z0-9]{8}", self.run_id), "invalid journal run")
+        return "".join(f"{ipaddress.IPv4Address(self.ip(r))} {self.node_name(r)} # rk-journal-{self.run_id}\n"
+                       for r in self.roles())
 
     def unit(self, role: str, comp: str) -> str:
         return f"{PREFIX}-{self.run_id}-{role}-{comp}.service"
@@ -351,14 +360,36 @@ class Plan:
         iptables nat rules carry it, so teardown can find exactly them)."""
         return f"{CNI_NETWORK}-{self.run_id}" if self.cni_profile == "conformance" else CNI_NETWORK
 
+    def ipv6_address(self, role: str) -> str:
+        return f"fd77:1::{self.roles().index(role) + 1}"
+
+    def ipv6_service_route_ok(self, role: str, routes: list) -> bool:
+        return any(r.get("dev") == self.iface and r.get("prefsrc") == self.ipv6_address(role)
+                   for r in routes)
+
+    def ipv6_args(self, role: str) -> list[str]:
+        if not self.dual_stack:
+            return []
+        index = self.roles().index(role) + 1
+        return ["--ipv6-node-network", f"{self.ipv6_address(role)},fd77:2:0:{index}::/64"]
+
     def conflist(self, role: str) -> dict:
-        return cni_conflist(
+        config = cni_conflist(
             self.pod_cidr(role),
             self.paths(role)["cni_ipam_dir"],
             profile=self.cni_profile,
             cluster_cidr=self.cluster_cidr,
             network=self.cni_network(),
         )
+
+        if self.dual_stack:
+            # Keep cross-node source addresses intact under ptp ipMasq.
+            index = self.roles().index(role) + 1
+            ipam = config["plugins"][0]["ipam"]
+            ipam["ranges"].append([{"subnet": "fd77:2::/56", "gateway": f"fd77:2:0:{index}::1",
+                                    "rangeStart": f"fd77:2:0:{index}::2", "rangeEnd": f"fd77:2:0:{index}::ffff"}])
+            ipam["routes"].append({"dst": "::/0"})
+        return config
 
     # ---- paths -----------------------------------------------------------
     def workdir(self, role: str) -> str:
@@ -508,6 +539,8 @@ def check_base_path(base: str) -> list[str]:
 def plan_violations(p: Plan) -> list[str]:
     """Every offline isolation invariant the plan breaks (empty = OK)."""
     v: list[str] = []
+    if p.dual_stack and (p.cni_profile != "conformance" or p.extra_agents or p.iface != "host0"):
+        v.append("--dual-stack requires two isolated conformance nodes on host0")
     if p.cni_profile not in CNI_PROFILES:
         v.append(f"unknown --cni-profile {p.cni_profile!r} (one of {', '.join(CNI_PROFILES)})")
     if not RUN_ID_RE.match(p.run_id):
@@ -685,7 +718,7 @@ def cni_conflist(
     return {"cniVersion": "1.0.0", "name": network, "plugins": plugins}
 
 
-def cni_nat_cleanup(iptables_nat_rules: str, network: str) -> tuple[list[list[str]], list[str]]:
+def cni_nat_cleanup(iptables_nat_rules: str, network: str, tool: str = "iptables") -> tuple[list[list[str]], list[str]]:
     """From `iptables -t nat -S` text: the `-D` argvs for every rule tagged
     with CNI network `network` (ptp ipMasq / portmap comments carry
     `name: "<network>"`), and the CNI-* chains those rules jump to or live in
@@ -702,7 +735,7 @@ def cni_nat_cleanup(iptables_nat_rules: str, network: str) -> tuple[list[list[st
             continue
         if not any(tag in t for t in tok):
             continue
-        dels.append(["iptables", "-t", "nat", "-D", *tok[1:]])
+        dels.append([tool, "-t", "nat", "-D", *tok[1:]])
         for i, t in enumerate(tok):
             if t in ("-j", "-g") and i + 1 < len(tok) and tok[i + 1].startswith("CNI-") and not tok[i + 1].startswith("CNI-HOSTPORT-"):
                 chains.append(tok[i + 1])
@@ -772,7 +805,7 @@ def server_argv(p: Plan) -> list[str]:
         "--pod-cidr",
         p.server_pod_cidr,
         "--service-cidr",
-        p.service_cidr,
+        p.service_cidr + (",fd77:3::/112" if p.dual_stack else ""),
         "--cluster-dns",
         p.cluster_dns,
         "--service-node-port-range",
@@ -800,7 +833,7 @@ def server_argv(p: Plan) -> list[str]:
             argv += ["--lb-pool", p.lb_pool]
         if p.lb_mode == "l2" and p.iface:
             argv += ["--lb-interface", p.iface]
-    return argv
+    return argv + p.ipv6_args("server")
 
 
 def rt_argv(p: Plan, role: str = "agent") -> list[str]:
@@ -862,6 +895,9 @@ def agent_argv(p: Plan, role: str = "agent") -> list[str]:
         paths["cni_conf_dir"],
         "--cni-bin-dir",
         p.agent_cni_bin_dir,
+        # Without the server-side CSI role, a worker provisioner would keep
+        # retrying forbidden PV, PVC and StorageClass watches.
+        *([] if p.local_csi else ["--no-local-csi"]),
         "--enable-proxy" if p.agent_proxy else "--disable-proxy",
         # Same cluster DNS as node A's kubelet: without it node B's ClusterFirst
         # pods fall back to the host's resolvers and cannot resolve Services.
@@ -876,7 +912,7 @@ def agent_argv(p: Plan, role: str = "agent") -> list[str]:
         argv += ["--healthz-port", str(KUBELET_HEALTHZ_PORT)]
     if p.node_log_query:
         argv.append("--enable-system-log-query")
-    return argv
+    return argv + p.ipv6_args(role)
 
 
 def systemd_run_argv(
@@ -1309,6 +1345,12 @@ def node_preflight(plan: Plan, role: str) -> dict:
     tools = ["ip", "nft", "systemd-run", "systemctl"] + ([plan.kubectl] if role == "server" else [])
     if plan.cni_profile == "conformance":
         tools.append("iptables")  # ptp ipMasq / portmap backend, and the cni-nat teardown sweep
+    if plan.dual_stack:
+        tools.append("ip6tables")
+        if not plan.ipv6_service_route_ok(role, sh_json(["ip", "-j", "-6", "route", "get", "fd77:3::1"])):
+            viol.append(f"IPv6 Service range fd77:3::/112 needs a route via {plan.iface} from {plan.ipv6_address(role)}")
+        if _read(PROC / "sys/net/ipv6/conf/all/forwarding").strip() != "1":
+            viol.append("dual-stack needs IPv6 forwarding")
     for t in tools:
         if not (shutil.which(t) or (os.path.isabs(t) and os.access(t, os.X_OK))):
             viol.append(f"missing tool {t}")
@@ -1454,6 +1496,7 @@ def _start_unit(
     env: dict[str, str] | None = None,
     argv0: str | None = None,
     alias: str | None = None,
+    restart: bool = False,
 ) -> None:
     """Start `unit`: a transient systemd-run unit (KillMode=control-group), except a server whose
     stop detaches its managed runtime (server_kill_mode == process), a unit needing a custom
@@ -1467,7 +1510,7 @@ def _start_unit(
         tmp = path + ".tmp"
         if os.path.lexists(tmp):
             os.unlink(tmp)
-        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0, restart=alias is not None), 0o644)
+        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill, argv0=argv0, restart=restart or alias is not None), 0o644)
         os.replace(tmp, path)
         if alias is not None:
             link = os.path.join(UNIT_FILE_DIR, alias)
@@ -1483,25 +1526,24 @@ def _start_unit(
 
 
 def _kubelet_journal_head(run_id: str) -> str:
-    """First lines of node A's kubelet.service, which also mark it as this run's."""
+    """First lines of kubelet.service, which also mark it as this run's."""
     return f"[Unit]\nDescription=kubelet log of rk two-node {run_id}\n"
 
 
 def kubelet_journal_unit(run_id: str, log_path: str) -> str:
-    """Node A's kubelet.service: the server process is the kubelet there and logs to a file, so this
-    copies the node agent's lines of that file (not the control plane's) to the journal."""
+    """Copy the node agent's lines from the run's log into kubelet.service."""
     expect(re.fullmatch(r"[A-Za-z0-9_./-]+", log_path) is not None, f"refusing log path {log_path!r}")
     return (
         _kubelet_journal_head(run_id) + "\n[Service]\nType=simple\nSyslogIdentifier=kubelet\n"
-        f"ExecStart=/bin/sh -c 'echo \"kubelet log from {log_path}\"; tail -n +1 -F {log_path}"
+        f"ExecStart=/bin/sh -c 'tail -n +1 -F {log_path}"
         " | grep --line-buffered -E \"kubelet|component=(agent|cni|csi|node-network) \"'\n"
     )
 
 
-def _start_kubelet_journal(plan: Plan) -> None:
+def _start_kubelet_journal(plan: Plan, role: str) -> None:
     path = os.path.join(UNIT_FILE_DIR, KUBELET_ALIAS)
     expect(not os.path.lexists(path), f"{path} already exists")
-    write_private(path, kubelet_journal_unit(plan.run_id, plan.paths("server")["log"]), 0o644)
+    write_private(path, kubelet_journal_unit(plan.run_id, plan.paths(role)["log"]), 0o644)
     for argv in (["systemctl", "daemon-reload"], ["systemctl", "start", KUBELET_ALIAS]):
         rc, out, err = sh(argv, timeout=60)
         expect(rc == 0, f"{' '.join(argv)} failed: {(out + err).strip()[-400:]}")
@@ -1598,7 +1640,7 @@ def node_up_server(plan: Plan, token: str) -> dict:
         expect(time.monotonic() < deadline, f"server not ready in 180s: {_tail(paths['log'])}")
         time.sleep(1)
     if plan.node_log_query:
-        _start_kubelet_journal(plan)
+        _start_kubelet_journal(plan, "server")
     ca = Path(paths["ca"]).read_bytes()
     return {"ca_b64": base64.b64encode(ca).decode("ascii"), "admin_kubeconfig": paths["admin_kubeconfig"]}
 
@@ -1621,6 +1663,12 @@ def node_up_agent(plan: Plan, role: str, token: str, ca_pem: bytes) -> dict:
     write_private(paths["ca"], ca_pem, 0o644)
     write_private(paths["bootstrap_kubeconfig"], bootstrap_kubeconfig(plan.server_url(), ca_pem, token, plan.node_name(role)))
     _mkdirs(paths["data"], paths["kubelet_root"], paths["volume_root"], paths["log_root"], paths["rt_dir"])
+    return start_agent_units(plan, role)
+
+
+def start_agent_units(plan: Plan, role: str) -> dict:
+    """Start the runtime and kubelet after initial setup or a lab guest reboot."""
+    paths = plan.paths(role)
     _start_unit(plan.unit(role, "rt"), rt_argv(plan, role), paths["rt_log"], paths["workdir"], f"rk two-node {plan.run_id} runtime")
     deadline = time.monotonic() + 60
     while not _rt_socket_ready(paths["rt_socket"]):
@@ -1643,8 +1691,13 @@ def node_up_agent(plan: Plan, role: str, token: str, ca_pem: bytes) -> dict:
         paths["workdir"],
         f"rk two-node {plan.run_id} agent",
         argv0=kubelet_argv0,
-        alias=KUBELET_ALIAS if plan.kubelet_service else None,
+        # Only the disruptive tier uses the alias to restart the agent. In the
+        # log-query tier the journal reader owns the canonical unit name.
+        alias=KUBELET_ALIAS if plan.kubelet_service and not plan.node_log_query else None,
+        restart=plan.kubelet_service,
     )
+    if plan.node_log_query:
+        _start_kubelet_journal(plan, role)
     time.sleep(2)
     _, active = unit_state(plan.unit(role, "agent"))
     expect(active in ("active", "activating"), f"agent unit {active}: {_tail(paths['log'])}")
@@ -1692,21 +1745,21 @@ def _remove_run_tables(state: dict, problems: list[str]) -> str:
     return "; ".join(done)
 
 
-def _sweep_cni_nat(network: str) -> str:
+def _sweep_cni_nat(network: str, tool: str = "iptables") -> str:
     """Remove this run's ptp-ipMasq / portmap nat rules (pods killed with the
     cgroup never ran CNI DEL) and their now-unreferenced CNI-* chains."""
-    rc, out, err = sh(["iptables", "-t", "nat", "-S"])
-    expect(rc == 0, f"iptables -t nat -S failed: {err.strip()[:200]}")
-    dels, chains = cni_nat_cleanup(out, network)
+    rc, out, err = sh([tool, "-t", "nat", "-S"])
+    expect(rc == 0, f"{tool} -t nat -S failed: {err.strip()[:200]}")
+    dels, chains = cni_nat_cleanup(out, network, tool)
     for argv in dels:
         rc, o2, e2 = sh(argv)
         expect(rc == 0, f"{' '.join(argv[:6])} failed: {(o2 + e2).strip()[:200]}")
     gone = 0
     for ch in chains:
-        rc, out, _ = sh(["iptables", "-t", "nat", "-S"])
+        rc, out, _ = sh([tool, "-t", "nat", "-S"])
         if rc == 0 and re.search(rf"-[jg] {re.escape(ch)}(\s|$)", out):
             continue  # still referenced by something that is not ours
-        if sh(["iptables", "-t", "nat", "-F", ch])[0] == 0 and sh(["iptables", "-t", "nat", "-X", ch])[0] == 0:
+        if sh([tool, "-t", "nat", "-F", ch])[0] == 0 and sh([tool, "-t", "nat", "-X", ch])[0] == 0:
             gone += 1
     return f"deleted {len(dels)} rules, {gone} chains" if dels else "clean"
 
@@ -1826,7 +1879,7 @@ def node_teardown(plan: Plan, role: str) -> dict:
         try:
             if step.startswith("stop:"):
                 results[step] = _stop_unit(plan.unit(role, step.split(":", 1)[1]))
-                if step == "stop:server":
+                if step in ("stop:server", "stop:agent"):
                     results[step] += _stop_kubelet_journal(plan.run_id)
             elif step == "kill-cgroup":
                 results[step] = _kill_cgroup(plan.cgroup(role), plan.run_id)
@@ -1835,6 +1888,8 @@ def node_teardown(plan: Plan, role: str) -> dict:
                     results[step] = "n/a (isolated profile)"
                 else:
                     results[step] = _sweep_cni_nat(plan.cni_network())
+                    if plan.dual_stack:
+                        results[step] += ", IPv6 " + _sweep_cni_nat(plan.cni_network(), "ip6tables")
             elif step == "nft-table":
                 results[step] = _remove_run_tables(state, problems)
             elif step == "route":
@@ -1875,9 +1930,10 @@ def node_teardown(plan: Plan, role: str) -> dict:
                     if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
                         left.append(f"route {cidr} remains")
                 if plan.cni_profile == "conformance":
-                    rc, out, _ = sh(["iptables", "-t", "nat", "-S"])
-                    if rc == 0 and cni_nat_cleanup(out, plan.cni_network())[0]:
-                        left.append(f"iptables nat rules of CNI network {plan.cni_network()} remain")
+                    for tool in (["iptables", "ip6tables"] if plan.dual_stack else ["iptables"]):
+                        rc, out, _ = sh([tool, "-t", "nat", "-S"])
+                        if rc == 0 and cni_nat_cleanup(out, plan.cni_network())[0]:
+                            left.append(f"{tool} nat rules of CNI network {plan.cni_network()} remain")
                 raw = read_mountinfo() or b""
                 rb = os.fsencode(paths["workdir"])
                 if mounts_strictly_under(rb, raw):
@@ -2043,6 +2099,59 @@ class Cluster:
                 raise HarnessError(f"timed out waiting for {desc} ({timeout:.0f}s){': ' + last if last else ''}")
             time.sleep(interval)
 
+    def wait_for_startup_pods(self, desc: str, fn) -> str:
+        try:
+            return self.wait(desc, fn, timeout=300, interval=3)
+        except HarnessError as failure:
+            # A Ready node may start evicting pods after the initial node check.
+            # Sample only on failure, without exposing messages or taint values.
+            try:
+                result = self.kubectl("get", "nodes", "-o", "json", timeout=5)
+                nodes = {n["metadata"]["name"]: n for n in json.loads(result["stdout"])["items"]}
+                pressure = []
+                for role in self.plan.roles():
+                    node = nodes.get(self.plan.node_name(role), {})
+                    for condition in ("DiskPressure", "MemoryPressure", "PIDPressure", "NetworkUnavailable"):
+                        if _cond(node, condition) == "True":
+                            pressure.append(f"{role}={condition}")
+            except (HarnessError, OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.TimeoutExpired):
+                pressure = []
+            if pressure:
+                raise HarnessError(f"{failure} (node conditions: {', '.join(pressure)})") from failure
+            raise
+
+    def pod_warnings(self, ns: str, pods: dict[str, dict]) -> str:
+        """One best-effort page. Never log raw events, URLs or command output."""
+        path = f"/api/v1/namespaces/{ns}/events?limit=100&fieldSelector=type%3DWarning"
+        try:
+            res = self.node_call("server", "kubectl", {"args": ["get", "--raw", path], "stdin": None, "timeout": 4}, timeout=7)
+            if res["rc"]:
+                return "pod warnings unavailable"
+            warnings = []
+            for event in json.loads(res["stdout"])["items"][:100]:
+                obj = event.get("involvedObject") or {}
+                name = obj.get("name")
+                if obj.get("kind") != "Pod" or name not in pods or event.get("type") != "Warning":
+                    continue
+                # Categorize common errors without echoing registry credentials
+                # or signed download URLs from a runtime error.
+                msg = event.get("message", "").lower()
+                hints = ("failed to pull image", "auth.docker.io", "mirror.gcr.io", "unauthorized",
+                         "rate limit", "timeout", "connection refused", "no such host", "certificate",
+                         "sandbox", "cni", "mount")
+                tags = [h for h in hints if h in msg]
+                status = re.search(r"\b(?:401|403|404|429|5[0-9]{2})\b", msg)
+                if status:
+                    tags.append(status.group())
+                reason = event.get("reason", "")
+                warning = f"{name}: {reason}" + (f" ({', '.join(tags)})" if tags else "")
+                warning = " ".join(warning.split())[:160]
+                if warning not in warnings:
+                    warnings.append(warning)
+            return "warnings: " + "; ".join(warnings[-8:]) if warnings else ""
+        except (HarnessError, OSError, ValueError, KeyError, TypeError, AttributeError):
+            return "pod warnings unavailable"
+
     def run_checks(self) -> None:
         p = self.plan
         names = {r: p.node_name(r) for r in ROLES}
@@ -2086,18 +2195,34 @@ class Cluster:
         def pods() -> dict[str, dict]:
             return {i["metadata"]["name"]: i for i in self.kjson("-n", ns, "get", "pods").get("items", [])}
 
+        def wait_pods(desc: str, predicate, *, startup: bool = False):
+            latest = {}
+
+            def poll():
+                nonlocal latest
+                latest = pods()
+                return predicate(latest)
+
+            try:
+                if startup:
+                    return self.wait_for_startup_pods(desc, poll)
+                return self.wait(desc, poll, timeout=240, interval=3)
+            except HarnessError as exc:
+                # Failed `up` deletes the namespace before the nightly driver
+                # can inspect it. Reuse the last poll and bound event collection
+                # separately, including the SSH transport.
+                detail = pod_snapshot(latest)
+                warnings = self.pod_warnings(ns, latest)
+                raise type(exc)(" | ".join(filter(None, (str(exc), detail, warnings)))) from exc
+
         def running(want: dict[str, str]):
-            def fn() -> str | None:
-                got = pods()
-                return "; ".join(check_pod_running(got.get(n), n, node) for n, node in want.items())
+            return lambda got: "; ".join(check_pod_running(got.get(n), n, node) for n, node in want.items())
 
-            return fn
-
-        self.check("schedule-nodeselector", lambda: self.wait("sleepers Running", running({"sleep-a": names["server"], "sleep-b": names["agent"]}), timeout=300, interval=3))
-        self.check("schedule-nodename", lambda: self.wait("web pods Running", running({"web-a": names["server"], "web-b": names["agent"]}), timeout=300, interval=3))
+        self.check("schedule-nodeselector", lambda: wait_pods("sleepers Running", running({"sleep-a": names["server"], "sleep-b": names["agent"]}), startup=True))
+        self.check("schedule-nodename", lambda: wait_pods("web pods Running", running({"web-a": names["server"], "web-b": names["agent"]}), startup=True))
 
         def succeeded(name: str, node: str):
-            return lambda: self.wait(f"{name} Succeeded", lambda: check_pod_succeeded(pods().get(name), name, node), timeout=240, interval=3)
+            return lambda: wait_pods(f"{name} Succeeded", lambda got: check_pod_succeeded(got.get(name), name, node))
 
         self.check("pod-to-api-direct-a", succeeded("api-direct-a", names["server"]))
         self.check("pod-to-api-direct-b", succeeded("api-direct-b", names["agent"]))
@@ -2520,11 +2645,62 @@ def check_nodes(nodes: dict, p: Plan) -> str:
     return "; ".join(out)
 
 
+def pod_wait_detail(pod: dict) -> str:
+    """Capture the last observed state before teardown removes the pods and node logs.
+
+    Only report status codes, never free-form messages (e.g. registry URLs or
+    mount arguments). Put the container reason first for truncated CI logs.
+    """
+    st = pod.get("status") or {}
+    reasons = []
+    for field in ("initContainerStatuses", "containerStatuses"):
+        for container in st.get(field) or []:
+            state = container.get("state") or {}
+            for key in ("waiting", "terminated"):
+                detail = state.get(key) or {}
+                if detail:
+                    reasons.append(detail.get("reason") or key)
+    reasons.append(st.get("reason"))
+    reasons.extend(c.get("reason") for c in st.get("conditions") or [] if c.get("status") != "True")
+    codes = dict.fromkeys(r for r in reasons if isinstance(r, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", r))
+    return " reasons=" + ",".join(list(codes)[:4]) if codes else ""
+
+
+def pod_snapshot(pods: dict[str, dict]) -> str:
+    """Bounded status-only view of the two nodes, including sibling probes."""
+    rows = []
+    for name in ("sleep-a", "sleep-b", "web-a", "web-b", "api-direct-a", "api-direct-b",
+                 "api-svc-a", "api-svc-b", "net-a-to-b", "net-b-to-a"):
+        if name not in pods:
+            continue
+        pod = pods[name]
+        st = pod.get("status") or {}
+        node = (pod.get("spec") or {}).get("nodeName") or "unbound"
+        parts = [f"{name}@{node} {st.get('phase')} Ready={_cond(pod, 'Ready')} IP={st.get('podIP') or '-'}"]
+        if st.get("reason"):
+            parts.append(str(st["reason"]))
+        for key in ("initContainerStatuses", "containerStatuses"):
+            for container in (st.get(key) or [])[:2]:
+                state = container.get("state") or {}
+                for kind in ("waiting", "terminated"):
+                    info = state.get(kind)
+                    if info is not None:
+                        parts.append(f"{container.get('name')} {kind} {info.get('reason', '')} {info.get('exitCode', '')}")
+        for c in (st.get("conditions") or [])[:8]:
+            if c.get("status") != "True" and c.get("reason"):
+                parts.append(f"{c.get('type')}={c['reason']}")
+        rows.append(" ".join(" ".join(parts).split())[:320])
+    return " | ".join(rows)
+
+
 def check_pod_running(pod: dict | None, name: str, node: str) -> str:
     expect(pod is not None, f"pod {name} missing")
     st = pod.get("status") or {}
-    expect((pod.get("spec") or {}).get("nodeName") == node, f"pod {name} on {(pod.get('spec') or {}).get('nodeName')!r}, want {node}")
-    expect(st.get("phase") == "Running" and _cond(pod, "Ready") == "True", f"pod {name} {st.get('phase')} (Ready={_cond(pod, 'Ready')})")
+    assigned = (pod.get("spec") or {}).get("nodeName")
+    if assigned != node:
+        raise HarnessError(f"pod {name} on {assigned!r}, want {node}{pod_wait_detail(pod)}")
+    if st.get("phase") != "Running" or _cond(pod, "Ready") != "True":
+        raise HarnessError(f"pod {name} {st.get('phase')} (Ready={_cond(pod, 'Ready')}){pod_wait_detail(pod)} on {node}")
     return f"{name}@{node} {st.get('podIP')}"
 
 
@@ -2534,7 +2710,7 @@ def check_pod_succeeded(pod: dict | None, name: str, node: str) -> str | None:
     expect((pod.get("spec") or {}).get("nodeName") == node, f"pod {name} on wrong node")
     phase = (pod.get("status") or {}).get("phase")
     if phase == "Failed":
-        raise FatalCheck(f"pod {name} Failed")
+        raise FatalCheck(f"pod {name} Failed{pod_wait_detail(pod)}")
     return f"{name}@{node} Succeeded" if phase == "Succeeded" else None
 
 
@@ -2609,6 +2785,7 @@ def build_parser() -> argparse.ArgumentParser:
             default=None,
             help=f"node B `rustkube agent --kubelet-port` (default {DEFAULT_AGENT_KUBELET_PORT}; 10250 with --cni-profile conformance)",
         )
+        sp.add_argument("--dual-stack", action="store_true", help="isolated nspawn dual-stack network")
         sp.add_argument("--cluster-cidr", default=DEFAULT_CLUSTER_CIDR)
         sp.add_argument("--server-pod-cidr", default=DEFAULT_SERVER_POD_CIDR)
         sp.add_argument("--agent-pod-cidr", default=DEFAULT_AGENT_POD_CIDR)
@@ -2625,7 +2802,7 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--local-csi",
             action="store_true",
-            help="keep node A's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
+            help="keep every node's built-in local.csi.rustkube.io driver (default: --no-local-csi; never on a K3s host)",
         )
         sp.add_argument(
             "--allow-insecure-apiservice-tls",
@@ -2656,9 +2833,9 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument(
             "--node-log-query",
             action="store_true",
-            help=f"both kubelets: --enable-system-log-query; node A: a {KUBELET_ALIAS} with the kubelet's log in the journal",
+            help=f"both kubelets: --enable-system-log-query; each node: a {KUBELET_ALIAS} with the kubelet's log in the journal",
         )
-        sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"busybox image for test pods (default {DEFAULT_IMAGE})")
+        sp.add_argument("--image", default=DEFAULT_IMAGE, help=f"Alpine-compatible image for test pods (default {DEFAULT_IMAGE})")
         sp.add_argument("--resolv-conf", help="host resolv.conf for both kubelets (server and agent --resolv-conf)")
         sp.add_argument(
             "--cni-profile",
@@ -2722,6 +2899,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         metrics_port=a.metrics_port,
         kubelet_port=default_kubelet_port if a.kubelet_port is None else a.kubelet_port,
         agent_kubelet_port=default_agent_kubelet_port if a.agent_kubelet_port is None else a.agent_kubelet_port,
+        dual_stack=a.dual_stack,
         cluster_cidr=a.cluster_cidr,
         server_pod_cidr=a.server_pod_cidr,
         agent_pod_cidr=a.agent_pod_cidr,

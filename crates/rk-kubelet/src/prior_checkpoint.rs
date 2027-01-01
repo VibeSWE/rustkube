@@ -1238,6 +1238,13 @@ mod tests {
     /// fresh again. Writes keep the marker.
     #[test]
     fn f340_r4_1_an_absent_directory_is_fresh_across_reopens() {
+        // Exercise the persistent filesystem branch even when TMPDIR is
+        // tmpfs. Only the filesystem type is supplied, all I/O is real.
+        let reopen = |path: &std::path::Path| {
+            let store = Arc::new(CheckpointDir::open_with_statfs(path, &|_| Ok(0xef53)).unwrap());
+            let checkpoint = PriorCheckpoint::new(Arc::clone(&store));
+            (store, checkpoint)
+        };
         let root = scratch("fresh", &std::env::temp_dir());
         std::fs::create_dir_all(&root).unwrap();
         let dir = root.join("checkpoints");

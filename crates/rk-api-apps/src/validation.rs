@@ -131,7 +131,9 @@ fn rolling_update_stateful_set_json(ru: &RollingUpdateStatefulSetStrategy) -> St
 // Int-or-percent helpers.
 // ---------------------------------------------------------------------------
 
-/// `getPercentValue`: the number of a valid `"<n>%"` string.
+/// `getPercentValue`: the number of a valid `"<n>%"` string. Upstream drops
+/// the `strconv.Atoi` error but keeps its value, which is clamped on overflow
+/// (the only way to fail here: a valid percent is all digits).
 fn percent_value(v: &IntOrString) -> Option<i64> {
     if !v.is_string() {
         return None;
@@ -140,18 +142,13 @@ fn percent_value(v: &IntOrString) -> Option<i64> {
     if !is_valid_percent(&s).is_empty() {
         return None;
     }
-    s.strip_suffix('%').and_then(|n| n.parse().ok())
+    s.strip_suffix('%').map(|n| n.parse().unwrap_or(i64::MAX))
 }
 
-/// `getIntOrPercentValue` (`IntValue()` parses strings, `0` on failure).
+/// `getIntOrPercentValue` (`IntValue()` parses strings: `0` on a syntax
+/// error, clamped on overflow).
 fn int_or_percent_value(v: &IntOrString) -> i64 {
-    percent_value(v).unwrap_or_else(|| {
-        if v.is_string() {
-            v.str_value().parse().unwrap_or(0)
-        } else {
-            i64::from(v.int_val())
-        }
-    })
+    percent_value(v).unwrap_or_else(|| v.int_value())
 }
 
 /// `ValidatePositiveIntOrPercent` (`None` is upstream's zero value, `0`).
@@ -179,6 +176,17 @@ fn not_more_than_100_percent(v: Option<&IntOrString>, path: &FieldPath) -> Error
         .into(),
         _ => ErrorList::new(),
     }
+}
+
+/// Validates a nonnegative count or a percentage from 0% through 100%.
+/// Absolute counts have no percentage cap. Also used for policy/v1 disruption budgets.
+#[must_use]
+pub fn validate_bounded_int_or_percent(v: &IntOrString, path: &FieldPath) -> ErrorList {
+    let mut errs = validate_positive_int_or_percent(Some(v), path);
+    if errs.is_empty() {
+        errs.append(not_more_than_100_percent(Some(v), path));
+    }
+    errs
 }
 
 fn value_of(v: Option<&IntOrString>) -> i64 {

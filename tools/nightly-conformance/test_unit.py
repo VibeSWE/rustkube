@@ -111,6 +111,21 @@ class PrivacyTest(unittest.TestCase):
 
 
 class ShellEntryPointsTest(unittest.TestCase):
+    def test_lab_disk_refuses_replacement_and_bad_sizes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            image = pathlib.Path(tmp, "data.raw")
+            script = str(HERE / "prepare-lab-disk.sh")
+            for size in ("-1", "0", "1G"):
+                self.assertNotEqual(run(["bash", script, str(image), size]).returncode, 0)
+                self.assertFalse(image.exists())
+            self.assertNotEqual(run(["bash", script, str(image), "32", "other"]).returncode, 0)
+            self.assertFalse(image.exists())
+            image.write_bytes(b"existing")
+            self.assertNotEqual(run(["bash", script, str(image), "32"]).returncode, 0)
+            self.assertEqual(image.read_bytes(), b"existing")
+            self.assertEqual(list(image.parent.iterdir()), [image])
+
+
     def test_nightly_help(self) -> None:
         r = run(["bash", str(HERE / "nightly.sh"), "--help"])
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -175,7 +190,15 @@ class ShellEntryPointsTest(unittest.TestCase):
                     f.write(body)
             r = run(["sh", s, "abcd1234", "agent", base])
             self.assertEqual(r.stdout, b"=== agent.log\na1\n=== rt.log\nr1\n")
-            for bad in (["ab;cd", "agent", base], ["abcd1234", "etcd", base]):
+            for role in ("agent2", "agent3", "agent4", "agent5"):
+                dest = os.path.join(base, f"rk2n-abcd1234-{role}")
+                os.rename(d, dest)
+                d = dest
+                r = run(["sh", s, "abcd1234", role, base])
+                self.assertEqual(r.returncode, 0, role)
+                self.assertEqual(r.stdout, b"=== agent.log\na1\n=== rt.log\nr1\n", role)
+            for bad in (["ab;cd", "agent", base], ["abcd1234", "etcd", base],
+                        ["abcd1234", "agent1", base], ["abcd1234", "agent2/..", base]):
                 r = run(["sh", s, *bad])
                 self.assertEqual(r.returncode, 2, bad)
                 self.assertTrue(r.stdout.startswith(b"NO_LOGS: bad "))
@@ -832,6 +855,18 @@ class TwoNodeFailClosedTest(unittest.TestCase):
     def calls(self):
         return self.log.read_text().splitlines() if self.log.exists() else []
 
+    def test_extended_spec_is_separate_from_conformance_and_cleanup(self):
+        common = ["--cap-cmd", "true", "--extended-spec", "[sig-network] example"]
+        for extra, env in [
+            (["--bin-dir", str(self.d), "--focus", "example"], {}),
+            (["--cleanup-run", "abcdefgh"], {}),
+            (["--bin-dir", str(self.d)], {"RK_RC_MANIFEST": "manifest"}),
+        ]:
+            r = self.run2n(*common, *extra, extra_env=env)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn("--extended-spec cannot be combined", r.stdout)
+            self.assertEqual(self.calls(), [])
+
     def test_refuses_uncapped_or_unguarded_when_host_runs_the_unit(self):
         r = self.run2n("--bin-dir", str(self.d))
         self.assertEqual(r.returncode, 2, r.stdout)
@@ -863,8 +898,7 @@ class TwoNodeFailClosedTest(unittest.TestCase):
         self.assertEqual((out / "PENDING_CLEANUP").read_text().strip(), "abcd1234")
         self.assertIn("STILL PENDING", r.stdout)
 
-    def test_e2e_client_gets_the_suite_and_nothing_else(self):
-        # RK_2N_E2E_CLIENT: ginkgo and its results move to a host that is not a node; the cluster stays on the nodes.
+    def stub_venue(self):
         b = self.d / "home/.local/bin"
         (b / "systemctl").write_text("#!/bin/bash\n[ \"$1\" != cat ]\n")  # no guarded unit here
         (b / "ssh").write_text(f"""#!/bin/bash
@@ -872,6 +906,11 @@ while [ "$1" = -o ]; do shift 2; done
 # Both ends of the tar pipe log concurrently. Append each call and newline together.
 args="$*"
 printf 'ssh %s\\n' "${{args//$'\\n'/ }}" >> {self.log}
+case "$*" in *"cmp -s - SHA256SUMS"*)
+    # Only venue-a already has the requested build.
+    [ "$1" = venue-a ] && cmp -s - {self.d}/bins/SHA256SUMS
+    exit $? ;;
+esac
 case "$*" in *"cat /var/lib"*) echo kubeconfig;; *SETUP_OK*) echo SETUP_OK;; *client.kubeconfig\\'*|*"tar -x -C"*) cat >/dev/null;; esac
 """)
         (b / "scp").write_text(f"""#!/bin/bash
@@ -884,6 +923,29 @@ case "${{@: -1}}" in *:*) ;; *) d=$(mktemp -d); echo '<testsuites/>' > $d/junit_
         for n in ("rustkube-server-single", "rustkube", "rustkube-anchor", "rustkube-rt", "rustkube-launch"):
             (bins / n).write_text(n)
         subprocess.run("sha256sum * > S && mv S SHA256SUMS", shell=True, cwd=bins, check=True)
+        return bins
+
+    def test_failed_up_preserves_bounded_diagnostics_without_live_kubectl(self):
+        bins = self.stub_venue()
+        harness = self.d / "tools/two-node-cluster/run.sh"
+        harness.write_text("""#!/bin/bash
+if [ "$1" = up ]; then
+  printf '[two-node-cluster] FAIL schedule-nodeselector: ImagePullBackOff %09000d\n' 0
+  exit 1
+fi
+""")
+        r = self.run2n("--bin-dir", str(bins), "--sha", "HEAD", "--focus", "x", "--no-rerun",
+                       extra_env={"RK_NIGHTLY_GUARD": "0", "RK_2N_DEBUG_CAPTURE": "1"})
+        self.assertEqual(r.returncode, 4, r.stdout + r.stderr)
+        self.assertIn("cluster-up-failed", r.stdout)
+        capture = next((self.d / "nh" / "nightly").glob("*/debug/cluster.txt")).read_bytes()
+        self.assertIn(b"ImagePullBackOff", capture)
+        self.assertLessEqual(len(capture), 8192)
+        self.assertFalse(any("--kubeconfig" in call for call in self.calls()))
+
+    def test_e2e_client_gets_the_suite_and_nothing_else(self):
+        # RK_2N_E2E_CLIENT: ginkgo and its results move to a host that is not a node; the cluster stays on the nodes.
+        bins = self.stub_venue()
         for client, where in (("", "venue-a"), ("venue-c", "venue-c")):
             with self.subTest(client=client):
                 self.log.unlink(missing_ok=True)
@@ -897,6 +959,8 @@ case "${{@: -1}}" in *:*) ;; *) d=$(mktemp -d); echo '<testsuites/>' > $d/junit_
                 self.assertEqual(hosts("tar czf"), {where})
                 self.assertEqual(hosts("rk-setup-node.sh"), {"venue-a", "venue-b", where})
                 self.assertEqual(hosts("cd /opt/rk-2n-"), {"venue-a", "venue-b"})  # no RustKube on the client
+                self.assertEqual(hosts("cmp -s - SHA256SUMS"), {"venue-a", "venue-b"})
+                self.assertEqual(hosts("sudo -n tar -xJf"), {"venue-b"})
                 self.assertEqual(hosts("get nodes -o wide"), {"venue-a"})
                 self.assertEqual(hosts("client.kubeconfig"), {"venue-c"} if client else set())
                 self.assertEqual(hosts("tar -x -C /var/lib/rk-e2e-ssh"), {"venue-c"} if client else set())

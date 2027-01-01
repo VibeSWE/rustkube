@@ -1,5 +1,5 @@
 //! `node.k8s.io/v1` validation: port of
-//! `k8s.io/kubernetes/pkg/apis/node/validation` (Kubernetes v1.37.3) for
+//! `k8s.io/kubernetes/pkg/apis/node/validation` (Kubernetes v1.38.0) for
 //! RuntimeClass, returning upstream-exact paths, types and messages.
 
 use std::collections::BTreeSet;
@@ -23,22 +23,12 @@ pub fn validate_runtime_class(rc: &RuntimeClass) -> ErrorList {
     validate_runtime_class_with(rc, None)
 }
 
-/// [`validate_runtime_class`] with the stored object on update: `handler` is
-/// `+k8s:required +k8s:immutable +k8s:format=k8s-short-name`, and a changed
-/// value stops at the immutability error (short-circuit).
+/// Run handwritten validation before declarative rules. Retain the
+/// toleration key errors until after the handler checks so each key is
+/// validated only once.
 fn validate_runtime_class_with(rc: &RuntimeClass, old: Option<&RuntimeClass>) -> ErrorList {
     let mut errs =
         validate_object_meta(&rc.metadata, false, name_is_dns_subdomain, &metadata_path());
-    let hp = FieldPath::new("handler");
-    if rc.handler.is_empty() {
-        errs.push(FieldError::required(&hp, ""));
-    } else if old.is_none() {
-        errs.append(invalid_each(
-            &hp,
-            &rc.handler,
-            name_is_dns_label(&rc.handler, false),
-        ));
-    }
     if let Some(overhead) = rc.overhead.as_deref() {
         let limits = ResourceRequirements {
             limits: overhead.pod_fixed.clone(),
@@ -49,8 +39,53 @@ fn validate_runtime_class_with(rc: &RuntimeClass, old: Option<&RuntimeClass>) ->
             &FieldPath::new("overhead"),
         ));
     }
+    let mut key_errors = ErrorList::new();
     if let Some(s) = rc.scheduling.as_deref() {
-        errs.append(validate_scheduling(s, &FieldPath::new("scheduling")));
+        errs.append(validate_scheduling(
+            s,
+            &FieldPath::new("scheduling"),
+            &mut key_errors,
+        ));
+    }
+    if let Some(old) = old {
+        errs.append(validate_object_meta_update(
+            &rc.metadata,
+            &old.metadata,
+            &metadata_path(),
+        ));
+    }
+    errs.append(validate_handler(rc, old));
+    if !key_errors.is_empty()
+        && old
+            .is_none_or(|old| !rk_api_meta::semantic::semantic_eq(&old.scheduling, &rc.scheduling))
+    {
+        errs.append(key_errors);
+    }
+    errs
+}
+
+/// The `handler` rules of `Validate_RuntimeClass`
+/// (`pkg/apis/node/v1/zz_generated.validations.go`, Kubernetes v1.38.0):
+/// `+k8s:immutable`, `+k8s:required`, then `+k8s:format=k8s-short-name`.
+/// An unchanged value is not revalidated, and an immutability or required
+/// error short-circuits the format check.
+fn validate_handler(rc: &RuntimeClass, old: Option<&RuntimeClass>) -> ErrorList {
+    let hp = FieldPath::new("handler");
+    let mut errs = ErrorList::new();
+    if let Some(old) = old {
+        if rc.handler == old.handler {
+            return errs;
+        }
+        errs.append(validate_declared_immutable(&rc.handler, &old.handler, &hp));
+    }
+    if rc.handler.is_empty() {
+        errs.push(FieldError::required(&hp, ""));
+    } else if old.is_none() {
+        errs.append(invalid_each(
+            &hp,
+            &rc.handler,
+            name_is_dns_label(&rc.handler, false),
+        ));
     }
     errs
 }
@@ -58,22 +93,11 @@ fn validate_runtime_class_with(rc: &RuntimeClass, old: Option<&RuntimeClass>) ->
 /// The RuntimeClass strategy's `ValidateUpdate`
 /// (`pkg/registry/node/runtimeclass/strategy.go`): `ValidateRuntimeClass` on
 /// the **resulting** object (overhead quantities, scheduling tolerations and
-/// node selector stay valid across updates), then
-/// `ValidateRuntimeClassUpdate` (`handler` is immutable).
+/// node selector stay valid across updates), `ValidateRuntimeClassUpdate`
+/// (object metadata), then the declarative rules.
 #[must_use]
 pub fn validate_runtime_class_update(new: &RuntimeClass, old: &RuntimeClass) -> ErrorList {
-    let mut errs = validate_runtime_class_with(new, Some(old));
-    errs.append(validate_object_meta_update(
-        &new.metadata,
-        &old.metadata,
-        &metadata_path(),
-    ));
-    errs.append(validate_declared_immutable(
-        &new.handler,
-        &old.handler,
-        &FieldPath::new("handler"),
-    ));
-    errs
+    validate_runtime_class_with(new, Some(old))
 }
 
 /// `json.Marshal` of an internal `core.Toleration` (no json tags).
@@ -90,7 +114,7 @@ fn toleration_value(t: &Toleration) -> BadValue {
 }
 
 /// `validateScheduling`.
-fn validate_scheduling(s: &Scheduling, path: &FieldPath) -> ErrorList {
+fn validate_scheduling(s: &Scheduling, path: &FieldPath, key_errors: &mut ErrorList) -> ErrorList {
     let mut errs = ErrorList::new();
     if s.node_selector.is_some() {
         errs.append(validate_labels(
@@ -99,7 +123,14 @@ fn validate_scheduling(s: &Scheduling, path: &FieldPath) -> ErrorList {
         ));
     }
     let tp = path.child("tolerations");
-    errs.append(validate_tolerations(&s.tolerations, &tp));
+    // Only the toleration key format is covered by declarative validation.
+    for error in validate_tolerations(&s.tolerations, &tp) {
+        if error.field.ends_with("].key") {
+            key_errors.push(error);
+        } else {
+            errs.push(error);
+        }
+    }
     let mut seen = BTreeSet::new();
     for (i, t) in s.tolerations.iter().enumerate() {
         if !seen.insert((&t.key, &t.operator, &t.value, &t.effect)) {
@@ -189,5 +220,46 @@ mod tests {
                 ["handler: Invalid value: null: field is immutable"]
             );
         }
+    }
+
+    #[test]
+    fn clearing_the_handler_reports_immutable_then_required() {
+        // Both rules short-circuit only the format check, not each other.
+        let old = rc("a", "runc");
+        let new = rc("a", "");
+        assert_eq!(
+            bodies(&validate_runtime_class_update(&new, &old)),
+            [
+                "handler: Invalid value: null: field is immutable",
+                "handler: Required value"
+            ]
+        );
+    }
+
+    #[test]
+    fn declarative_errors_follow_handwritten_errors() {
+        let mut c = rc("a", "");
+        c.scheduling = Some(Box::new(Scheduling {
+            node_selector: None,
+            tolerations: vec![Toleration {
+                key: "bad key".to_owned(),
+                operator: "Bogus".to_owned(),
+                ..Toleration::default()
+            }],
+        }));
+        let fields = |errs: &ErrorList| errs.iter().map(|e| e.field.clone()).collect::<Vec<_>>();
+        assert_eq!(
+            fields(&validate_runtime_class(&c)),
+            [
+                "scheduling.tolerations[0].operator",
+                "handler",
+                "scheduling.tolerations[0].key"
+            ]
+        );
+        // Unchanged values are not declaratively revalidated on update.
+        assert_eq!(
+            fields(&validate_runtime_class_update(&c, &c)),
+            ["scheduling.tolerations[0].operator"]
+        );
     }
 }

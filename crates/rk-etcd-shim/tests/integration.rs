@@ -1918,7 +1918,8 @@ async fn uncertain_write_committed_then_error_reconciles_lease_metadata() {
         })
         .await
         .unwrap_err();
-    assert_eq!(err.code(), Code::DeadlineExceeded);
+    assert_eq!(err.code(), Code::Unavailable);
+    assert_eq!(err.message(), "etcdserver: request timed out");
 
     // 1. Range must return the key WITH its real lease 88!
     let range = client
@@ -1978,7 +1979,8 @@ async fn uncertain_write_committed_then_error_reconciles_lease_metadata() {
         })
         .await
         .unwrap_err();
-    assert_eq!(txn_err.code(), Code::DeadlineExceeded);
+    assert_eq!(txn_err.code(), Code::Unavailable);
+    assert_eq!(txn_err.message(), "etcdserver: request timed out");
     let r_txn = client
         .range(RangeRequest {
             key: b"/uncertain/txn".to_vec(),
@@ -5163,11 +5165,10 @@ fn fnv1a64(seed: u64, bytes: &[u8]) -> u64 {
 /// `DeleteRange` and `Watch` responses whose `KeyValue`s come from
 /// `EtcdBackend::entry_to_kv{,_opts}` plus a delete-event `KeyValue` literal.
 ///
-/// Uses only constructors that exist for both the `Vec<u8>` and the `Bytes`
-/// `KeyValue.key` / `value` fields (`Vec<u8>` + `.into()`), so it runs unchanged
-/// against the pre-`Bytes` source; `GOLDEN` is the digest captured there.
+/// Reference bytes come from etcd ba12fade9888's generated Go protobuf types
+/// with deterministic marshaling, in the message order below. Each encoded
+/// message is prefixed with its little-endian u64 length for the digest.
 #[tokio::test]
-#[ignore = "golden pending pin"]
 async fn kv_response_wire_bytes_are_stable() {
     use prost::Message;
     use rk_etcd_shim::proto::etcdserverpb::{
@@ -5274,7 +5275,8 @@ async fn kv_response_wire_bytes_are_stable() {
         digest = fnv1a64(digest, &wire);
         total += wire.len();
     }
-    const GOLDEN: u64 = 0; // owner pins
+    const GOLDEN: u64 = 0x4ff7_70b1_908f_cb2f;
+    assert_eq!(total, 11_458);
     assert_eq!(
         digest, GOLDEN,
         "KV response wire digest {digest:#018x} over {total} bytes"

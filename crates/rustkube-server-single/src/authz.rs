@@ -502,6 +502,9 @@ pub const KEY_LOCAL_CSI_RBAC_MARKER: &[u8] =
 /// Payload of [`KEY_LOCAL_CSI_RBAC_MARKER`].
 pub const MIGRATION_V1_LOCAL_CSI_PROVISIONER: &[u8] = b"v1-local-csi-provisioner";
 
+/// Additive source-reader role installed. Earlier roles are never re-granted.
+pub const MIGRATION_V2_LOCAL_CSI_SOURCES: &[u8] = b"v2-local-csi-sources";
+
 /// Reads [`KEY_LOCAL_CSI_RBAC_MARKER`] (`None` when never written).
 ///
 /// # Errors
@@ -516,7 +519,7 @@ pub async fn read_local_csi_rbac_marker<S: KvStore>(
         .map_err(|e| err_storage(format!("read local CSI RBAC marker: {e}")))
 }
 
-/// Persists [`MIGRATION_V1_LOCAL_CSI_PROVISIONER`] under
+/// Persists [`MIGRATION_V2_LOCAL_CSI_SOURCES`] under
 /// [`KEY_LOCAL_CSI_RBAC_MARKER`].
 ///
 /// # Errors
@@ -525,7 +528,7 @@ pub async fn write_local_csi_rbac_marker<S: KvStore>(store: &S) -> Result<(), Se
     match store
         .txn(TxnRequest::put(
             KEY_LOCAL_CSI_RBAC_MARKER,
-            MIGRATION_V1_LOCAL_CSI_PROVISIONER.to_vec(),
+            MIGRATION_V2_LOCAL_CSI_SOURCES.to_vec(),
         ))
         .await
         .map_err(|e| err_storage(format!("write local CSI RBAC marker: {e}")))?
@@ -1290,6 +1293,29 @@ pub fn local_csi_provisioner_cluster_role() -> ClusterRole {
         ]),
         aggregation_rule: None,
     }
+}
+
+/// Bind read access for local clones from snapshots and class changes
+/// separately so upgrades leave the original provisioner role untouched.
+pub(crate) fn local_csi_source_reader() -> (ClusterRole, ClusterRoleBinding) {
+    const NAME: &str = "system:rk-local-csi-provisioner:source-reader";
+    let role = ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(NAME),
+        rules: Some(vec![
+            wildcard_rule(&["get"], &["storage.k8s.io"], &["volumeattributesclasses"]),
+            wildcard_rule(
+                &["get"],
+                &["snapshot.storage.k8s.io"],
+                &["volumesnapshots", "volumesnapshotcontents"],
+            ),
+        ]),
+        aggregation_rule: None,
+    };
+    (
+        role,
+        single_user_binding(NAME, crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER),
+    )
 }
 
 /// Additive `ClusterRole` of the in-process local CSI resizer.

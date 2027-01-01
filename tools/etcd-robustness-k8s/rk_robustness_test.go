@@ -560,7 +560,15 @@ func (f rkBlackholeUntilSnapshot) Inject(ctx context.Context, t *testing.T, lg *
 		return nil, fmt.Errorf("blackhole-until-snapshot: scrape %s before: %w", f.ev.Member, err)
 	}
 	f.ev.SnapshotsInstalledBefore = before
-	if err := failpoint.Blackhole(ctx, t, member, clus, true); err != nil {
+	// Upstream's waitTillSnapshot uses snapshot count + retained entries as
+	// its revision gap. RustKube publishes checkpoints asynchronously, so
+	// the leader can still have the missing log when that gap first opens.
+	// Keep dropping traffic for one additional checkpoint interval. Only
+	// change the wait threshold, never the running cluster or the install check.
+	waitCluster, waitConfig := *clus, *clus.Cfg
+	waitConfig.ServerConfig.SnapshotCatchUpEntries += waitConfig.ServerConfig.SnapshotCount
+	waitCluster.Cfg = &waitConfig
+	if err := failpoint.Blackhole(ctx, t, member, &waitCluster, true); err != nil {
 		return nil, err
 	}
 	deadline := time.Now().Add(20 * time.Second)

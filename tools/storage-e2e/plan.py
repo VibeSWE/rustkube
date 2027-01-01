@@ -59,7 +59,7 @@ def read_names(path):
             m = _LISTED.match(line)
             if m:
                 out.append(m.group(1))
-            elif line.startswith("[") and not line.startswith("#"):
+            elif line.startswith(("[", "External Storage [Driver: ")):
                 out.append(line)
     return sorted(set(out))
 
@@ -93,7 +93,8 @@ def intree_specs(names, wanted):
 
 def to_baseline(name, driver, baseline_driver):
     """`name` as the baseline driver's instance of the same external spec (in-tree names unchanged)."""
-    return name.replace(f"[Driver: {driver}]", f"[Driver: {baseline_driver}]", 1)
+    prefix = external_prefix(driver)
+    return external_prefix(baseline_driver) + name[len(prefix):] if name.startswith(prefix) else name
 
 
 def build(names, driver, suite, intree_names, shards, limit=0, baseline_driver=None):

@@ -33,13 +33,13 @@ pub fn strip_prefix_len(addr: &str) -> String {
 /// IPs of a CNI result (IPv4 first, like the kubelet's `podIPs` ordering).
 #[must_use]
 pub fn cni_result_ips(res: &CniResult) -> PodIps {
-    let mut ips: Vec<String> = res
-        .ips
-        .iter()
-        .map(|i| strip_prefix_len(&i.address))
-        .collect();
-    ips.sort_by_key(|ip| ip.contains(':'));
-    PodIps { ips }
+    PodIps {
+        ips: res
+            .pod_ips("eth0", false)
+            .into_iter()
+            .map(|ip| ip.to_string())
+            .collect(),
+    }
 }
 
 /// In-process pod-IP cache of [`CniNetwork`] plus the per-sandbox teardown
@@ -1818,6 +1818,22 @@ mod tests {
     use std::time::Duration;
 
     mod kubelet_root;
+
+    #[test]
+    fn dual_stack_cni_filters_host_and_duplicate_family_addresses() {
+        let result = CniResult::from_plugin_stdout(
+            br#"{
+            "cniVersion":"1.0.0",
+            "interfaces":[{"name":"veth0"},{"name":"eth0","sandbox":"/ns/pod"}],
+            "ips":[{"interface":0,"address":"192.0.2.1/24"},
+                   {"interface":1,"address":"fd77:2:1::2/64"},
+                   {"interface":1,"address":"10.244.0.2/24"},
+                   {"interface":1,"address":"10.244.0.3/24"}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(cni_result_ips(&result).ips, ["10.244.0.2", "fd77:2:1::2"]);
+    }
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(

@@ -12,6 +12,8 @@ use crate::error::{ErrorKind, Result, err};
 pub struct PodRuntimeFacts {
     /// `status.hostIP`.
     pub host_ip: String,
+    /// Secondary host IP on a dual-stack node.
+    pub secondary_host_ip: Option<String>,
     /// `status.podIPs` (first = `podIP`).
     pub pod_ips: Vec<String>,
     /// Node allocatable CPU millicores (default for unset `limits.cpu`).
@@ -53,7 +55,11 @@ pub fn field_ref_value(pod: &v1::Pod, path: &str, facts: &PodRuntimeFacts) -> Re
         "metadata.annotations" => rk_projected::format_map(annotations),
         "spec.nodeName" => pod.spec.node_name.clone(),
         "spec.serviceAccountName" => pod.spec.service_account_name.clone(),
-        "status.hostIP" | "status.hostIPs" => facts.host_ip.clone(),
+        "status.hostIP" => facts.host_ip.clone(),
+        "status.hostIPs" => facts.secondary_host_ip.as_ref().map_or_else(
+            || facts.host_ip.clone(),
+            |ip| format!("{},{ip}", facts.host_ip),
+        ),
         "status.podIP" => facts.pod_ips.first().cloned().unwrap_or_default(),
         "status.podIPs" => facts.pod_ips.join(","),
         other => {
@@ -214,6 +220,28 @@ mod tests {
         let lookup = |k: &str| (k == "A").then(|| "x".to_owned());
         assert_eq!(expand("$(A)-$(B)-$$(A)-é", &lookup), "x-$(B)-$(A)-é");
         assert_eq!(expand("$(A", &lookup), "$(A");
+    }
+
+    #[test]
+    fn dual_stack_host_fields() {
+        let pod = v1::Pod::default();
+        let mut facts = PodRuntimeFacts {
+            host_ip: "192.0.2.1".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            field_ref_value(&pod, "status.hostIPs", &facts).unwrap(),
+            "192.0.2.1"
+        );
+        facts.secondary_host_ip = Some("fd77:1::1".into());
+        assert_eq!(
+            field_ref_value(&pod, "status.hostIP", &facts).unwrap(),
+            "192.0.2.1"
+        );
+        assert_eq!(
+            field_ref_value(&pod, "status.hostIPs", &facts).unwrap(),
+            "192.0.2.1,fd77:1::1"
+        );
     }
 
     #[test]

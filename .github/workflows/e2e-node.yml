@@ -29,9 +29,9 @@ on:
         type: string
         default: ""
       tier:
-        description: "default (~436 specs), slow (~143 [Slow]), all, serial (9 pure [Serial]), phase2, or an isolated tier: one fresh runner per case and side, limit=0 (sriov also needs sriov_runner)"
+        description: "default, slow, all, serial (includes cgroup v2 NoSwap), phase2 (systemd restart + podresources + read-only CRI socket, procs=1), or an isolated tier: one fresh runner per case and side, limit=0 (sriov also needs the sriov_runner inputs)"
         type: choice
-        options: [default, slow, all, serial, phase2, config, restart, oom, tls, noswap, cri-write, cpu, sriov, cri-metrics, registry, runtime-outage]
+        options: [default, slow, all, serial, phase2, config, restart, oom, tls, cri-write, cpu, sriov, cri-metrics, registry, runtime-outage]
         default: default
       sriov_runner:
         description: "sriov tier: label of a disposable self-hosted runner with 8 or more bound SR-IOV virtual functions of one resource (the job rebuilds its Kubernetes state)"
@@ -141,7 +141,7 @@ jobs:
             default|slow|all) ;;
             serial|phase2) procs=1 ;;
             # The isolated tiers of plan.py: both sides always run, and must pass.
-            config|restart|oom|tls|noswap|cri-write|cpu|sriov|cri-metrics|registry|runtime-outage) procs=1 isolated=true ;;
+            config|restart|oom|tls|cri-write|cpu|sriov|cri-metrics|registry|runtime-outage) procs=1 isolated=true ;;
             *) echo "invalid tier"; exit 2 ;;
           esac
           if [ "$TIER" = sriov ]; then
@@ -221,7 +221,7 @@ jobs:
           profile: ${{ env.PROFILE }}
           cache-key: conformance
           # The CRI socket and client are opt-in; every other tier tests the default binary.
-          features: ${{ needs.resolve.outputs.tier == 'cri-metrics' && 'cri-server,cri' || (needs.resolve.outputs.tier == 'phase2' || (needs.resolve.outputs.isolated == 'true' && needs.resolve.outputs.tier != 'noswap')) && 'cri-server' || '' }}
+          features: ${{ needs.resolve.outputs.tier == 'cri-metrics' && 'cri-server,cri' || (needs.resolve.outputs.tier == 'phase2' || needs.resolve.outputs.isolated == 'true') && 'cri-server' || '' }}
           s3-bucket: ${{ vars.FORGE_S3_BUCKET }}
           s3-endpoint: ${{ vars.FORGE_S3_ENDPOINT }}
           s3-region: ${{ vars.FORGE_S3_REGION || 'auto' }}

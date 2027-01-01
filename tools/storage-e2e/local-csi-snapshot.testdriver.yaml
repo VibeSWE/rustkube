@@ -1,0 +1,16 @@
+# Use with install-local-snapshotter.sh in a disposable cluster.
+StorageClass:
+  FromExistingClassName: local-csi-snapshots
+SnapshotClass:
+  FromExistingClassName: local-csi-snapshots
+DriverInfo:
+  Name: local.csi.rustkube.io
+  Capabilities:
+    persistence: true
+    singleNodeVolume: true
+    snapshotDataSource: true
+    pvcDataSource: true
+    controllerExpansion: true
+    nodeExpansion: true
+    onlineExpansion: true
+    offlineExpansion: true

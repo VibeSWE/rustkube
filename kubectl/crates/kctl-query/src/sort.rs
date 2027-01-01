@@ -132,14 +132,19 @@ fn compare_nodes(doc: &DynDoc, left: NodeId, right: NodeId) -> Ordering {
     }
 }
 
-/// Upstream `isLess` string rule, made total: quantities (by exact nano-unit value) first,
-/// then non-quantity strings byte-wise.
+/// Upstream `isLess` string rule, made total: empty string first, then quantities
+/// (by exact nano-unit value), then remaining non-quantity strings byte-wise.
 fn compare_strings(left: &str, right: &str) -> Ordering {
-    match (sort_quantity_nanos(left), sort_quantity_nanos(right)) {
-        (Some(left_value), Some(right_value)) => left_value.cmp(&right_value),
-        (Some(_), None) => Ordering::Less,
-        (None, Some(_)) => Ordering::Greater,
-        (None, None) => left.cmp(right),
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => match (sort_quantity_nanos(left), sort_quantity_nanos(right)) {
+            (Some(left_value), Some(right_value)) => left_value.cmp(&right_value),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => left.cmp(right),
+        },
     }
 }
 

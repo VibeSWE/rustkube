@@ -43,6 +43,12 @@ use crate::storage::{BackendKind, CloneMethod, clone_tree_fd, fs_capacity, scan_
 /// node they live on.
 pub(crate) fn capability_error(cap: &VolumeCapability) -> Option<String> {
     if cap.is_block() {
+        if crate::block::enabled() {
+            return match cap.access_mode.as_ref().map(|m| m.mode) {
+                Some(1 | 2 | 6 | 7) => None,
+                _ => Some("raw block requires single node access".to_owned()),
+            };
+        }
         return Some("raw block volumes are not supported by local.csi.rustkube.io".to_owned());
     }
     let Some(mount) = cap.as_mount() else {
@@ -82,6 +88,9 @@ pub fn volume_capability_error(cap: &VolumeCapability) -> Option<String> {
 fn check_caps(caps: &[VolumeCapability]) -> Result<(), Status> {
     if caps.is_empty() {
         return Err(error::invalid("volume_capabilities are required"));
+    }
+    if caps.iter().any(VolumeCapability::is_block) && !caps.iter().all(VolumeCapability::is_block) {
+        return Err(error::invalid("mixed volume capabilities"));
     }
     match caps.iter().find_map(capability_error) {
         Some(why) => Err(error::invalid(why)),
@@ -455,6 +464,12 @@ impl LocalDriver {
 
     pub(crate) fn volume_message(&self, rec: &VolumeRecord) -> Volume {
         let mut ctx = BTreeMap::new();
+        if rec.raw_block {
+            ctx.insert(
+                "local.csi.rustkube.io/volume-mode".to_owned(),
+                "Block".to_owned(),
+            );
+        }
         ctx.insert(CTX_PATH.to_owned(), rec.path.to_string_lossy().into_owned());
         ctx.insert(CTX_ORIGIN.to_owned(), rec.origin.as_str().to_owned());
         ctx.insert(
@@ -547,6 +562,10 @@ impl LocalDriver {
     pub fn create_volume(&self, req: &CreateVolumeRequest) -> Result<CreateVolumeResponse, Status> {
         validate_id("name", &req.name)?;
         check_caps(&req.volume_capabilities)?;
+        let raw_block = req
+            .volume_capabilities
+            .iter()
+            .any(VolumeCapability::is_block);
         let capacity = capacity_of(req.capacity_range.as_ref())?;
         if let Some(reqs) = &req.accessibility_requirements {
             if !reqs.requisite.is_empty() && !reqs.requisite.iter().any(|t| self.topology_ok(t)) {
@@ -583,6 +602,9 @@ impl LocalDriver {
         if let Some(existing) = self.volume(&req.name) {
             match existing.phase {
                 Phase::Ready => {
+                    if existing.raw_block != raw_block {
+                        return Err(error::status(Code::AlreadyExists, "volume mode changed"));
+                    }
                     let rec = self.existing_volume(req, existing, capacity, source.as_ref())?;
                     return Ok(CreateVolumeResponse {
                         volume: Some(self.volume_message(&rec)),
@@ -608,7 +630,11 @@ impl LocalDriver {
                 })?,
             }
         }
-        if let Some(rec) = self.try_adopt_for_create(req, capacity, source.as_ref())? {
+        if let Some(rec) = if raw_block {
+            None
+        } else {
+            self.try_adopt_for_create(req, capacity, source.as_ref())?
+        } {
             return Ok(CreateVolumeResponse {
                 volume: Some(self.volume_message(&rec)),
             });
@@ -619,7 +645,14 @@ impl LocalDriver {
             .filter(|s| !s.is_empty())
             .cloned();
         let uncommitted = req.parameters.get(PARAM_UNCOMMITTED).map(String::as_str) == Some("true");
-        let rec = self.provision(&req.name, capacity, source, claim_uid, uncommitted)?;
+        let rec = self.provision(
+            &req.name,
+            capacity,
+            source,
+            claim_uid,
+            uncommitted,
+            raw_block,
+        )?;
         Ok(CreateVolumeResponse {
             volume: Some(self.volume_message(&rec)),
         })
@@ -741,7 +774,11 @@ impl LocalDriver {
     }
 
     /// Resolves and pins a content source.
-    fn resolve_source(&self, source: Option<&SourceRef>) -> Result<Option<Source>, Status> {
+    fn resolve_source(
+        &self,
+        source: Option<&SourceRef>,
+        raw_block: bool,
+    ) -> Result<Option<Source>, Status> {
         let inner = &self.inner;
         Ok(match source {
             Some(SourceRef::Snapshot(s)) => {
@@ -749,6 +786,9 @@ impl LocalDriver {
                     .snapshot(s)
                     .filter(|r| r.phase == Phase::Ready)
                     .ok_or_else(|| error::not_found(format!("snapshot {s} does not exist")))?;
+                if snap.raw_block != raw_block {
+                    return Err(error::invalid("snapshot mode mismatch"));
+                }
                 let fd = inner.open_snapshot(&snap)?;
                 Some(Source {
                     subvolume: snap.subvolume,
@@ -761,6 +801,10 @@ impl LocalDriver {
                     .volume(v)
                     .filter(|r| r.phase == Phase::Ready)
                     .ok_or_else(|| error::not_found(format!("source volume {v} does not exist")))?;
+                if vol.raw_block != raw_block {
+                    return Err(error::invalid("clone mode mismatch"));
+                }
+                crate::block::idle(&vol)?;
                 // CreateVolume holds vol:<source> through installation. No
                 // stage or publish can appear between this check and the
                 // copy. A paused writer could pass both fingerprint scans.
@@ -797,9 +841,10 @@ impl LocalDriver {
         source: Option<SourceRef>,
         claim_uid: Option<String>,
         uncommitted: bool,
+        raw_block: bool,
     ) -> Result<VolumeRecord, Status> {
         let inner = &self.inner;
-        let src = self.resolve_source(source.as_ref())?;
+        let src = self.resolve_source(source.as_ref(), raw_block)?;
         if let Some(s) = &src {
             if capacity > 0 && capacity < s.floor {
                 return Err(error::status(
@@ -821,6 +866,8 @@ impl LocalDriver {
             path,
             // The intended storage type (rollback picks the right delete).
             subvolume: native || inner.storage.kind() == BackendKind::Btrfs,
+            raw_block,
+            block_target: None,
             origin: Origin::Provisioned,
             capacity_bytes: capacity,
             quota_enforced: false,
@@ -890,15 +937,22 @@ impl LocalDriver {
         (rec.identity, rec.fsid, rec.subvol_uuid) = (identity, fsid, subvol_uuid);
         inner.persist_volume(rec)?;
         staged.fill(inner, &content, "the source volume")?;
+        if rec.raw_block {
+            crate::block::size_image(
+                staged.entry.as_fd(),
+                rec.capacity_bytes,
+                rec.source.is_none(),
+            )?;
+        }
         // F-084: best-effort provisioning stamp (see `crate::stamp`).
         crate::stamp::write(staged.entry.as_fd(), crate::stamp::XATTR_VOLUME, &rec.id);
         staged.install(&stage, &rec.id, &rec.path)?;
         rec.staging = None;
         if rec.capacity_bytes > 0 {
-            rec.quota_enforced = inner.storage.set_quota(
+            rec.quota_enforced = inner.storage.initial_limit(
                 staged.entry.as_fd(),
                 rec.subvolume,
-                Some(rec.capacity_bytes),
+                rec.capacity_bytes,
             )?;
         }
         rec.phase = Phase::Ready;
@@ -1247,6 +1301,7 @@ impl LocalDriver {
         let Some(mut rec) = self.volume(&req.volume_id) else {
             return Ok(DeleteVolumeResponse {});
         };
+        crate::block::idle(&rec)?;
         if let Some((pv_uid, claim_uid)) = owner {
             match rec.pv_uid.as_deref() {
                 Some(owner_pv) if owner_pv == pv_uid => {}
@@ -1338,7 +1393,17 @@ impl LocalDriver {
             )));
         }
         Ok(
-            match req.volume_capabilities.iter().find_map(capability_error) {
+            match req
+                .volume_capabilities
+                .iter()
+                .find_map(capability_error)
+                .or_else(|| {
+                    let rec = self.volume(&req.volume_id)?;
+                    req.volume_capabilities
+                        .iter()
+                        .any(|cap| cap.is_block() != rec.raw_block)
+                        .then(|| "block/filesystem capability mismatch".to_owned())
+                }) {
                 Some(why) => ValidateVolumeCapabilitiesResponse {
                     confirmed: None,
                     message: why,
@@ -1407,10 +1472,8 @@ impl LocalDriver {
     /// # Errors
     /// `statvfs` failures.
     pub fn get_capacity(&self, req: &GetCapacityRequest) -> Result<GetCapacityResponse, Status> {
-        let unsupported = req
-            .volume_capabilities
-            .iter()
-            .any(|c| capability_error(c).is_some());
+        let unsupported =
+            !req.volume_capabilities.is_empty() && check_caps(&req.volume_capabilities).is_err();
         let foreign = req
             .accessible_topology
             .as_ref()
@@ -1453,7 +1516,7 @@ impl LocalDriver {
         }
         let want = capacity_of(Some(range))?;
         let _g = self.inner.begin(&[format!("vol:{}", req.volume_id)])?;
-        let rec = self.expand_locked(&req.volume_id, want)?;
+        let rec = self.expand_locked(&req.volume_id, want, req.volume_capability.as_ref())?;
         Ok(ControllerExpandVolumeResponse {
             capacity_bytes: i64_of(rec.capacity_bytes),
             node_expansion_required: false,
@@ -1471,11 +1534,19 @@ impl LocalDriver {
     /// limit is applied through `/proc/<pid>/fd/<n>` of that same fd while
     /// it is held: a replacement or abnormal subvolume at the recorded
     /// path never receives the limit.
-    pub(crate) fn expand_locked(&self, id: &str, want: u64) -> Result<VolumeRecord, Status> {
+    pub(crate) fn expand_locked(
+        &self,
+        id: &str,
+        want: u64,
+        capability: Option<&VolumeCapability>,
+    ) -> Result<VolumeRecord, Status> {
         let mut rec = self
             .volume(id)
             .filter(|r| r.phase == Phase::Ready)
             .ok_or_else(|| error::not_found(format!("volume {id} does not exist")))?;
+        if capability.is_some_and(|cap| cap.is_block() != rec.raw_block) {
+            return Err(error::invalid("volume mode mismatch"));
+        }
         if want == 0 || (rec.capacity_bytes != 0 && want <= rec.capacity_bytes) {
             return Ok(rec);
         }
@@ -1502,10 +1573,58 @@ impl LocalDriver {
             .inner
             .storage
             .set_quota(fd.as_fd(), rec.subvolume, Some(want))?;
+        if rec.raw_block {
+            crate::block::grow(fd.as_fd(), want)?;
+        }
         drop(fd);
         rec.capacity_bytes = want;
         self.inner.persist_volume(&rec)?;
         Ok(rec)
+    }
+
+    /// Apply a local VolumeAttributesClass to the verified volume root only.
+    /// A volume adopted from local-path is never eligible. The claim and PV
+    /// UIDs fence delayed reconciles across delete and recreate.
+    ///
+    /// # Errors
+    /// Refuses unsupported modes, mismatched ownership and abnormal volumes.
+    pub fn set_directory_mode(
+        &self,
+        id: &str,
+        claim_uid: &str,
+        pv_uid: Option<&str>,
+        mode: u32,
+    ) -> Result<(), Status> {
+        use rk_mount::rustix::fs::{self, Mode, OFlags};
+        if !matches!(mode, 0o700 | 0o750 | 0o770) {
+            return Err(error::invalid("unsupported directoryMode"));
+        }
+        let _guard = self.inner.begin(&[format!("vol:{id}")])?;
+        let rec = self
+            .volume(id)
+            .filter(|r| r.phase == Phase::Ready)
+            .ok_or_else(|| error::not_found(format!("volume {id} does not exist")))?;
+        if claim_uid.is_empty()
+            || rec.origin.is_adopted()
+            || rec.claim_uid.as_deref() != Some(claim_uid)
+            || rec.pv_uid.as_deref() != pv_uid
+            || rec.uncommitted != pv_uid.is_none()
+        {
+            return Err(error::status(
+                Code::FailedPrecondition,
+                "volume owner mismatch",
+            ));
+        }
+        let pinned = self.inner.open_volume_for_use(&rec)?;
+        let dir = fs::openat(
+            &pinned,
+            c".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .map_err(|e| error::io("reopen volume root", &e.into()))?;
+        fs::fchmod(&dir, Mode::from_raw_mode(mode))
+            .map_err(|e| error::io("set volume directoryMode", &e.into()))
     }
 
     /// `CreateSnapshot`: idempotent by `name`. Subvolumes are snapshotted
@@ -1588,7 +1707,9 @@ impl LocalDriver {
         refuse_existing(&self.inner, &path)?;
         let native = self.inner.storage.snapshots_natively(vol.subvolume);
         let (secs, nanos) = now();
+        crate::block::idle(&vol)?;
         let mut rec = SnapshotRecord {
+            raw_block: vol.raw_block,
             id: req.name.clone(),
             source_volume_id: vol.id.clone(),
             path,

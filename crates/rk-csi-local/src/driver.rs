@@ -856,6 +856,8 @@ impl Inner {
             id: id.to_owned(),
             path: canon,
             subvolume: false,
+            raw_block: false,
+            block_target: None,
             origin: Origin::LocalPath {
                 root: root.path().to_path_buf(),
                 namespace,
@@ -1129,6 +1131,15 @@ impl Inner {
             };
         }
         if origin == Some("provisioned") && ctx.contains_key(crate::local_path::CTX_RESTORED_NODE) {
+            if ctx
+                .get("local.csi.rustkube.io/volume-mode")
+                .is_some_and(|mode| mode == "Block")
+            {
+                return Err(error::status(
+                    Code::FailedPrecondition,
+                    "block device ownership requires the original volume record".to_owned(),
+                ));
+            }
             return self.seed_restored(id, ctx);
         }
         Err(error::not_found(format!("volume {id} does not exist")))
@@ -1252,6 +1263,8 @@ impl Inner {
             id: id.to_owned(),
             path: canon,
             subvolume: subvol_uuid.is_some(),
+            raw_block: false,
+            block_target: None,
             origin: Origin::Provisioned,
             capacity_bytes: ctx
                 .get(CTX_CAPACITY)

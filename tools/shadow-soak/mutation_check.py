@@ -966,7 +966,7 @@ MUTATIONS: list[tuple[str, ...]] = [
     ('r7-7-config-validation-off', '    if mu is not None and not (MIRROR_STOP_UNIT_NAME.match(mu) and KILL_SWITCH_UNIT.match(mu)):', '    if False:'),
     ('r7-7-sh-regex-drift', r"unit_re='^rk-shadow-[A-Za-z0-9_.:@\\-]+\.(service|timer)$'", "unit_re='^rk-shadow-[a-z0-9][a-z0-9.-]*\\.(service|timer)$'", 'kill-switch.sh'),
     # == Astra R8 P1 blockers (shadow soak #3) ==
-    ('r8-1-fixture-drift', '  --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated\n', '', 'fixtures/rustkube-server-ha-usage.txt'),
+    ('r8-1-fixture-drift', '  --no-aggregation             Do not serve apiregistration.k8s.io APIServices (no aggregated\n', '', 'fixtures/rustkube-server-ha-merged-usage.txt'),
     ('r8-2-py-exit4-rejected', 'IS_ACTIVE_STOPPED_EXITS = (3, 4)', 'IS_ACTIVE_STOPPED_EXITS = (3,)'),
     ('r8-2-py-manager-unchecked', '    return reachable, detail if reachable else f"{detail}; {why}"', '    return True, detail'),
     ('r8-2-sh-exit4-rejected', '  [[ ( $st -eq 3 || $st -eq 4 ) &&', '  [[ ( $st -eq 3 ) &&', 'kill-switch.sh'),

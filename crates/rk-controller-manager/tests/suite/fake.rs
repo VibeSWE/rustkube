@@ -1647,6 +1647,21 @@ impl FakeServer {
         ));
     }
 
+    /// Unlike on_write, an intervening PATCH or PUT must not consume this hook.
+    pub(crate) fn on_delete(
+        &self,
+        group: &str,
+        resource: &str,
+        name: &str,
+        f: impl FnOnce(&FakeServer) + Send + 'static,
+    ) {
+        self.write_hooks.lock().unwrap().push((
+            format!("DELETE {}", gvr_key(group, resource)),
+            name.to_owned(),
+            Box::new(f),
+        ));
+    }
+
     fn fire_write_hook(&self, key: &str, name: &str) {
         let hook = {
             let mut hooks = self.write_hooks.lock().unwrap();
@@ -2495,6 +2510,7 @@ impl FakeServer {
         token: Option<&FencingToken>,
     ) -> Result<DeleteResult<RawObject>, WriteErr> {
         let key = Self::kind_key(&target.gvr);
+        self.fire_write_hook(&format!("DELETE {key}"), &target.name);
         self.fire_write_hook(&key, &target.name);
         let mut st = self.lock();
         self.check_token_locked(&st, token)?;

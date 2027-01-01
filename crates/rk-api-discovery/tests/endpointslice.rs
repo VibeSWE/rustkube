@@ -324,3 +324,154 @@ fn sn9_messages_match_upstream() {
         "{got:?}"
     );
 }
+
+fn causes(errs: &ErrorList) -> Vec<(String, String)> {
+    errs.iter().map(|e| (e.field.clone(), e.body())).collect()
+}
+
+fn cause(field: &str, body: &str) -> (String, String) {
+    (field.to_owned(), body.to_owned())
+}
+
+/// `validatePorts` (v1.38.0) checks name, protocol and appProtocol only.
+#[test]
+fn port_number_is_not_range_checked() {
+    for port in [None, Some(-1), Some(0), Some(65_535), Some(65_536)] {
+        let mut s = slice();
+        s.ports.iter_mut().flatten().for_each(|p| p.port = port);
+        let errs = validate_endpoint_slice(&s);
+        assert!(errs.is_empty(), "{port:?}: {errs}");
+    }
+}
+
+/// `validate.Immutable` and `validate.RequiredValue` both report before the
+/// declarative short circuit; the enum check does not run.
+#[test]
+fn address_type_update_reports_every_short_circuit_rule() {
+    let mut old = slice();
+    old.endpoints = None;
+    let immutable = cause("addressType", "Invalid value: null: field is immutable");
+    let update = |ty: &str| {
+        let new = EndpointSlice {
+            address_type: ty.into(),
+            ..old.clone()
+        };
+        causes(&validate_endpoint_slice_update(&new, &old))
+    };
+    assert_eq!(
+        update(""),
+        [immutable.clone(), cause("addressType", "Required value")]
+    );
+    assert_eq!(update("IPX"), [immutable]);
+}
+
+/// `Semantic.DeepEqual` equates nil and empty slices and maps, so neither
+/// spelling counts as an endpoint change.
+#[test]
+fn update_treats_nil_and_empty_as_unchanged() {
+    let mut old = slice();
+    old.endpoints = Some(vec![Endpoint {
+        addresses: None,
+        deprecated_topology: None,
+        ..endpoint("")
+    }]);
+    let mut new = old.clone();
+    new.endpoints = Some(vec![Endpoint {
+        addresses: Some(Vec::new()),
+        deprecated_topology: Some(std::collections::BTreeMap::new()),
+        ..endpoint("")
+    }]);
+    let errs = validate_endpoint_slice_update(&new, &old);
+    assert!(errs.is_empty(), "{errs}");
+    assert_only(
+        &validate_endpoint_slice(&new),
+        T::Required,
+        "endpoints[0].addresses",
+    );
+}
+
+/// The endpoint limit only stops the handwritten checks; declarative
+/// `addresses` rules still visit each endpoint.
+#[test]
+fn too_many_endpoints_still_checks_address_counts() {
+    let mut s = slice();
+    let mut endpoints = vec![endpoint("127.0.0.1"); 1001];
+    endpoints.push(Endpoint {
+        addresses: None,
+        ..endpoint("")
+    });
+    s.endpoints = Some(endpoints);
+    assert_eq!(
+        causes(&validate_endpoint_slice(&s)),
+        [
+            cause("endpoints", "Too many: 1002: must have at most 1000 items"),
+            cause("endpoints[1001].addresses", "Required value"),
+        ]
+    );
+}
+
+/// Handwritten errors come first, declarative ones are appended.
+#[test]
+fn declarative_errors_follow_handwritten_ones() {
+    let mut s = slice();
+    s.address_type = "IPX".into();
+    s.endpoints = Some(vec![Endpoint {
+        addresses: None,
+        hostname: Some("Bad".into()),
+        ..endpoint("")
+    }]);
+    s.ports
+        .iter_mut()
+        .flatten()
+        .for_each(|p| p.protocol = Some("ICMP".into()));
+    let errs = validate_endpoint_slice(&s);
+    let fields: Vec<_> = errs.iter().map(|e| e.field.as_str()).collect();
+    assert_eq!(
+        fields,
+        [
+            "ports[0].protocol",
+            "endpoints[0].hostname",
+            "addressType",
+            "endpoints[0].addresses",
+        ]
+    );
+}
+
+#[test]
+fn update_reports_metadata_before_port_and_address_type_errors() {
+    let old = slice();
+    let mut new = old.clone();
+    new.metadata.resource_version.clear();
+    new.ports.as_mut().unwrap().first_mut().unwrap().protocol = Some("ICMP".into());
+    new.address_type = "IPv6".into();
+    let errs = validate_endpoint_slice_update(&new, &old);
+    let fields: Vec<_> = errs.iter().map(|e| e.field.as_str()).collect();
+    assert_eq!(
+        fields,
+        [
+            "metadata.resourceVersion",
+            "ports[0].protocol",
+            "addressType"
+        ]
+    );
+}
+
+#[test]
+fn reserved_zone_topology_message_matches_upstream() {
+    let mut s = slice();
+    s.endpoints = Some(vec![Endpoint {
+        deprecated_topology: Some(
+            [("topology.kubernetes.io/zone".to_owned(), "a".to_owned())]
+                .into_iter()
+                .collect(),
+        ),
+        ..endpoint("10.0.0.1")
+    }]);
+    assert_eq!(
+        causes(&validate_endpoint_slice(&s)),
+        [cause(
+            "endpoints[0].deprecatedTopology[topology.kubernetes.io/zone]",
+            "Internal error: reserved key was not removed in conversion"
+        )]
+    );
+}

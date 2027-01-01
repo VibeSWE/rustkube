@@ -127,74 +127,10 @@ pub fn pull_backoff_key(pod_uid: &str, container: &str) -> String {
     format!("pull/{pod_uid}/{container}")
 }
 
-/// Container `restartPolicy` decision after an exit with `code` (pod-level policy).
-#[must_use]
-pub fn should_restart(policy: &str, code: i32) -> bool {
-    match policy {
-        "Never" => false,
-        "OnFailure" => code != 0,
-        _ => true,
-    }
-}
-
-/// Upstream `podutil.FindMatchingContainerRestartRule`: the first rule whose
-/// `exitCodes` requirement matches `exit_code` (`In` / `NotIn`).
-#[must_use]
-pub fn find_matching_container_restart_rule(
-    container: &v1::Container,
-    exit_code: i32,
-) -> Option<&v1::ContainerRestartRule> {
-    container.restart_policy_rules.iter().find(|rule| {
-        let Some(exit_codes) = rule.exit_codes.as_deref() else {
-            return false;
-        };
-        let matched = exit_codes.values.contains(&exit_code);
-        match exit_codes.operator.as_str() {
-            "In" => matched,
-            "NotIn" => !matched,
-            _ => false,
-        }
-    })
-}
-
-/// F340-R3-11: upstream `podutil.ContainerShouldRestart` (v1.37.3, the
-/// `ContainerRestartRules` gate on by default): whether container `c`
-/// restarts after exiting with `code`. A container-level `restartPolicy`
-/// wins over the pod's `pod_policy` (its first matching
-/// `restartPolicyRules` entry with action `Restart` or
-/// `RestartAllContainers` first); without one the pod's policy decides.
-///
-/// F340-R4-13: a matching `RestartAllContainers` rule is a restart here,
-/// never a final exit; the pod worker performs the in-place whole-pod reset
-/// (`RestartingAllContainers`: every other init/app container killed and
-/// removed and the pod re-initialized without recreating the sandbox).
-#[must_use]
-pub fn container_should_restart(
-    container: &v1::Container,
-    pod: &v1::PodSpec,
-    exit_code: i32,
-) -> bool {
-    restart_after_exit(container, &pod.restart_policy, exit_code)
-}
-
-/// Apply rules only when a real exit code is available.
-#[must_use]
-pub(crate) fn restart_after_exit(c: &v1::Container, pod_policy: &str, code: i32) -> bool {
-    if let Some(policy) = c.restart_policy.as_deref() {
-        if find_matching_container_restart_rule(c, code)
-            .is_some_and(|r| r.action == "Restart" || r.action == "RestartAllContainers")
-        {
-            return true;
-        }
-        match policy {
-            "Always" => return true,
-            "OnFailure" => return code != 0,
-            "Never" => return false,
-            _ => {}
-        }
-    }
-    should_restart(pod_policy, code)
-}
+pub(crate) use rk_api_core::restart::restart_after_exit;
+pub use rk_api_core::restart::{
+    container_should_restart, find_matching_container_restart_rule, should_restart,
+};
 
 /// [`container_should_restart`] for the named app or init container of `pod`.
 #[must_use]

@@ -142,6 +142,8 @@ pub struct PodStatusInput {
     pub sandbox_ready: bool,
     /// `status.hostIP`.
     pub host_ip: String,
+    /// Secondary host IP on a dual-stack node.
+    pub secondary_host_ip: Option<String>,
     /// `status.podIPs`.
     pub pod_ips: Vec<String>,
     /// `status.startTime` (first time the kubelet acknowledged the pod).
@@ -1565,9 +1567,10 @@ fn compute_pod_status_tracked(
         host_ips: if input.host_ip.is_empty() {
             Vec::new()
         } else {
-            vec![v1::HostIP {
-                ip: input.host_ip.clone(),
-            }]
+            std::iter::once(&input.host_ip)
+                .chain(&input.secondary_host_ip)
+                .map(|ip| v1::HostIP { ip: ip.clone() })
+                .collect()
         },
         pod_ip: input.pod_ips.first().cloned().unwrap_or_default(),
         pod_ips: input
@@ -1708,6 +1711,7 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
         app,
         sandbox_ready,
         host_ip,
+        secondary_host_ip,
         pod_ips,
         start_time,
         terminating,
@@ -1724,6 +1728,7 @@ fn same_input(a: &PodStatusInput, b: &PodStatusInput) -> bool {
         && *terminating == b.terminating
         && *start_time == b.start_time
         && *host_ip == b.host_ip
+        && *secondary_host_ip == b.secondary_host_ip
         && *pod_ips == b.pod_ips
         && *failed == b.failed
         && *message == b.message
@@ -1920,17 +1925,7 @@ struct LastWritten {
     status: Arc<v1::PodStatus>,
 }
 
-/// Upstream `AllContainersCouldRestart` (`pkg/api/v1/pod/util.go:494-513`).
-pub(crate) fn all_containers_could_restart(spec: &v1::PodSpec) -> bool {
-    spec.init_containers
-        .iter()
-        .chain(spec.containers.as_deref().unwrap_or_default())
-        .any(|c| {
-            c.restart_policy_rules
-                .iter()
-                .any(|r| r.action == "RestartAllContainers")
-        })
-}
+pub(crate) use rk_api_core::restart::all_containers_could_restart;
 
 /// F-330 r4 (R3-6): upstream `checkContainerStateTransition`
 /// (`status/status_manager.go:850-927`, applied by `updateStatusInternal`

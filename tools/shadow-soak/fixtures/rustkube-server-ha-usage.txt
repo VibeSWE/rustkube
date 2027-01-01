@@ -18,11 +18,19 @@ Options:
   --disable-agent              Control-plane only: skip kubelet, runtime, CNI, proxy, and local node
                                (mandatory with --ha-cluster)
   --no-agent                   Same as --disable-agent
+  --disable-scheduler          Leave scheduling to an external scheduler (standalone --no-agent)
   --disable <LIST>             Turn off built-in components, comma-separated / repeatable:
                                agent, proxy, controllers, metrics, metrics-api, csi, aggregation,
                                coredns, default-cni
   --data-dir <PATH>            Data root (default: /var/lib/rustkube as root, else
                                ~/.local/share/rustkube)
+  --log-root <PATH>            CRI pod-log root (default: <data-dir>/logs; e.g. /var/log/pods
+                               for upstream layout with sibling /var/log/containers symlinks)
+  --pod-manifest-path <PATH>   Directory or file of static Pod manifests (default: disabled)
+  --volume-plugin-dir <PATH>   FlexVolume plugin directory (default: /usr/libexec/kubernetes/kubelet-plugins/volume/exec)
+  --enable-system-log-query[=BOOL]
+                               Let clients with get nodes/log read the node's journal and
+                               /var/log through the kubelet's /logs/?query= (default: false)
   --pki-dir <PATH>             Shared cluster PKI dir (default: <data-dir>/pki)
   --bind-addr <ADDR:PORT>      HTTPS API listen address (default: 0.0.0.0:6443 on a node with
                                a real runtime so pods reach the API, else 127.0.0.1:6443)
@@ -36,6 +44,17 @@ Options:
   --kubelet-port <PORT>        Kubelet HTTPS endpoint port on the node IP, serving
                                logs, exec, attach, port-forward and nodes/proxy to
                                the API server (default: 0 = ephemeral; upstream uses 10250)
+  --healthz-port <PORT>        Loopback-only (127.0.0.1) kubelet HTTP /healthz port
+                               serving GET/HEAD /healthz (default: 0 = disabled;
+                               upstream uses 10248)
+  --read-only-port <PORT>      Loopback-only (127.0.0.1) restricted kubelet read-only HTTP port
+                               serving /metrics/cadvisor, /metrics/resource, /healthz,
+                               /stats/summary (default: 0 = disabled; upstream uses 10255)
+  --controller-manager-port <PORT>
+                               Loopback-only (127.0.0.1) HTTPS controller-manager /metrics port
+                               (default: 0 = disabled; upstream uses 10257)
+  --scheduler-port <PORT>      Loopback-only (127.0.0.1) HTTPS scheduler /metrics port
+                               (default: 0 = disabled; upstream uses 10259)
   --proxy-backend-ca <PATH>    PEM CA bundle that https node-port backends of nodes/proxy
                                may chain to, besides the cluster CA (always verified; https
                                pod/service backends are not verified, as upstream)
@@ -54,6 +73,10 @@ Options:
   --no-proxy                   Disable in-process rk-proxy nftables service proxy
   --no-coredns                 Do not create the built-in CoreDNS add-on (kube-system/coredns
                                + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
+  --dns-mode <MODE>            Cluster DNS mode: coredns (default) or in-process (zero-alloc
+                               rk-dns-wire server fed by shared Service/EndpointSlice informers)
+  --in-process-dns-bind <ADDR> UDP/TCP bind address for --dns-mode=in-process (default:
+                               <cluster-dns>:53)
   --network-policy <MODE>      NetworkPolicy enforcement: native (default; built-in
                                nftables) or off (the CNI enforces, e.g. Cilium/Calico)
   --lb-mode <MODE>             LoadBalancer Services: off (default; they stay <pending>),
@@ -87,6 +110,9 @@ Options:
   --kms-socket <PATH>          Encrypt Secrets at rest via external KMS v2 gRPC Unix socket
   --kms-config <PATH>          JSON KMS encryption-at-rest config file (local keyFile/keyId may
                                list decrypt-only `previousKeys` for a KEK rotation)
+  --encryption-provider-config <PATH>
+                               Upstream apiserver.config.k8s.io/v1 EncryptionConfiguration file
+                               (mutually exclusive with --kms-key-file / --kms-socket / --kms-config)
   --reseal-encryption-marker   KMS key rotation: open the store with the same flags, re-seal the
                                cluster KMS canary under the CURRENT KMS write key, then exit
                                without serving (HA: stop every voter, run each once with this)
@@ -125,9 +151,16 @@ Options:
   --insecure-registry <HOST:PORT>
                                HTTP only for this loopback registry (localhost, 127.0.0.0/8
                                or [::1], explicit port, repeatable). Defaults to HTTPS.
+  --allow-absolute-oci-tar-paths[=BOOL]  Strip leading `/` on regular/dir OCI tar paths (default: false).
   --device-plugin-dir <PATH>   Device plugin dir: kubelet.sock is served there while the
                                runtime can create device nodes (default:
-                               /var/lib/kubelet/device-plugins; empty: no device plugins)
+                               /var/lib/kubelet/device-plugins; empty: no device plugins).
+                               Only the default dir clears pre-existing non-hidden *.sock
+                               sockets on start unless --clear-device-plugin-sockets is set.
+  --clear-device-plugin-sockets[=BOOL]
+                               Opt in to clearing pre-existing non-hidden *.sock sockets on
+                               start in a custom dedicated --device-plugin-dir (never use on
+                               a shared dir such as /run; default: false).
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
                                nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
@@ -158,15 +191,24 @@ Options:
   --adopt-k3s-local-path       Opt in to adopting /var/lib/rancher/k3s/storage into the
                                built-in local.csi.rustkube.io driver (Retain policy; requires
                                source PVs patched to Retain and per-PV ownership-handoff)
-  --audit-log <PATH>           Append audit log to PATH (RustKube native JSON-lines schema,
-                               not Kubernetes audit.k8s.io/v1 Event)
+  --audit-log <PATH>           Append audit log to PATH (RustKube native JSON-lines schema, or
+                               upstream audit.k8s.io/v1 Event when --audit-policy-file is set)
+  --audit-policy-file <PATH>   Upstream audit.k8s.io/v1 Policy YAML/JSON filtering audit events
+  --audit-webhook-config-file <PATH>
+                               Kubeconfig file for batched async audit.k8s.io/v1 EventList POSTs
+                               (defaults to Metadata level when --audit-policy-file is unset)
   --audit-capacity <N>         In-memory audit ring capacity (default: 16384)
   --wal-segment-mib <N>        WAL segment size in MiB (default: 64)
   --wal-slots <N>              Number of WAL ring slots (default: 4 single-node, 8 HA)
   --wal-fdatasync              Use buffered fdatasync instead of WAL startup probe
   --compaction-interval <DUR>  Periodic MVCC compaction interval, 0 disables (default: 5m)
   --compaction-retention <DUR> MVCC history retention before compaction, >= interval (default: 5m)
+  --snapshot-interval <DUR>    Periodic online RKSNAP backup interval, 0 disables (default: 0)
+  --snapshot-dir <PATH>        Directory for scheduled snapshots (default: <data-dir>/snapshots)
+  --snapshot-retention <N>     Number of scheduled snapshots to retain after each save (default: 5)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --runtime-config <LIST>      API versions to turn on or off, as GROUP/VERSION[=BOOL],...; the
+                               one switchable version is resource.k8s.io/v1beta2 (default: off)
   --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
                                and list continues from it never get 410 (default: 75s,
                                capped at --compaction-retention; also `--ha-voter`)
@@ -175,6 +217,8 @@ Options:
   --history-hard-mib <N>       MVCC history hard byte cap, regardless of age (default: 512)
   --history-hard-events <N>    MVCC history hard revision cap, regardless of age
                                (default: 1048576)
+  --memory-profile <MODE>      Memory footprint preset: default or low (tighter MVCC/Raft/
+                               WatchFrameCache/HTTP2/Tokio/OCI defaults; explicit flags override)
   --enable-agent-join          Multi-node mode with zero bootstrap tokens: joined agents
                                keep renewing their certs, but no new node can enroll
   --bootstrap-token <ID.SECRET>
@@ -185,6 +229,10 @@ Options:
                                Read bootstrap tokens (one per line, `#` comments) from a
                                regular file without group/other access (repeatable)
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
+  --auto-approve-serving-renewals
+                               Approve a joined node's kubelet-serving request when it asks
+                               for exactly the name and IPs a cluster admin approved for it
+                               before; its first request always waits for an admin
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
   --service-account-issuer <URL>
@@ -215,6 +263,24 @@ Options:
                                PEM client cert chain presented to mTLS webhooks
   --admission-webhook-client-key <PATH>
                                PEM private key for --admission-webhook-client-cert (0600)
+  --token-auth-file <PATH>     CSV static bearer token file (`token,user,uid[,groups]`)
+  --authentication-config <PATH>
+                               Upstream AuthenticationConfiguration (OIDC JWT & anonymous rules)
+  --authentication-token-webhook-config-file <PATH>
+                               Kubeconfig for external TokenReview webhook authenticator
+  --client-ca-file <PATH>      Extra PEM client CA bundle trusted for mTLS authn (repeatable)
+  --enable-admission-plugins <LIST>
+                               Admission plugins to enable, comma-separated / repeatable
+  --disable-admission-plugins <LIST>
+                               Admission plugins to disable, comma-separated / repeatable
+                               (must not overlap --enable-admission-plugins)
+  --authorization-mode <LIST>  Ordered modes: Node, RBAC, Webhook, AlwaysAllow, AlwaysDeny
+                               (comma-separated / repeatable; default: Node,RBAC)
+  --authorization-config <PATH>
+                               Upstream apiserver.config.k8s.io/v1 AuthorizationConfiguration
+  --authorization-webhook-config-file <PATH>
+                               Kubeconfig file for an external authorization.k8s.io/v1
+                               SubjectAccessReview webhook authorizer
   -h, --help                   Show this help message
 
 HA control-plane & voter options (`--ha-cluster` / `--node-id` + `--initial-cluster`, or `--ha-voter`):

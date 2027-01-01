@@ -1139,3 +1139,49 @@ async fn r7_p1_12_disruption_controller_discovers_custom_scale_crd_owner() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// v1.38 feature venue: the DRA switch cannot affect stable APIs or expose
+/// historical authentication versions selected by the upstream SSR table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn feature_api_versions_over_https() {
+    for beta in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let mut cfg = ServerConfig::for_tests(dir.path());
+        assert!(!cfg.resource_v1beta2);
+        cfg.resource_v1beta2 = beta;
+        let server = SingleNodeServer::start(cfg).await.unwrap();
+        let addr = server.local_addr();
+        let ca = server.pki().ca_cert_pem().to_owned();
+        let kc = server.pki().admin_kubeconfig(server.server_url());
+        let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+        for (version, expected) in [
+            ("v1", 200),
+            ("v1beta2", if beta { 200 } else { 404 }),
+            ("v1beta1", 404),
+        ] {
+            for resource in ["resourceclaims", "resourceclaimtemplates"] {
+                let path = format!("/apis/resource.k8s.io/{version}/namespaces/default/{resource}");
+                let (status, body) = raw_https_get(addr, &path, &ca, admin).await;
+                assert_eq!(status, expected, "{path}: {body}");
+            }
+        }
+        for version in ["v1", "v1beta1", "v1alpha1"] {
+            let path = format!("/apis/authentication.k8s.io/{version}");
+            let (status, body) = raw_https_get(addr, &path, &ca, admin).await;
+            if version == "v1" {
+                assert_eq!(status, 200, "{body}");
+                let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+                assert!(
+                    doc["resources"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|r| r["name"] == "selfsubjectreviews")
+                );
+            } else {
+                assert_eq!(status, 404, "{path}: {body}");
+            }
+        }
+        server.shutdown().await.unwrap();
+    }
+}

@@ -4,10 +4,10 @@ use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use rk_api_meta::validation::{
-    BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_dns1123_subdomain, is_valid_cidr,
-    is_valid_ip_for_legacy_field, is_valid_port_num, name_is_dns_label, parse_ip_sloppy,
-    validate_dns1123_label, validate_dns1123_subdomain, validate_labels, validate_object_meta,
-    validate_object_meta_update, validate_qualified_name,
+    BadValue, ErrorList, FieldError, FieldPath, invalid_each, is_dns1123_subdomain,
+    is_valid_cidr_for_legacy_field, is_valid_ip_for_legacy_field, is_valid_port_num,
+    name_is_dns_label, parse_ip_sloppy, validate_dns1123_label, validate_dns1123_subdomain,
+    validate_labels, validate_object_meta, validate_object_meta_update, validate_qualified_name,
 };
 
 use super::{validate_non_special_ip, validate_port_num_or_name, validate_protocol};
@@ -41,6 +41,12 @@ impl Default for ServiceValidationOptions {
 }
 
 const SERVICE_TYPES: [&str; 4] = ["ClusterIP", "ExternalName", "LoadBalancer", "NodePort"];
+/// `core.AnnotationLoadBalancerSourceRangesKey`.
+const LB_SOURCE_RANGES_ANNOTATION: &str = "service.beta.kubernetes.io/load-balancer-source-ranges";
+/// `core.DeprecatedAnnotationTopologyAwareHints`.
+const TOPOLOGY_HINTS_ANNOTATION: &str = "service.kubernetes.io/topology-aware-hints";
+/// `core.AnnotationTopologyMode`.
+const TOPOLOGY_MODE_ANNOTATION: &str = "service.kubernetes.io/topology-mode";
 const LB_ONLY: &str = "may only be used when `type` is 'LoadBalancer'";
 const NOT_FOR_EXTERNAL_NAME: &str = "may not be set for ExternalName services";
 
@@ -51,6 +57,11 @@ fn spec_path() -> FieldPath {
 /// `isHeadlessService`: exactly one cluster IP, `None`.
 fn is_headless(spec: &ServiceSpec) -> bool {
     matches!(spec.cluster_ips.as_slice(), [only] if only == "None")
+}
+
+fn annotation<'a>(svc: &'a Service, key: &str) -> Option<&'a str> {
+    let annotations = svc.metadata.annotations.as_ref()?;
+    annotations.get(key).map(String::as_str)
 }
 
 fn ip_list(v: &[String]) -> BadValue {
@@ -264,8 +275,14 @@ fn validate_ip_families(spec: &ServiceSpec) -> ErrorList {
 }
 
 /// `clusterIPs` stand-alone checks. Returns `true` when an invalid IP was
-/// found (later dual-stack checks are then skipped).
-fn validate_cluster_ip_values(spec: &ServiceSpec, path: &FieldPath, errs: &mut ErrorList) -> bool {
+/// found (later dual-stack checks are then skipped). Values already present
+/// in `old` stay valid even if they predate the strict IP rules.
+fn validate_cluster_ip_values(
+    spec: &ServiceSpec,
+    old: Option<&ServiceSpec>,
+    path: &FieldPath,
+    errs: &mut ErrorList,
+) -> bool {
     let mut bad = false;
     for (i, ip) in spec.cluster_ips.iter().enumerate() {
         if i == 0 && ip == "None" {
@@ -277,6 +294,9 @@ fn validate_cluster_ip_values(spec: &ServiceSpec, path: &FieldPath, errs: &mut E
                     "'None' must be the first and only value",
                 ));
             }
+            continue;
+        }
+        if old.is_some_and(|o| o.cluster_ips.contains(ip)) {
             continue;
         }
         let ip_errs = is_valid_ip_for_legacy_field(&path.index(i), ip, &[]);
@@ -296,8 +316,13 @@ fn validate_cluster_ip_values(spec: &ServiceSpec, path: &FieldPath, errs: &mut E
     bad
 }
 
+/// `netutils.IsIPv6String`: like Go's `net.IP`, an IPv4-mapped IPv6 address
+/// counts as IPv4.
 fn is_v6(ip: &str) -> bool {
-    matches!(ip.parse::<IpAddr>(), Ok(IpAddr::V6(_)))
+    matches!(
+        parse_ip_sloppy(ip).map(|a| a.to_canonical()),
+        Some(IpAddr::V6(_))
+    )
 }
 
 /// Upstream `pkg/apis/core/validation/validation.go:9395`
@@ -306,18 +331,24 @@ fn is_v6(ip: &str) -> bool {
 /// Service allocator's `initIPFamilyFields` before IP allocation.
 #[must_use]
 pub fn validate_service_cluster_ips_related_fields(svc: &Service) -> ErrorList {
-    validate_cluster_ips(&svc.spec)
+    validate_service_cluster_ips_with_old(svc, None)
+}
+
+/// Pre-validates a Service before allocation, allowing legacy addresses already stored on update.
+#[must_use]
+pub fn validate_service_cluster_ips_with_old(svc: &Service, old: Option<&Service>) -> ErrorList {
+    validate_cluster_ips(&svc.spec, old.map(|o| &o.spec))
 }
 
 /// `ValidateServiceClusterIPsRelatedFields`.
-fn validate_cluster_ips(spec: &ServiceSpec) -> ErrorList {
+fn validate_cluster_ips(spec: &ServiceSpec, old: Option<&ServiceSpec>) -> ErrorList {
     if spec.type_ == "ExternalName" {
         return ErrorList::new();
     }
     let path = spec_path().child("clusterIPs");
     let mut errs = validate_cluster_ip_sync(spec, &path);
     errs.append(validate_ip_families(spec));
-    if validate_cluster_ip_values(spec, &path, &mut errs) {
+    if validate_cluster_ip_values(spec, old, &path, &mut errs) {
         return errs;
     }
     if let [a, b] = spec.cluster_ips.as_slice() {
@@ -346,12 +377,18 @@ fn validate_cluster_ips(spec: &ServiceSpec) -> ErrorList {
     errs
 }
 
-fn validate_external_ips(spec: &ServiceSpec) -> ErrorList {
+/// `externalIPs`: strict for new values; values already present in `old` skip
+/// the format check but must still be non-special.
+fn validate_external_ips(spec: &ServiceSpec, old: Option<&ServiceSpec>) -> ErrorList {
     let path = spec_path().child("externalIPs");
     let mut errs = ErrorList::new();
     for (i, ip) in spec.external_ips.iter().enumerate() {
         let ip_path = path.index(i);
-        let ip_errs = is_valid_ip_for_legacy_field(&ip_path, ip, &[]);
+        let ip_errs = if old.is_some_and(|o| o.external_ips.contains(ip)) {
+            ErrorList::new()
+        } else {
+            is_valid_ip_for_legacy_field(&ip_path, ip, &[])
+        };
         if ip_errs.is_empty() {
             errs.append(validate_non_special_ip(ip, &ip_path));
         } else {
@@ -413,8 +450,29 @@ fn validate_type_and_ports(spec: &ServiceSpec, opts: &ServiceValidationOptions) 
     errs
 }
 
-/// `loadBalancerSourceRanges` and `allocateLoadBalancerNodePorts`.
-fn validate_load_balancer_fields(spec: &ServiceSpec) -> ErrorList {
+/// The topology annotations must agree when both are set.
+fn validate_topology_annotations(svc: &Service) -> ErrorList {
+    match (
+        annotation(svc, TOPOLOGY_MODE_ANNOTATION),
+        annotation(svc, TOPOLOGY_HINTS_ANNOTATION),
+    ) {
+        (Some(mode), Some(hints)) if mode != hints => FieldError::invalid(
+            &FieldPath::new("metadata")
+                .child("annotations")
+                .key(TOPOLOGY_MODE_ANNOTATION),
+            mode,
+            format!("must match annotations[{TOPOLOGY_HINTS_ANNOTATION}] when both are specified"),
+        )
+        .into(),
+        _ => ErrorList::new(),
+    }
+}
+
+/// `loadBalancerSourceRanges` (or, when that is empty, its legacy
+/// annotation) and `allocateLoadBalancerNodePorts`. Source ranges already
+/// present in `old` are not re-validated.
+fn validate_load_balancer_fields(svc: &Service, old: Option<&Service>) -> ErrorList {
+    let spec = &svc.spec;
     let sp = spec_path();
     let is_lb = spec.type_ == "LoadBalancer";
     let mut errs = ErrorList::new();
@@ -424,9 +482,30 @@ fn validate_load_balancer_fields(spec: &ServiceSpec) -> ErrorList {
         if !is_lb {
             errs.push(FieldError::forbidden(&path, LB_ONLY));
         }
+        let existing: Vec<&str> = old
+            .into_iter()
+            .flat_map(|o| &o.spec.load_balancer_source_ranges)
+            .map(|r| r.trim())
+            .collect();
         for (i, r) in spec.load_balancer_source_ranges.iter().enumerate() {
-            let r = r.trim();
-            errs.append(invalid_each(&path.index(i), r, is_valid_cidr(r)));
+            errs.append(is_valid_cidr_for_legacy_field(
+                &path.index(i),
+                r.trim(),
+                &existing,
+            ));
+        }
+    } else if let Some(val) = annotation(svc, LB_SOURCE_RANGES_ANNOTATION) {
+        let path = FieldPath::new("metadata")
+            .child("annotations")
+            .key(LB_SOURCE_RANGES_ANNOTATION);
+        if !is_lb {
+            errs.push(FieldError::forbidden(&path, LB_ONLY));
+        }
+        let unchanged = old.and_then(|o| annotation(o, LB_SOURCE_RANGES_ANNOTATION)) == Some(val);
+        if !unchanged && !val.trim().is_empty() {
+            for r in val.split(',') {
+                errs.append(is_valid_cidr_for_legacy_field(&path, r.trim(), &[]));
+            }
         }
     }
     if spec.allocate_load_balancer_node_ports.is_some() && !is_lb {
@@ -566,9 +645,18 @@ fn validate_internal_traffic(spec: &ServiceSpec) -> ErrorList {
 /// create and update (no `ObjectMeta` checks; the callers run
 /// `ValidateObjectMeta` / `ValidateObjectMetaUpdate`). Re-runs
 /// `validateLoadBalancerClassField(nil, svc)` like upstream.
-fn validate_service_spec(svc: &Service, opts: &ServiceValidationOptions) -> ErrorList {
+///
+/// `old` is the stored service on update: IPs and CIDRs it already holds were
+/// accepted under older rules, so they are not rejected now.
+fn validate_service_spec(
+    svc: &Service,
+    old: Option<&Service>,
+    opts: &ServiceValidationOptions,
+) -> ErrorList {
     let spec = &svc.spec;
-    let mut errs = validate_type_specific(spec);
+    let old_spec = old.map(|o| &o.spec);
+    let mut errs = validate_topology_annotations(svc);
+    errs.append(validate_type_specific(spec));
     let multi = spec.ports.len() > 1;
     let mut names = BTreeSet::new();
     let pp = spec_path().child("ports");
@@ -582,10 +670,10 @@ fn validate_service_spec(svc: &Service, opts: &ServiceValidationOptions) -> Erro
         ));
     }
     errs.append(validate_session_affinity(spec));
-    errs.append(validate_cluster_ips(spec));
-    errs.append(validate_external_ips(spec));
+    errs.append(validate_cluster_ips(spec, old_spec));
+    errs.append(validate_external_ips(spec, old_spec));
     errs.append(validate_type_and_ports(spec, opts));
-    errs.append(validate_load_balancer_fields(spec));
+    errs.append(validate_load_balancer_fields(svc, old));
     errs.append(validate_load_balancer_class(None, spec));
     errs.append(validate_external_traffic_policy(svc));
     errs.append(validate_internal_traffic(spec));
@@ -617,7 +705,7 @@ pub fn validate_service_with_options(svc: &Service, opts: &ServiceValidationOpti
         name_is_dns_label,
         &FieldPath::new("metadata"),
     );
-    errs.append(validate_service_spec(svc, opts));
+    errs.append(validate_service_spec(svc, None, opts));
     errs
 }
 
@@ -755,7 +843,7 @@ pub fn validate_service_update_with_options(
     }
     errs.append(validate_load_balancer_class(Some(os), ns));
     errs.append(validate_external_traffic_update(os, ns));
-    errs.append(validate_service_spec(new, opts));
+    errs.append(validate_service_spec(new, Some(old), opts));
     errs
 }
 

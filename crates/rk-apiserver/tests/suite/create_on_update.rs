@@ -36,6 +36,7 @@ use rk_wire::Method;
 use serde_json::{Value, json};
 
 use crate::common::{call, call_as, json_of};
+use crate::core_v138::edit_stored;
 
 type Api = ApiPipeline<MvccCacher>;
 
@@ -1712,4 +1713,78 @@ fn r3_p2_d_generate_name_only_body_gives_undeterminable_name_error() {
         "the name of the object (y) does not match the name on the URL (x)",
         "{o}"
     );
+}
+
+/// `leaseStrategy.PrepareForCreate` / `PrepareForUpdate`: the gate
+/// `CoordinatedLeaderElection` is off by default, so new uses of `strategy`
+/// and `preferredHolder` are dropped before validation and each stored one
+/// stays writable on its own.
+#[test]
+fn lease_drops_coordinated_leader_election_fields() {
+    let a = api();
+    let leases = "/apis/coordination.k8s.io/v1/namespaces/ns/leases";
+    let lease = |name: &str, spec: Value| {
+        json!({"apiVersion": "coordination.k8s.io/v1", "kind": "Lease",
+               "metadata": {"name": name}, "spec": spec})
+    };
+    let plain = json!({"holderIdentity": "h"});
+    let both = json!({"holderIdentity": "h", "strategy": "OldestEmulationVersion",
+                      "preferredHolder": "p"});
+
+    // POST and create-via-PUT. The last two specs would fail validation if
+    // the fields were still set.
+    for (i, spec) in [
+        both.clone(),
+        json!({"holderIdentity": "h", "preferredHolder": "p"}),
+        json!({"holderIdentity": "h", "strategy": "Unknown"}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (post, put) = (format!("post-{i}"), format!("put-{i}"));
+        let (c, o) = req(&a, Method::Post, leases, &lease(&post, spec.clone()));
+        assert_eq!((c, &o["spec"]), (201, &plain), "{o}");
+        let path = format!("{leases}/{put}");
+        let (c, o) = req(&a, Method::Put, &path, &lease(&put, spec));
+        assert_eq!((c, &o["spec"]), (201, &plain), "{o}");
+    }
+
+    let path = format!("{leases}/post-0");
+    let update = |spec: &Value| {
+        let (c, mut o) = req(&a, Method::Get, &path, &Value::Null);
+        assert_eq!(c, 200, "{o}");
+        o["spec"] = spec.clone();
+        req(&a, Method::Put, &path, &o)
+    };
+    let store = |strategy: Option<&str>, holder: Option<&str>| {
+        let key = rk_apiserver::registry::LEASES.key("ns", "post-0");
+        edit_stored(&a, key, |l: &mut Lease| {
+            l.spec.strategy = strategy.map(str::to_owned);
+            l.spec.preferred_holder = holder.map(str::to_owned);
+        });
+    };
+
+    // Neither field stored: both are dropped.
+    let (c, o) = update(&both);
+    assert_eq!((c, &o["spec"]), (200, &plain), "{o}");
+
+    // Only `strategy` stored: it can change, `preferredHolder` is dropped.
+    store(Some("OldestEmulationVersion"), None);
+    let (c, o) = update(&json!({"holderIdentity": "h", "strategy": "example.com/s",
+                                "preferredHolder": "p"}));
+    let want = json!({"holderIdentity": "h", "strategy": "example.com/s"});
+    assert_eq!((c, &o["spec"]), (200, &want), "{o}");
+
+    // Both stored: both can change, and are still validated.
+    store(Some("OldestEmulationVersion"), Some("old"));
+    let (c, o) = update(&both);
+    assert_eq!((c, &o["spec"]), (200, &both), "{o}");
+    let (c, o) = update(&json!({"holderIdentity": "h", "strategy": "Unknown"}));
+    assert_eq!(c, 422, "{o}");
+
+    // Both can be removed, and then not set again.
+    let (c, o) = update(&plain);
+    assert_eq!((c, &o["spec"]), (200, &plain), "{o}");
+    let (c, o) = update(&both);
+    assert_eq!((c, &o["spec"]), (200, &plain), "{o}");
 }

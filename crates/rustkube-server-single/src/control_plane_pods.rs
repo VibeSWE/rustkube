@@ -211,3 +211,131 @@ fn needs_status_update(pod: &v1::Pod) -> bool {
             .iter()
             .any(|c| c.state.running.is_some() && c.ready)
 }
+
+/// NodeLifecycle clears Ready on *all* pods during a node outage. These
+/// synthetic pods have no kubelet worker to restore that condition. Recheck
+/// the owning node and only repair the in-process listener pods on recovery.
+pub(crate) fn reconcile_readiness<C: RkClient + Send + Sync + 'static>(
+    client: C,
+    config: &crate::config::ServerConfig,
+    mut shutdown: rk_informer::ShutdownSignal,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let components = [
+        ("kube-controller-manager", config.controller_manager_port),
+        ("kube-scheduler", config.scheduler_port),
+    ];
+    if components.iter().all(|(_, port)| *port == 0) {
+        return None;
+    }
+    let node = config.node_name.clone();
+    Some(tokio::spawn(async move {
+        let ctx = RequestContext::new(controller_manager_identity())
+            .with_user_agent("rustkube-control-plane-pods");
+        let period = std::time::Duration::from_secs(30);
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                _ = tick.tick() => {}
+            }
+            let Ok(current) = client
+                .get_typed::<rk_kubelet::api::NodeObj>(
+                    &ctx,
+                    NamespaceScope::Cluster,
+                    &node,
+                    &GetOptions::default(),
+                )
+                .await
+            else {
+                continue;
+            };
+            if !current
+                .0
+                .status
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "Ready" && c.status == "True")
+            {
+                continue;
+            }
+            for (component, port) in components {
+                if port == 0 {
+                    continue;
+                }
+                let name = format!("{component}-{node}");
+                let Ok(mut pod) = client
+                    .get_typed::<PodObj>(
+                        &ctx,
+                        NamespaceScope::namespaced("kube-system"),
+                        &name,
+                        &GetOptions::default(),
+                    )
+                    .await
+                else {
+                    continue;
+                };
+                if restore_ready(&mut pod.0, &node, component) {
+                    // An RV conflict or transient error retries on the next tick.
+                    let _result = client
+                        .update_status::<PodObj>(&ctx, &pod, &UpdateOptions::default())
+                        .await;
+                }
+            }
+        }
+    }))
+}
+
+fn restore_ready(pod: &mut v1::Pod, node: &str, component: &str) -> bool {
+    if pod.spec.node_name != node
+        || pod.metadata.deletion_timestamp.is_some()
+        || !pod.metadata.annotations.as_ref().is_some_and(|a| {
+            a.get(CONTROL_PLANE_METRICS_ANNOTATION_KEY)
+                .is_some_and(|s| s == "true")
+        })
+        || pod.status.phase != "Running"
+        || !pod
+            .status
+            .container_statuses
+            .iter()
+            .any(|s| s.name == component && s.ready && s.state.running.is_some())
+    {
+        return false;
+    }
+    let Some(c) = pod
+        .status
+        .conditions
+        .iter_mut()
+        .find(|c| c.type_ == "Ready" && c.status == "False")
+    else {
+        return false;
+    };
+    "True".clone_into(&mut c.status);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    c.last_transition_time = Time::from_unix_seconds(secs);
+    true
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn node_recovery_only_repairs_a_running_local_mirror() {
+        let mut pod = synthetic_pod("host", "kube-scheduler", 10259);
+        assert!(!restore_ready(&mut pod, "host", "kube-scheduler"));
+        pod.status
+            .conditions
+            .iter_mut()
+            .find(|c| c.type_ == "Ready")
+            .unwrap()
+            .status = "False".into();
+        assert!(!restore_ready(&mut pod, "other", "kube-scheduler"));
+        let mut unmarked = pod.clone();
+        unmarked.metadata.annotations = None;
+        assert!(!restore_ready(&mut unmarked, "host", "kube-scheduler"));
+        assert!(restore_ready(&mut pod, "host", "kube-scheduler"));
+        assert!(!restore_ready(&mut pod, "host", "kube-scheduler"));
+    }
+}

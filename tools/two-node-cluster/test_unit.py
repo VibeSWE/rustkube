@@ -35,6 +35,7 @@ REPO = HERE.parent.parent
 sys.path.insert(0, str(HERE))
 
 import two_node_cluster as t  # noqa: E402
+import sctp_probe  # noqa: E402
 
 A, B = "node-a.test", "node-b.test"
 BASE_ARGS = [
@@ -283,12 +284,35 @@ class FlagsMatchShippedBinaries(unittest.TestCase):
 
 
 class Rendering(unittest.TestCase):
+    def test_dual_stack_service_route_requires_node_source(self):
+        p = plan(dual_stack=True, cni_profile="conformance", iface="host0")
+        route = [{"dev": "host0", "prefsrc": "fd77:1::1"}]
+        self.assertFalse(p.ipv6_service_route_ok("server", []))
+        self.assertTrue(p.ipv6_service_route_ok("server", route))
+        self.assertFalse(p.ipv6_service_route_ok("agent", route))
+        self.assertFalse(p.ipv6_service_route_ok("server", [{"dev": "lo", "prefsrc": "fd77:1::1"}]))
+
+    def test_dual_stack_routed_node_blocks(self):
+        p = plan(dual_stack=True, cni_profile="conformance", iface="host0")
+        for index, role in enumerate(p.roles(), 1):
+            args = t.server_argv(p) if role == "server" else t.agent_argv(p)
+            self.assertIn(f"fd77:1::{index},fd77:2:0:{index}::/64", args)
+            ipam = p.conflist(role)["plugins"][0]["ipam"]
+            self.assertEqual(ipam["ranges"][1][0]["rangeStart"], f"fd77:2:0:{index}::2")
+            self.assertEqual(ipam["routes"][-1]["dst"], "::/0")
+        self.assertIn(p.service_cidr + ",fd77:3::/112", t.server_argv(p))
+        self.assertNotIn("--ipv6-node-network", t.server_argv(plan()))
+        self.assertTrue(t.plan_violations(plan(dual_stack=True)))
+
+
     def setUp(self):
         self.p = plan()
 
     def test_local_csi_is_opt_in(self):
         self.assertIn("--no-local-csi", t.server_argv(self.p))
+        self.assertIn("--no-local-csi", t.agent_argv(self.p))
         self.p.local_csi = True
+        self.assertNotIn("--no-local-csi", t.agent_argv(self.p))
         argv = t.server_argv(self.p)
         self.assertNotIn("--no-local-csi", argv)
         self.assertEqual(argv[:4], ["/opt/rk/bin/rustkube-server-single", "server", "--single-node", "--spawn-runtime"])
@@ -693,6 +717,34 @@ class Rendering(unittest.TestCase):
         self.assertFalse(any("--node-log-query" in v for v in t.plan_violations(p)))
         self.assertTrue(any("--node-log-query" in v for v in t.plan_violations(plan(node_log_query=True))))
 
+    def test_journal_bastion_uses_only_this_runs_node_names(self):
+        with self.assertRaises(t.HarnessError):
+            plan().journal_hosts()
+        p = plan(node_log_query=True, kubelet_service=True, cni_profile="conformance")
+        self.assertEqual(p.journal_hosts().splitlines(), [
+            "192.0.2.10 rk2n-abcd1234-cp # rk-journal-abcd1234",
+            "192.0.2.11 rk2n-abcd1234-wk # rk-journal-abcd1234",
+        ])
+        # Feed the real redacted report to the shell driver's renderer without
+        # SSH or any access to the machine's hosts file.
+        driver = (REPO / "tools/nightly-conformance/nightly-2n.sh").read_text()
+        renderer = driver.split("<<'PYHOSTS'", 1)[1].split("\n", 1)[1].split("\nPYHOSTS", 1)[0]
+        with tempfile.TemporaryDirectory() as d:
+            report = Path(d) / "cluster-up.json"
+            report.write_text(json.dumps(t.Cluster(p, []).report(None)))
+            cmd = [sys.executable, "-I", "-", str(Path(t.__file__).parent), str(report)]
+            good = subprocess.run([*cmd, p.run_id], input=renderer, text=True, capture_output=True, check=True)
+            self.assertEqual(good.stdout, p.journal_hosts())
+            bad = subprocess.run([*cmd, "other000"], input=renderer, text=True, capture_output=True)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertEqual(bad.stdout, "")
+        p.agent_ip = "192.0.2.11 other"
+        with self.assertRaises(ValueError):
+            p.journal_hosts()
+        p.run_id = "other run"
+        with self.assertRaises(t.HarnessError):
+            p.journal_hosts()
+
     def test_kubelet_journal_unit_is_run_scoped(self):
         p = plan(cni_profile="conformance", kubelet_service=True, node_log_query=True)
         orig = (t.sh, t.UNIT_FILE_DIR)
@@ -702,7 +754,13 @@ class Rendering(unittest.TestCase):
                 t.sh = lambda argv, timeout=None: (calls.append(argv), (0, "", ""))[1]
                 t.UNIT_FILE_DIR = d
                 path = os.path.join(d, "kubelet.service")
-                t._start_kubelet_journal(p)
+                t._start_kubelet_journal(p, "agent")
+                self.assertIn(p.paths("agent")["log"], Path(path).read_text())
+                with self.assertRaises(t.HarnessError):
+                    t._start_kubelet_journal(p, "server")
+                self.assertTrue(t._stop_kubelet_journal(p.run_id))
+                t._start_kubelet_journal(p, "server")
+                self.assertIn(p.paths("server")["log"], Path(path).read_text())
                 self.assertEqual(calls[-1], ["systemctl", "start", "kubelet.service"])
                 self.assertEqual(t._stop_kubelet_journal("other000"), "")  # another run's stays
                 self.assertTrue(os.path.exists(path))
@@ -720,7 +778,7 @@ class Rendering(unittest.TestCase):
             argv = shlex.split(exec_start.removeprefix("ExecStart="))
             argv[2] = argv[2].replace(" -F ", " ")  # end at the end of the file
             out = subprocess.run(argv, capture_output=True, text=True, timeout=30).stdout.splitlines()
-            self.assertEqual(out, [f"kubelet log from {log}", "rustkube level=INFO component=csi event=a", "kubelet dra: c"])
+            self.assertEqual(out, ["rustkube level=INFO component=csi event=a", "kubelet dra: c"])
 
     def test_mvcc_stats_env_is_opt_in_and_server_only(self):
         u = "rk2n-abcd1234-server-server.service"
@@ -1183,6 +1241,41 @@ class ReadinessChecks(unittest.TestCase):
         with self.assertRaises(t.HarnessError):
             t.pod_ip({"status": {}})
 
+    def test_timeout_reports_scheduling_and_runtime_reasons_before_teardown(self):
+        p = self.pod("b", phase="Pending", ready="False")
+        p["status"]["containerStatuses"] = [
+            {"state": {"waiting": {"reason": "ImagePullBackOff", "message": "private details"}}},
+            {"state": {"waiting": {"reason": "invalid\nreason"}}},
+        ]
+        p["status"]["conditions"][0]["reason"] = "ContainersNotReady"
+        cl = t.Cluster(plan(), [], runner=object(), source="")
+        with self.assertRaises(t.HarnessError) as fail:
+            cl.wait("sleepers Running", lambda: t.check_pod_running(p, "sleep-a", "b"), timeout=0)
+        self.assertIn("reasons=ImagePullBackOff,ContainersNotReady on b", str(fail.exception))
+        self.assertNotIn("private", str(fail.exception))
+        self.assertNotIn("invalid", str(fail.exception))
+        p = {"status": {"conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]}}
+        with self.assertRaisesRegex(t.HarnessError, "Unschedulable"):
+            t.check_pod_running(p, "sleep-a", "b")
+
+    def test_startup_failure_includes_pressure_without_masking_pod_reason(self):
+        cl = t.Cluster(plan(), [], runner=object(), source="")
+        node = {"metadata": {"name": cl.plan.node_name("agent")}, "status": {"conditions": [
+            {"type": "DiskPressure", "status": "True", "message": "private details"},
+            {"type": "MemoryPressure", "status": "False"},
+        ]}}
+        with mock.patch.object(cl, "kubectl") as kubectl:
+            self.assertEqual(cl.wait_for_startup_pods("pods", lambda: "ok"), "ok")
+            kubectl.assert_not_called()
+            kubectl.return_value = {"stdout": json.dumps({"items": [node]})}
+            with mock.patch.object(cl, "wait", side_effect=t.HarnessError("pod sleep-a Pending")):
+                with self.assertRaises(t.HarnessError) as failed:
+                    cl.wait_for_startup_pods("pods", None)
+                self.assertEqual(str(failed.exception), "pod sleep-a Pending (node conditions: agent=DiskPressure)")
+                kubectl.side_effect = t.HarnessError("unavailable")
+                with self.assertRaisesRegex(t.HarnessError, "^pod sleep-a Pending$"):
+                    cl.wait_for_startup_pods("pods", None)
+
     def test_discovery(self):
         self.assertIn("group-versions", t.check_discovery("v1\napps/v1\ncertificates.k8s.io/v1\ncoordination.k8s.io/v1\n"))
         with self.assertRaises(t.HarnessError):
@@ -1516,6 +1609,80 @@ class DriverEndToEnd(unittest.TestCase):
         rep = json.loads(Path(self.report).read_text())
         return rc, rep, err.getvalue()
 
+    def test_cold_start_image_and_explicit_override_reach_every_probe(self):
+        for extra, expected in [((), t.DEFAULT_IMAGE), (("--image", "example.org/local/alpine:3.21"), "example.org/local/alpine:3.21")]:
+            fr = FakeNodes()
+            rc, rep, _ = self.go(fr, *extra)
+            self.assertEqual(rc, 0, rep)
+            images = {p["spec"]["containers"][0]["image"] for p in fr.applied.values() if p["kind"] == "Pod"}
+            self.assertEqual(images, {expected})
+        self.assertRegex(t.DEFAULT_IMAGE, r"^mirror\.gcr\.io/library/alpine:3\.21@sha256:[0-9a-f]{64}$")
+
+    def test_pending_after_binding_reports_both_nodes_before_teardown(self):
+        fr = FakeNodes()
+        original = fr.kubectl
+        now = 0
+
+        def pending(p, args, stdin):
+            nonlocal now
+            if args[:2] == ["get", "--raw"] and "/events?" in args[2]:
+                self.assertIn(f"/namespaces/{p.namespace()}/events?limit=100", args[2])
+                event = {"type": "Warning", "involvedObject": {"kind": "Pod", "name": "sleep-a"},
+                         "reason": "Failed", "message": "Failed to pull image: 502 https://auth.docker.io/?sensitive"}
+                return {"rc": 0, "stdout": json.dumps({"items": [event] * 100})}
+            response = original(p, args, stdin)
+            if args[2:4] == ["get", "pods"]:
+                items = json.loads(response["stdout"])["items"]
+                pod = next(i for i in items if i["metadata"]["name"] == "sleep-a")
+                pod["status"] = {"phase": "Pending", "podIP": "10.247.0.7", "conditions": [{"type": "Ready", "status": "False"}],
+                                 "containerStatuses": [{"name": "main", "state": {"waiting": {
+                                     "reason": "ImagePullBackOff", "message": "sensitive" * 5000}}}]}
+                response["stdout"] = json.dumps({"items": items})
+                now = 300
+            return response
+
+        fr.kubectl = pending
+        with mock.patch.object(t.time, "monotonic", side_effect=lambda: now), mock.patch.object(t.time, "sleep") as delay:
+            rc, rep, log = self.go(fr, cmd="up")
+        delay.assert_not_called()
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(rep["verdict"], "fail")
+        failure = rep["checks"][-1]
+        self.assertEqual(failure["name"], "schedule-nodeselector")
+        self.assertIn("sleepers Running (300s)", failure["detail"])
+        self.assertIn("sleep-a@rk2n-abcd1234-cp Pending Ready=False IP=10.247.0.7", failure["detail"])
+        self.assertIn("main waiting ImagePullBackOff", failure["detail"])
+        self.assertIn("sleep-b@rk2n-abcd1234-wk Running", failure["detail"])
+        self.assertEqual(failure["detail"].count("sleep-a: Failed (failed to pull image, auth.docker.io, 502)"), 1)
+        self.assertIn(failure["detail"], log)
+        self.assertNotIn("sensitive", log)
+        self.assertEqual(fr.calls[-2:], [("agent", "teardown"), ("server", "teardown")])
+
+    def test_warning_collection_is_bounded_and_best_effort(self):
+        cluster = t.Cluster(plan(), [])
+        for response in ({"rc": 1}, {"rc": 0, "stdout": "truncated"}, t.HarnessError("ssh timeout")):
+            with mock.patch.object(cluster, "node_call", side_effect=[response]) as call:
+                self.assertEqual(cluster.pod_warnings("ns", {}), "pod warnings unavailable")
+            call.assert_called_once()
+            self.assertEqual(call.call_args.kwargs["timeout"], 7)
+            self.assertEqual(call.call_args.args[2]["timeout"], 4)
+
+    def test_snapshot_distinguishes_unscheduled_from_failed_network_probe(self):
+        pods = {
+            "sleep-a": {"status": {"conditions": [{"type": "PodScheduled", "status": "False", "reason": "Unschedulable"}]}},
+            "net-a-to-b": {"spec": {"nodeName": "cp"}, "status": {"phase": "Failed", "podIP": "10.247.0.4",
+                            "containerStatuses": [{"name": "main", "state": {"terminated": {"reason": "Error", "exitCode": 1}}}]}},
+            "web-b": {"status": {"reason": "x" * 9999}},
+            "other": {"status": {"reason": "unrelated"}},
+        }
+        detail = t.pod_snapshot(pods)
+        self.assertIn("sleep-a@unbound", detail)
+        self.assertIn("PodScheduled=Unschedulable", detail)
+        self.assertIn("net-a-to-b@cp Failed", detail)
+        self.assertIn("IP=10.247.0.4 main terminated Error 1", detail)
+        self.assertNotIn("unrelated", detail)
+        self.assertLess(len(detail), 1000)
+
     def test_happy_path(self):
         fr = FakeNodes()
         rc, rep, _ = self.go(fr, "--run-cmd", "kubectl get nodes", "--conformance-focus", "multinode", "--e2e-test", "/opt/e2e.test")
@@ -1685,6 +1852,27 @@ class DriverEndToEnd(unittest.TestCase):
             rc = t.main(args("run", "--api-port", "6443"), runner=fr)
         self.assertEqual(rc, 2)
         self.assertEqual(fr.calls, [])
+
+
+class NodeSctp(unittest.TestCase):
+    def test_distinct_service_and_target_ports(self):
+        pod, svc = sctp_probe.resources("echo", "worker", "nonce")
+        self.assertEqual(pod["metadata"]["labels"], svc["spec"]["selector"])
+        self.assertEqual(pod["spec"]["nodeName"], "worker")
+        self.assertFalse(pod["spec"].get("hostNetwork"))
+        port = svc["spec"]["ports"][0]
+        self.assertEqual(port, {"protocol": "SCTP", "port": 8080, "targetPort": 9090})
+        self.assertEqual(pod["spec"]["containers"][0]["ports"],
+                         [{"protocol": "SCTP", "containerPort": port["targetPort"]}])
+
+    def test_wrong_endpoint_and_missing_reply_fail(self):
+        with mock.patch.object(sctp_probe.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "other")
+            with self.assertRaises(ValueError):
+                sctp_probe.probe("192.0.2.1", 8080, "nonce")
+            run.return_value = subprocess.CompletedProcess([], 1, "", "timeout")
+            with self.assertRaisesRegex(RuntimeError, "timeout"):
+                sctp_probe.probe("192.0.2.1", 9090, "nonce")
 
 
 class RepoHygiene(unittest.TestCase):

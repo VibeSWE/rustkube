@@ -529,3 +529,50 @@ fn ip_address_ipv6_canonical_non_canonical_and_v4_mapped() {
     let errs = validate_ip_address_update(&mutated_v6, &old_v6);
     assert!(errs.contains(T::Immutable, "spec.parentRef"), "{errs}");
 }
+
+/// `ValidateIPBlock` (v1.38) checks `except` with Go's `IPNet.Contains`, which
+/// treats IPv4-mapped IPv6 as IPv4. Only stored CIDRs can still be mapped.
+#[test]
+fn stored_ipv4_mapped_cidrs_follow_go_containment_on_update() {
+    use rk_api_meta::validation::FieldErrorType as T;
+    use rk_api_networking::networking_v1::{IPBlock, NetworkPolicyPeer};
+    use rk_api_networking::validation::{validate_network_policy, validate_network_policy_update};
+
+    let except_path = "spec.egress[0].to[0].ipBlock.except[0]";
+    for (cidr, except, contained) in [
+        ("10.0.0.0/8", "::ffff:10.1.0.0/112", true),
+        ("::ffff:10.0.0.0/104", "::ffff:10.1.0.0/112", true),
+        ("10.0.0.0/8", "::ffff:11.1.0.0/112", false),
+        // An IPv4 address is never inside a real IPv6 network.
+        ("::/0", "::ffff:10.1.0.0/112", false),
+        // Contained, but upstream compares the prefix lengths as written.
+        ("::ffff:10.0.0.0/104", "10.1.0.0/16", false),
+        ("10.0.0.0/8", "10.1.0.0/16", true),
+        ("2001:db8::/32", "2001:db8:1::/48", true),
+    ] {
+        let mut old = NetworkPolicy {
+            metadata: test_meta("np", "default"),
+            ..NetworkPolicy::default()
+        };
+        old.spec.egress = vec![NetworkPolicyEgressRule {
+            to: vec![NetworkPolicyPeer {
+                ip_block: Some(Box::new(IPBlock {
+                    cidr: cidr.to_owned(),
+                    except: vec![except.to_owned()],
+                })),
+                ..NetworkPolicyPeer::default()
+            }],
+            ..NetworkPolicyEgressRule::default()
+        }];
+        let mut new = old.clone();
+        new.spec.policy_types = vec!["Egress".to_owned()];
+        let errs = validate_network_policy_update(&new, &old);
+        assert_eq!(errs.is_empty(), contained, "{cidr} {except}: {errs}");
+        assert_eq!(errs.contains(T::Invalid, except_path), !contained, "{errs}");
+        // A new mapped CIDR stays rejected.
+        if except.starts_with("::ffff:") {
+            let errs = validate_network_policy(&new);
+            assert!(errs.contains(T::Invalid, except_path), "{errs}");
+        }
+    }
+}
