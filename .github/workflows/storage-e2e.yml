@@ -62,13 +62,19 @@ on:
         options: [gate, release]
         default: gate
   schedule:
-    - cron: "0 7 * * 0"   # Sunday 07:00 UTC: both suites + csi-sanity
+    # csi-sanity and the in-tree specs do not depend on the profile: only the filesystem run has them.
+    - cron: "0 7 * * 0"    # Sunday 07:00 UTC: filesystem profile, both suites + csi-sanity
+    - cron: "0 12 * * 1"   # Monday 12:00 UTC: snapshot profile, external suite
+    - cron: "0 12 * * 2"   # Tuesday 12:00 UTC: block profile, external suite
+    - cron: "0 12 * * 3"   # Wednesday 12:00 UTC: modify profile, external suite
+    - cron: "0 12 * * 4"   # Thursday 12:00 UTC: performance profile, external suite
 
 permissions:
   contents: read
 
 concurrency:
-  group: storage-e2e-${{ github.ref }}-${{ inputs.ref || 'auto' }}
+  # The profile is part of the group: GitHub keeps one queued run per group and drops the others.
+  group: storage-e2e-${{ github.ref }}-${{ inputs.ref || 'auto' }}-${{ inputs.storage_profile || github.event.schedule || 'filesystem' }}
   cancel-in-progress: false
 
 env:
@@ -86,6 +92,7 @@ jobs:
       ref: ${{ steps.ref.outputs.ref }}
       matrix: ${{ steps.plan.outputs.matrix }}
       suite: ${{ steps.ref.outputs.suite }}
+      profile: ${{ steps.ref.outputs.profile }}
     steps:
       - name: Checkout (triggering ref)
         uses: actions/checkout@v4
@@ -94,9 +101,13 @@ jobs:
         id: ref
         env:
           IN_REF: ${{ inputs.ref }}
-          SUITE: ${{ inputs.suite || 'both' }}
+          PROFILE: ${{ inputs.storage_profile || (github.event.schedule == '0 7 * * 0' && 'filesystem') || (github.event.schedule == '0 12 * * 1' && 'snapshot') || (github.event.schedule == '0 12 * * 2' && 'block') || (github.event.schedule == '0 12 * * 3' && 'modify') || (github.event.schedule == '0 12 * * 4' && 'performance') || 'filesystem' }}
+          SUITE: ${{ inputs.suite }}
         run: |
           set -euo pipefail
+          if [ -z "$SUITE" ]; then   # scheduled run
+            if [ "$PROFILE" = filesystem ]; then SUITE=both; else SUITE=external; fi
+          fi
           need="tools/nightly-conformance/nightly-2n.sh tools/nightly-conformance/setup-nspawn.sh tools/two-node-cluster/run.sh
                 tools/e2e-extended/plan.py tools/e2e-extended/compare.py tools/e2e-extended/run-upstream-kind.sh
                 tools/storage-e2e/plan.py tools/storage-e2e/compare.py tools/storage-e2e/csi-sanity.sh
@@ -114,8 +125,8 @@ jobs:
           if ! has_all "$sha"; then
             echo "::warning::$want ($sha) lacks the storage e2e harness (tools/storage-e2e + the two-node harness): skipping"; ok=false
           fi
-          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "suite=$SUITE"; } >> "$GITHUB_OUTPUT"
-          echo "testing $want @ $sha (suite $SUITE)"
+          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "suite=$SUITE"; echo "profile=$PROFILE"; } >> "$GITHUB_OUTPUT"
+          echo "testing $want @ $sha (suite $SUITE, profile $PROFILE)"
 
       - name: Fetch upstream e2e.test v1.38.0 (sha256-pinned)
         if: steps.ref.outputs.ok == 'true'
@@ -131,7 +142,7 @@ jobs:
         env:
           SHA: ${{ steps.ref.outputs.sha }}
           SUITE: ${{ steps.ref.outputs.suite }}
-          PROFILE: ${{ inputs.storage_profile || 'filesystem' }}
+          PROFILE: ${{ steps.ref.outputs.profile }}
           SHARDS: ${{ inputs.shards || '2' }}
           LIMIT: ${{ inputs.limit || '0' }}
         run: |
@@ -213,7 +224,7 @@ jobs:
   csi-sanity:
     name: csi-sanity (${{ matrix.backend }})
     needs: [resolve, build]
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.sanity)
+    if: needs.resolve.outputs.ok == 'true' && (inputs.sanity || (github.event_name != 'workflow_dispatch' && needs.resolve.outputs.profile == 'filesystem'))
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     strategy:

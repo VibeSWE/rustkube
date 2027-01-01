@@ -751,6 +751,16 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn('csi-test/v5/cmd/csi-sanity@$CSI_SANITY_VERSION"', wf)
         self.assertNotIn("@latest", wf)
 
+    def test_every_schedule_picks_a_profile_with_its_own_queue(self):
+        wf = read(".github", "workflows", "storage-e2e.yml")
+        crons = re.findall(r'- cron: "([^"]+)"', wf)
+        profiles = dict(re.findall(r"github\.event\.schedule == '([^']+)' && '([\w-]+)'", wf))
+        self.assertEqual(sorted(crons), sorted(profiles))
+        options, = re.findall(r"storage_profile:\n.*\n.*\n\s+options: \[(.*)\]", wf)
+        self.assertEqual(sorted(profiles.values()), sorted(options.split(", ")))
+        group, = re.findall(r"^  group: (.*)$", wf, re.M)
+        self.assertTrue(group.endswith("-${{ inputs.storage_profile || github.event.schedule || 'filesystem' }}"), group)
+        self.assertIn("needs.resolve.outputs.profile == 'filesystem'", wf)
 
 
 class BlockFencingTests(unittest.TestCase):

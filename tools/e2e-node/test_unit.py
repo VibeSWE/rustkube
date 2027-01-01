@@ -302,9 +302,9 @@ class WorkflowTest(unittest.TestCase):
         with open(WORKFLOW) as f:
             wf = f.read()
         crons = re.findall(r'- cron: "([^"]+)"', wf)
-        tiers = dict(re.findall(r"github\.event\.schedule == '([^']+)' && '(\w+)'", wf))
+        tiers = dict(re.findall(r"github\.event\.schedule == '([^']+)' && '([\w-]+)'", wf))
         self.assertEqual(sorted(crons), sorted(tiers))
-        self.assertEqual(sorted(tiers.values()), ["all", "phase2", "serial"])
+        self.assertEqual(sorted(tiers.values()), sorted({"all", "phase2", "serial", *plan.ISOLATED} - {"sriov"}))
         # `inputs` is empty in a scheduled run.
         self.assertIn("(github.event_name == 'schedule' || inputs.upstream || inputs.fail_on_gap ||", wf)
         self.assertIn("(github.event_name == 'schedule' || inputs.fail_on_gap) && '--fail-on-gap'", wf)

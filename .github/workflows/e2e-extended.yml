@@ -58,12 +58,18 @@ on:
   schedule:
     - cron: "0 6 * * 6"   # Saturday 06:00 UTC: default tier
     - cron: "0 6 * * 3"   # Wednesday 06:00 UTC: slow tier
+    - cron: "0 6 * * 2"   # Tuesday 06:00 UTC: features tier
+    - cron: "0 4 * * 4"   # Thursday 04:00 UTC: dualstack tier
+    - cron: "0 6 * * 4"   # Thursday 06:00 UTC: iscsi tier
+    - cron: "0 6 * * 5"   # Friday 06:00 UTC: zones tier
+    - cron: "0 12 * * 0"  # Sunday 12:00 UTC: disruptive tier
 
 permissions:
   contents: read
 
 concurrency:
-  group: e2e-extended-${{ github.ref }}-${{ inputs.ref || 'auto' }}
+  # The tier is part of the group: GitHub keeps one queued run per group and drops the others.
+  group: e2e-extended-${{ github.ref }}-${{ inputs.ref || 'auto' }}-${{ inputs.tier || github.event.schedule || 'default' }}
   cancel-in-progress: false
 
 env:
@@ -88,7 +94,7 @@ jobs:
         id: ref
         env:
           IN_REF: ${{ inputs.ref }}
-          TIER: ${{ github.event.schedule == '0 6 * * 3' && 'slow' || inputs.tier || 'default' }}
+          TIER: ${{ inputs.tier || (github.event.schedule == '0 6 * * 6' && 'default') || (github.event.schedule == '0 6 * * 3' && 'slow') || (github.event.schedule == '0 6 * * 2' && 'features') || (github.event.schedule == '0 4 * * 4' && 'dualstack') || (github.event.schedule == '0 6 * * 4' && 'iscsi') || (github.event.schedule == '0 6 * * 5' && 'zones') || (github.event.schedule == '0 12 * * 0' && 'disruptive') || 'default' }}
         run: |
           set -euo pipefail
           need="tools/nightly-conformance/nightly-2n.sh tools/nightly-conformance/setup-nspawn.sh tools/two-node-cluster/run.sh
@@ -127,11 +133,15 @@ jobs:
         env:
           SHA: ${{ steps.ref.outputs.sha }}
           TIER: ${{ steps.ref.outputs.tier }}
-          SHARDS: ${{ inputs.shards || '6' }}
+          SHARDS: ${{ inputs.shards }}
           LIMIT: ${{ inputs.limit || '0' }}
           ONLY: ${{ inputs.only }}
         run: |
           set -euo pipefail
+          # Empty in a scheduled run: the small tiers need fewer clusters.
+          if [ -z "$SHARDS" ]; then
+            case "$TIER" in dualstack|iscsi) SHARDS=2 ;; features) SHARDS=4 ;; *) SHARDS=6 ;; esac
+          fi
           [[ "$SHARDS" =~ ^([1-9]|10)$ ]] || { echo "shards must be 1..10"; exit 2; }
           [[ "$LIMIT" =~ ^[0-9]{1,5}$ ]] || { echo "limit must be a number"; exit 2; }
           git fetch --no-tags --depth 1 origin "$SHA"

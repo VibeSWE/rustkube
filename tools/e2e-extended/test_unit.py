@@ -682,6 +682,17 @@ class PinsTest(unittest.TestCase):
                        "empty focus", 'RK_2N_LOCAL_CSI: "1"', 'RK_2N_ALLOW_INSECURE_APISERVICE_TLS: "1"'):
             self.assertIn(needle, wf)
 
+    def test_every_schedule_picks_a_tier_with_its_own_queue(self):
+        with open(WORKFLOW) as f:
+            wf = f.read()
+        crons = re.findall(r'- cron: "([^"]+)"', wf)
+        tiers = dict(re.findall(r"github\.event\.schedule == '([^']+)' && '([\w-]+)'", wf))
+        self.assertEqual(sorted(crons), sorted(tiers))
+        # ipv6-egress needs public IPv6, which the runners lack.
+        self.assertEqual(sorted(tiers.values()), sorted(set(plan.TIERS) - {"all", "ipv6-egress"}))
+        group, = re.findall(r"^  group: (.*)$", wf, re.M)
+        self.assertTrue(group.endswith("-${{ inputs.tier || github.event.schedule || 'default' }}"), group)
+
 
 class ExtendedFocusTest(unittest.TestCase):
     def test_only_exact_success_counts(self):

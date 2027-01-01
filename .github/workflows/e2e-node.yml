@@ -15,7 +15,7 @@
 # triggering ref lacks the harness (main before wave5 merges), the run tests t3/wave5-batch instead (or
 # the `ref` input).
 #
-# Runs every Monday on main, all tiers against upstream; a gap fails the scheduled run.
+# Runs weekly on main, every tier but sriov against upstream; a gap fails the scheduled run.
 #
 # Dispatch: gh workflow run e2e-node.yml --ref main -f tier=default
 #           (smoke: -f limit=12 -f shards=1; RustKube only: -f upstream=false)
@@ -74,6 +74,16 @@ on:
     - cron: "0 5 * * 1"    # Monday 05:00 UTC: default + slow tiers
     - cron: "10 5 * * 1"   # Monday 05:10 UTC: serial tier
     - cron: "20 5 * * 1"   # Monday 05:20 UTC: phase2 tier
+    # The isolated tiers, apart from sriov: no GitHub-hosted runner has virtual functions.
+    - cron: "15 0 * * 2"   # Tuesday 00:15 UTC: config tier
+    - cron: "15 1 * * 2"   # Tuesday 01:15 UTC: restart tier
+    - cron: "15 2 * * 2"   # Tuesday 02:15 UTC: oom tier
+    - cron: "15 0 * * 3"   # Wednesday 00:15 UTC: tls tier
+    - cron: "15 1 * * 3"   # Wednesday 01:15 UTC: cri-write tier
+    - cron: "15 2 * * 3"   # Wednesday 02:15 UTC: cpu tier
+    - cron: "15 0 * * 4"   # Thursday 00:15 UTC: cri-metrics tier
+    - cron: "15 1 * * 4"   # Thursday 01:15 UTC: registry tier
+    - cron: "15 2 * * 4"   # Thursday 02:15 UTC: runtime-outage tier
   workflow_call:
     inputs:
       ref:
@@ -132,7 +142,7 @@ jobs:
         id: ref
         env:
           IN_REF: ${{ inputs.ref }}
-          TIER: ${{ inputs.tier || (github.event.schedule == '0 5 * * 1' && 'all') || (github.event.schedule == '10 5 * * 1' && 'serial') || (github.event.schedule == '20 5 * * 1' && 'phase2') || 'default' }}
+          TIER: ${{ inputs.tier || (github.event.schedule == '0 5 * * 1' && 'all') || (github.event.schedule == '10 5 * * 1' && 'serial') || (github.event.schedule == '20 5 * * 1' && 'phase2') || (github.event.schedule == '15 0 * * 2' && 'config') || (github.event.schedule == '15 1 * * 2' && 'restart') || (github.event.schedule == '15 2 * * 2' && 'oom') || (github.event.schedule == '15 0 * * 3' && 'tls') || (github.event.schedule == '15 1 * * 3' && 'cri-write') || (github.event.schedule == '15 2 * * 3' && 'cpu') || (github.event.schedule == '15 0 * * 4' && 'cri-metrics') || (github.event.schedule == '15 1 * * 4' && 'registry') || (github.event.schedule == '15 2 * * 4' && 'runtime-outage') || 'default' }}
           IN_PROCS: ${{ inputs.procs || '4' }}
           SRIOV_RUNNER: ${{ inputs.sriov_runner }}
           SRIOV_UPSTREAM_RUNNER: ${{ inputs.sriov_upstream_runner || inputs.sriov_runner }}
