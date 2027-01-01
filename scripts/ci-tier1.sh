@@ -451,6 +451,7 @@ run_parallel_harness_shell_fallback() {
         tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py \
         tools/seaweedfs-csi/test_seaweedfs_csi.py tools/seaweedfs-csi/test_unit.py \
         tools/ha-chaos/test_ha_chaos.py tools/ha-chaos/test_unit.py \
+        tools/ha-disk-soak/guard.py tools/ha-disk-soak/soak.py tools/ha-disk-soak/test_unit.py \
         tools/server-ha/test_server_ha.py \
         tools/csi-local/test_csi_local.py tools/csi-local/test_unit.py \
         tools/kubelet-advanced/test_kubelet_advanced.py tools/kubelet-advanced/test_unit.py \
@@ -472,6 +473,7 @@ run_parallel_harness_shell_fallback() {
             tools/certify/certify-2n.sh \
             tools/seaweedfs-csi/run.sh \
             tools/ha-chaos/run.sh \
+            tools/ha-disk-soak/run.sh \
             tools/server-ha/run.sh \
             tools/csi-local/run.sh \
             tools/kubelet-advanced/run.sh \
@@ -494,6 +496,8 @@ run_parallel_harness_shell_fallback() {
     spawn_job "operator docs and links" python3 -m unittest tools/dashboard/test_render_docs.py
     spawn_job "dashboard collector and bench publisher tests" python3 -m unittest tools/dashboard/test_collect.py tools/dashboard/test_fetch_bench_report.py
     spawn_job "load-test unit tests" python3 -m unittest discover -s tools/load-test -p test_load_test.py
+    spawn_job "ha-disk-soak unit tests" python3 -m unittest -v tools/ha-disk-soak/test_unit.py
+    spawn_job "ha-disk-soak unit tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 python3 -m unittest -v tools/ha-disk-soak/test_unit.py
     spawn_job "forge-pgo unit tests" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
     spawn_job "idle-layout unit tests" python3 -m unittest discover -s tools/idle-layout -p test_trace_idle.py
     spawn_job "bench-cargo-vs-forge unit tests" python3 -m unittest discover -s tools/bench-cargo-vs-forge -p test_unit.py
