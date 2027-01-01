@@ -982,3 +982,38 @@ fn linux_store_multi_frame_staged_writes_and_sync_slot_contract() {
     assert_eq!(replayed[2], (3, payload));
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn linux_store_is_slot_freshly_zero_tracks_created_written_and_reopened_slots() {
+    let dir = test_dir("fresh-zero-slots");
+    let cfg = small_cfg(&dir, 3);
+    let mut store = LinuxDirectStore::open(cfg.clone()).unwrap();
+    store.prepare_for_writes().unwrap();
+
+    // Newly created segments are freshly zero; out-of-range slots return false.
+    assert!(store.is_slot_freshly_zero(0));
+    assert!(store.is_slot_freshly_zero(1));
+    assert!(store.is_slot_freshly_zero(2));
+    assert!(!store.is_slot_freshly_zero(3));
+
+    // Writing (durable or staged) clears the freshly-zero flag only for that slot.
+    let zeros = vec![0u8; BLOCK];
+    store.write_durable(0, 0, &zeros).unwrap();
+    assert!(!store.is_slot_freshly_zero(0));
+    assert!(store.is_slot_freshly_zero(1));
+    assert!(store.is_slot_freshly_zero(2));
+
+    store.write_staged(1, 0, &zeros).unwrap();
+    assert!(!store.is_slot_freshly_zero(1));
+    assert!(store.is_slot_freshly_zero(2));
+    drop(store);
+
+    // Reopening existing segments must never assume they are freshly zero.
+    let mut reopened = LinuxDirectStore::open(cfg).unwrap();
+    reopened.prepare_for_writes().unwrap();
+    for slot in 0..3 {
+        assert!(!reopened.is_slot_freshly_zero(slot));
+    }
+    drop(reopened);
+    fs::remove_dir_all(&dir).unwrap();
+}

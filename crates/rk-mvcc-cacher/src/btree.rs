@@ -346,16 +346,21 @@ impl Tree {
     }
 }
 
-/// Append owned `src` onto `dst` (`dst.len() + src.len() <= MAX`) without ever
-/// growing `dst.capacity()` above [`MAX`].
+const _: () = assert!(BULK_FILL + MIN - 1 <= MAX);
+
+/// Finalizes a non-empty trailing group (`1..=BULK_FILL` items) onto `groups`,
+/// merging an underfull (`< MIN`) tail into the previous group
+/// (`BULK_FILL + MIN - 1 <= MAX`).
 #[inline]
-fn append_bounded<T>(dst: &mut Vec<T>, src: Vec<T>) {
-    let need = dst.len() + src.len();
-    if need > dst.capacity() {
-        let target = need.min(MAX);
-        dst.reserve_exact(target - dst.len());
+fn push_trailing_group<T>(groups: &mut Vec<Vec<T>>, cur: Vec<T>) {
+    if cur.len() < MIN {
+        if let Some(prev) = groups.last_mut() {
+            prev.reserve_exact(cur.len());
+            prev.extend(cur);
+            return;
+        }
     }
-    dst.extend(src);
+    groups.push(cur);
 }
 
 /// O(N) bottom-up B+tree builder for strictly ascending keys (checkpoint /
@@ -369,9 +374,8 @@ pub(crate) struct BulkBuilder {
 
 const _: () = assert!(core::mem::size_of::<BulkBuilder>() <= 64);
 
-/// Packs one B+tree level of `Child` entries into parent internal nodes of
-/// `BULK_FILL..=MAX` children (merging an underfull `< MIN` trailing group into
-/// its neighbour since `BULK_FILL + MIN - 1 = 31 <= MAX`).
+/// Packs one B+tree level of `Child` entries (`level.len() > MAX`) into parent
+/// internal nodes of `BULK_FILL..=MAX` children.
 fn pack_parent_level(level: Vec<Child>) -> Vec<Child> {
     let groups = level.len().div_ceil(BULK_FILL);
     let mut next_groups: Vec<Vec<Child>> = Vec::with_capacity(groups);
@@ -384,19 +388,7 @@ fn pack_parent_level(level: Vec<Child>) -> Vec<Child> {
         }
         cur_group.push(ch);
     }
-    if !cur_group.is_empty() {
-        if cur_group.len() < MIN {
-            if let Some(prev) = next_groups.last_mut() {
-                if prev.len() + cur_group.len() <= MAX {
-                    append_bounded(prev, cur_group);
-                    cur_group = Vec::new();
-                }
-            }
-        }
-        if !cur_group.is_empty() {
-            next_groups.push(cur_group);
-        }
-    }
+    push_trailing_group(&mut next_groups, cur_group);
     let mut next_level: Vec<Child> = Vec::with_capacity(next_groups.len());
     for group in next_groups {
         let min = group.first().map(|c| c.min.clone()).unwrap_or_default();
@@ -443,22 +435,10 @@ impl BulkBuilder {
 
     /// Finalizes the accumulated sorted entries into a valid [`Tree`].
     pub(crate) fn finish(mut self) -> Tree {
-        if !self.cur.is_empty() {
-            if self.cur.len() < MIN {
-                if let Some(prev) = self.leaves.last_mut() {
-                    if prev.len() + self.cur.len() <= MAX {
-                        append_bounded(prev, self.cur);
-                        self.cur = Vec::new();
-                    }
-                }
-            }
-            if !self.cur.is_empty() {
-                self.leaves.push(self.cur);
-            }
-        }
-        if self.leaves.is_empty() {
+        if self.cur.is_empty() {
             return Tree::default();
         }
+        push_trailing_group(&mut self.leaves, self.cur);
         if self.leaves.len() == 1 {
             let only = self.leaves.pop().unwrap_or_default();
             return Tree {
@@ -479,20 +459,9 @@ impl BulkBuilder {
         while level.len() > MAX {
             level = pack_parent_level(level);
         }
-        if level.len() > 1 {
-            if level.capacity() > MAX {
-                level.shrink_to_fit();
-            }
-            return Tree {
-                root: Arc::new(Node::Internal(level)),
-                len: self.len,
-            };
-        }
-        let root = level
-            .pop()
-            .map_or_else(|| Arc::new(Node::Leaf(Vec::new())), |c| c.node);
+        level.shrink_to_fit();
         Tree {
-            root,
+            root: Arc::new(Node::Internal(level)),
             len: self.len,
         }
     }
@@ -1053,7 +1022,23 @@ mod tests {
     #[test]
     fn bulk_builder_passes_invariants_across_sizes_and_subsequent_mutations() {
         for &n in &[
-            0usize, 1, 7, 8, 23, 24, 25, 31, 32, 33, 50, 575, 576, 577, 1500,
+            0usize,
+            1,
+            7,
+            8,
+            23,
+            24,
+            25,
+            31,
+            32,
+            33,
+            50,
+            575,
+            576,
+            577,
+            MAX * BULK_FILL,
+            (MAX + 1) * BULK_FILL,
+            1500,
         ] {
             let mut b = BulkBuilder::new();
             for i in 0..n {
@@ -1076,5 +1061,55 @@ mod tests {
                 t.check();
             }
         }
+    }
+
+    #[test]
+    fn bulk_builder_node_shapes_at_fill_and_height_boundaries() {
+        let build = |n: usize| {
+            let mut b = BulkBuilder::new();
+            for i in 0..n {
+                b.push_sorted(e(&format!("/k/{i:05}"), (i + 1) as u64));
+            }
+            let t = b.finish();
+            t.check();
+            t
+        };
+        let internal_child_lens = |t: &Tree| -> Vec<usize> {
+            match &*t.root {
+                Node::Internal(c) => c
+                    .iter()
+                    .map(|ch| match &*ch.node {
+                        Node::Internal(cc) => cc.len(),
+                        Node::Leaf(v) => v.len(),
+                    })
+                    .collect(),
+                Node::Leaf(_) => panic!("expected internal root"),
+            }
+        };
+
+        // Leaf trailing-group boundary: 24 + 7 (< MIN) merges to 1 leaf; 24 + 8 (== MIN) stays 2.
+        assert!(matches!(&*build(31).root, Node::Leaf(v) if v.len() == 31));
+        assert_eq!(internal_child_lens(&build(32)), vec![BULK_FILL, MIN]);
+
+        // Height boundary: MAX leaves (768) stays depth-1; MAX + 1 leaves (792) promotes to depth-2.
+        let t768 = build(MAX * BULK_FILL);
+        assert!(
+            matches!(&*t768.root, Node::Internal(c) if c.len() == MAX && matches!(&*c[0].node, Node::Leaf(_)))
+        );
+        let t792 = build((MAX + 1) * BULK_FILL);
+        assert!(
+            matches!(&*t792.root, Node::Internal(c) if c.len() == 2 && matches!(&*c[0].node, Node::Internal(_)))
+        );
+
+        // Internal trailing-group boundary: 55 leaves (24 + 24 + 7) -> [24, 31];
+        // 56 leaves (24 + 24 + 8) -> [24, 24, 8].
+        assert_eq!(
+            internal_child_lens(&build(55 * BULK_FILL)),
+            vec![BULK_FILL, BULK_FILL + MIN - 1]
+        );
+        assert_eq!(
+            internal_child_lens(&build(56 * BULK_FILL)),
+            vec![BULK_FILL, BULK_FILL, MIN]
+        );
     }
 }

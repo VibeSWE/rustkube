@@ -136,7 +136,7 @@ const _: () = assert!(core::mem::size_of::<Prep>() <= 24);
 
 /// Fast word-wise all-zero check (zero inner bounds checks, auto-vectorizes to AVX2).
 #[inline]
-fn is_all_zero(bytes: &[u8]) -> bool {
+pub(crate) fn is_all_zero(bytes: &[u8]) -> bool {
     let chunks = bytes.chunks_exact(8);
     let rem = chunks.remainder();
     for c in chunks {
@@ -898,8 +898,8 @@ impl<S: BlockStore> WalEngine<S> {
     }
 
     /// Makes the window hold `need` bytes at `off` of `slot` (reads up to one buffer,
-    /// shifting any `BLOCK`-aligned unread suffix already buffered to avoid re-reading
-    /// overlapping bytes across window boundaries).
+    /// shifting any unread suffix already buffered to avoid re-reading overlapping bytes
+    /// across window boundaries).
     fn fill(&mut self, win: &mut Window, slot: u32, off: u64, need: usize) -> Result<()> {
         if win.covers(slot, off, need) {
             return Ok(());
@@ -912,35 +912,24 @@ impl<S: BlockStore> WalEngine<S> {
                 "read window smaller than frame",
             ));
         }
-        if win.valid && win.slot == slot && off > win.start {
-            let win_end = win.start.saturating_add(win.len as u64);
-            if off < win_end {
-                let rel = usize::try_from(off - win.start).unwrap_or(usize::MAX);
-                let keep = win.len.saturating_sub(rel);
-                if keep > 0
-                    && keep < want
-                    && keep.is_multiple_of(BLOCK)
-                    && (want - keep).is_multiple_of(BLOCK)
-                {
-                    let buf = self.buf.as_mut_slice();
-                    if rel.saturating_add(keep) <= buf.len() {
-                        buf.copy_within(rel..rel + keep, 0);
-                        let tail = buf.get_mut(keep..want).unwrap_or_default();
-                        self.store
-                            .read_at(slot, off.saturating_add(keep as u64), tail)?;
-                        *win = Window {
-                            slot,
-                            start: off,
-                            len: want,
-                            valid: true,
-                        };
-                        return Ok(());
-                    }
-                }
-            }
-        }
-        let dst = self.buf.as_mut_slice().get_mut(..want).unwrap_or_default();
-        self.store.read_at(slot, off, dst)?;
+        let buf = self.buf.as_mut_slice();
+        // Reuse any unread suffix already in `buf` (an invalid `Window` has `len == 0`,
+        // `!win.covers` with `want >= need` guarantees `keep < want`, and all offsets/sizes
+        // are `BLOCK`-aligned).
+        let keep = if win.slot == slot {
+            off.checked_sub(win.start)
+                .and_then(|d| usize::try_from(d).ok())
+                .filter(|&rel| buf.get(rel..win.len).is_some())
+                .map_or(0, |rel| {
+                    buf.copy_within(rel..win.len, 0);
+                    win.len.saturating_sub(rel)
+                })
+        } else {
+            0
+        };
+        let dst = buf.get_mut(keep..want).unwrap_or_default();
+        self.store
+            .read_at(slot, off.saturating_add(keep as u64), dst)?;
         *win = Window {
             slot,
             start: off,
@@ -1072,13 +1061,10 @@ impl<S: BlockStore> WalEngine<S> {
         let chunk = (self.buf.len() as u64).max(BLOCK_U64);
         self.buf.as_mut_slice().fill(0);
         let end = self.geo.segment_len;
-        if BLOCK_U64 >= end {
-            return Ok(());
+        if let Some(block1) = self.buf.as_slice().get(..BLOCK) {
+            self.store.write_durable(slot, BLOCK_U64, block1)?;
         }
-        let block1_len = usize::try_from(BLOCK_U64.min(end - BLOCK_U64)).unwrap_or(0);
-        let block1 = self.buf.as_slice().get(..block1_len).unwrap_or_default();
-        self.store.write_durable(slot, BLOCK_U64, block1)?;
-        let mut start = BLOCK_U64.saturating_add(block1_len as u64);
+        let mut start = BLOCK_U64.saturating_add(BLOCK_U64);
         let mut staged = false;
         while start < end {
             let stop = start.saturating_add(chunk).min(end);
