@@ -10,8 +10,9 @@ use rk_api_meta::Time;
 use rk_kubelet::runtime::PodRuntime as _;
 use rk_kubelet_streaming::cadvisor::{
     CadvisorSnapshot, CadvisorStatsSource, MetricDescription, MetricFamily, families, pod_catalog,
-    render,
 };
+#[cfg(feature = "cri")]
+use rk_kubelet_streaming::cadvisor::render;
 
 use crate::cadvisor_collect::KubeletCadvisorStats;
 use crate::kubelet_env::NodePodRuntime;
@@ -19,17 +20,20 @@ use crate::node_metrics::{CGROUP_V2_ROOT, UsageMode};
 
 /// Reads the pod and container metrics of a CRI runtime. Called on a blocking
 /// thread.
+#[cfg(feature = "cri")]
 pub type CriMetricsFetch = Arc<dyn Fn() -> std::io::Result<Vec<MetricFamily>> + Send + Sync>;
 
 /// `/metrics/cadvisor` with pod and container metrics from a CRI runtime's
 /// `ListPodSandboxMetrics` (`PodAndContainerStatsFromCRI`); only the node's own
 /// series are read locally. A runtime that cannot be read fails the scrape:
 /// local numbers never stand in for it.
+#[cfg(feature = "cri")]
 struct CriCadvisorStats {
     node: KubeletCadvisorStats,
     fetch: CriMetricsFetch,
 }
 
+#[cfg(feature = "cri")]
 impl CadvisorStatsSource for CriCadvisorStats {
     fn cadvisor_snapshot(&self) -> CadvisorSnapshot {
         self.node.cadvisor_snapshot()
@@ -44,6 +48,7 @@ impl CadvisorStatsSource for CriCadvisorStats {
 
 /// The [`CadvisorStatsSource`] of a kubelet that takes pod and container
 /// metrics from `fetch`.
+#[cfg(feature = "cri")]
 #[must_use]
 pub fn cri_cadvisor_source(
     node: &str,

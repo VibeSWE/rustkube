@@ -95,7 +95,7 @@ console = ["rustkube-server-single/console"]
 cri = ["dep:rustkube-cri-client", "rustkube-server-single/cri"]
 # Opt-in read-only CRI v1 Unix socket server (`--expose-cri-socket` on `rustkube agent`).
 # Never a default feature (`cargo xtask dep-lint` rule 6).
-cri-server = ["dep:rustkube-cri-server"]
+cri-server = ["dep:rustkube-cri-server", "rustkube-server-single/cri-server"]
 # F-115: honor the `RK_TEST_EXPORT_PUBLISH_FAULT` publication fault hook of
 # `migrate export-snapshot`. Test builds only (enabled through the self
 # dev-dependency below); a shipped binary never reads the variable.
