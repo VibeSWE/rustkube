@@ -171,6 +171,39 @@ class PlanTest(unittest.TestCase):
         for feat in plan.FEATURE_PROBES:
             self.assertTrue(any(f"[Feature:{feat}]" in n for n in f), f"missing probe Feature:{feat}")
 
+    def test_every_linux_feature_runs_or_says_what_it_lacks(self):
+        outside = [n for n in self.names if plan._base_exclusion(plan.tags(n)) is None
+                   and not any(plan.in_tier(n, t) for t in plan.TIERS)]
+        selinux = [n for n in outside if "[Feature:SELinux]" in n]
+        self.assertEqual(len(selinux), 41)
+        rest = [t[len("Feature:"):] for n in outside if n not in selinux for t in plan.tags(n) if t.startswith("Feature:")]
+        self.assertEqual(len(rest), len(outside) - 41)
+        self.assertEqual(len(rest), 9)
+        self.assertEqual(set(rest), set(plan.FEATURE_DEFERRED))
+        self.assertFalse(set(plan.FEATURE_DEFERRED) & (plan.FEATURE_ALLOW | plan.FEATURE_PROBES))
+        self.assertTrue(all(plan.FEATURE_DEFERRED.values()))
+
+    def test_uncovered_linux_features_are_probed(self):
+        f = [n for n in self.names if plan.in_tier(n, "features")]
+        for feat, count in {"Example": 3, "HostAccess": 1, "RuntimeHandler": 2, "ComprehensiveNamespaceDraining": 1,
+                            "SchedulerAsyncPreemption": 1, "KubeletInUserNamespace": 1, "PodGarbageCollector": 1,
+                            "ExperimentalResourceUsageTracking": 1}.items():
+            self.assertEqual(sum(f"[Feature:{feat}]" in n for n in f), count, feat)
+
+    def test_pod_gc_spec_has_a_cluster_of_its_own(self):
+        gc = next(n for n in self.names if "[Feature:PodGarbageCollector]" in n)
+        self.assertTrue(plan.ALONE_FEATURES <= plan.FEATURE_PROBES)
+        for shards in (1, 6, 10):
+            p = plan.build_plan(self.names, "features", shards)
+            self.assertEqual([s["names"] for s in p["shards"] if gc in s["names"]], [[gc]])
+            self.assertEqual(len(p["shards"]), shards + 1)
+            self.assertEqual(len({s["id"] for s in p["shards"]}), shards + 1)
+            got = sorted(n for s in p["shards"] for n in s["names"])
+            self.assertEqual(got, sorted(n for n in self.names if plan.in_tier(n, "features")))
+        only = plan.build_plan(self.names, "features", 1, only="PodGarbageCollector")
+        self.assertEqual([s["names"] for s in only["shards"]], [[gc]])
+        self.assertEqual(len(plan.build_plan(self.names, "default", 6)["shards"]), 6)
+
     def test_linux_feature_rechecks_stay_visible(self):
         features = [name for name in self.names if plan.in_tier(name, "features")]
         self.assertEqual(sum("with v1beta2 API" in n for n in features), 2)
@@ -584,6 +617,21 @@ class PinsTest(unittest.TestCase):
         self.assertIn("${FEATURES:+--features}", wf)
         self.assertIn("RK_2N_RUNTIME_CONFIG: ${{ needs.resolve.outputs.tier == 'features' && 'resource.k8s.io/v1beta2=true' || '' }}", wf)
         self.assertIn("RK_2N_NODE_LOG_QUERY: ${{ needs.resolve.outputs.tier == 'features' && '1' || '' }}", wf)
+        # The PodGarbageCollector spec waits for exactly 100 terminated pods; both defaults are 12500.
+        self.assertIn('name: terminated-pod-gc-threshold\n        value: "100"', kind)
+        self.assertIn("RK_2N_POD_GC_THRESHOLD: ${{ needs.resolve.outputs.tier == 'features' && '100' || '' }}", wf)
+        with open(os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh")) as f:
+            self.assertIn('${POD_GC:+--terminated-pod-gc-threshold "$POD_GC"}', f.read())
+
+    def test_pod_gc_threshold_is_validated_and_never_qualifies(self):
+        import subprocess
+        sh = ["bash", os.path.join(REPO, "tools", "nightly-conformance", "nightly-2n.sh"), "--server-node", "a", "--agent-node", "b"]
+        for env, why in (({"RK_2N_POD_GC_THRESHOLD": "0"}, "bad RK_2N_POD_GC_THRESHOLD"),
+                         ({"RK_2N_POD_GC_THRESHOLD": "1;x"}, "bad RK_2N_POD_GC_THRESHOLD"),
+                         ({"RK_2N_POD_GC_THRESHOLD": "100", "RK_RC_MANIFEST": "/nonexistent"}, "RK_2N_POD_GC_THRESHOLD is refused")):
+            r = subprocess.run(sh, env=dict(os.environ, **env), capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(why, r.stdout)
 
     def test_features_tier_runs_from_outside_the_cluster(self):
         with open(WORKFLOW) as f:

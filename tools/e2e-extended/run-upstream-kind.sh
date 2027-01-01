@@ -11,7 +11,8 @@
 # --ssh: run an SSH server (and sudo) on every node and give e2e.test a key with --provider=local, for the specs that
 # stop a node's kubelet and the ones that compare a node's journal.
 # --features: implies --ssh for the sinceTime journal comparison. Enable kubelet log queries, the v1.38
-# optional DRA v1beta2 API (removed in v1.39), and cloud-provider-kind for LoadBalancer Services.
+# optional DRA v1beta2 API (removed in v1.39), cloud-provider-kind for LoadBalancer Services, and the
+# --terminated-pod-gc-threshold=100 that the PodGarbageCollector spec expects.
 # --setup-cmd runs once the cluster is Ready (bash -c, KUBECONFIG + kubectl on PATH), e.g. a driver
 # install; --e2e-arg appends one e2e.test flag (repeatable), e.g. --storage.testdriver=<file>.
 # Needs docker and sudo-less access to it (GitHub-hosted ubuntu runners). Pinned, sha256-verified
@@ -112,6 +113,12 @@ kubeadmConfigPatches:
   apiVersion: kubelet.config.k8s.io/v1beta1
   enableSystemLogHandler: true
   enableSystemLogQuery: true
+- |
+  kind: ClusterConfiguration
+  controllerManager:
+    extraArgs:
+      - name: terminated-pod-gc-threshold
+        value: "100"
 EOF
 fi
 # A node container has only the device nodes the host had when it started, and the nodes share the host's loop
@@ -134,6 +141,8 @@ if [[ ${RK_EMULATE_LOCAL_SSD:-0} == 1 ]] && grep -qF gce-localssd-scsi-fs "${FOC
 fi
 CPK_PID=""
 if [ "$FEATURES" = 1 ]; then
+  kcm=$(k -n kube-system get pods -l component=kube-controller-manager -o jsonpath='{.items[*].spec.containers[*].command}')
+  [[ "$kcm" == *--terminated-pod-gc-threshold=100* ]] || { echo "kube-controller-manager lacks the pod GC threshold"; exit 4; }
   say "cloud-provider-kind $CPK_VER"
   # The control plane runs test pods here, so it must be a load balancer target too, as the RustKube server node is.
   k label nodes --all node.kubernetes.io/exclude-from-external-load-balancers- >/dev/null

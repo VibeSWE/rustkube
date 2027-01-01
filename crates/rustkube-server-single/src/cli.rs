@@ -296,6 +296,9 @@ Options:
   --snapshot-dir <PATH>        Directory for scheduled snapshots (default: <data-dir>/snapshots)
   --snapshot-retention <N>     Number of scheduled snapshots to retain after each save (default: 5)
   --event-ttl <DUR>            Amount of time to retain Events, 0 disables (default: 1h)
+  --terminated-pod-gc-threshold <N>
+                               Terminated pods kept before the oldest are deleted;
+                               <= 0 disables (default: 12500)
   --runtime-config <LIST>      API versions to turn on or off, as GROUP/VERSION[=BOOL],...; the
                                one switchable version is resource.k8s.io/v1beta2 (default: off)
   --history-min-age <DUR>      Keep MVCC history this young past the soft caps, so watches
@@ -948,6 +951,13 @@ fn apply_extra_flag(
         f if f.starts_with("--compaction-") => crate::mvcc_compactor::apply(cfg, f, value),
         f if f.starts_with("--snapshot-") => crate::snapshot_scheduler::apply(cfg, f, value),
         "--event-ttl" => Some(parse_duration(flag, value).map(|d| cfg.event_ttl = d)),
+        // Upstream's flag is an int32 whose negative values also disable it.
+        "--terminated-pod-gc-threshold" => Some(
+            value
+                .parse::<i32>()
+                .map(|n| cfg.terminated_pod_gc_threshold = usize::try_from(n).unwrap_or(0))
+                .map_err(|e| err_config(format!("invalid {flag} {value:?}: {e}"))),
+        ),
         "--runtime-config" => Some(apply_runtime_config(cfg, flag, value)),
         "--memory-profile" => Some(MemoryProfile::parse(value).map(|p| cfg.memory_profile = p)),
         "--dns-mode" => Some(crate::dns::DnsMode::parse(value).map(|m| cfg.dns_mode = m)),
@@ -3729,6 +3739,35 @@ mod tests {
             assert!(
                 parse(bad).is_err(),
                 "expected error for invalid --event-ttl {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn terminated_pod_gc_threshold_reaches_the_controller_config() {
+        let threshold = |args: &[&str]| {
+            let args = ["server", "--single-node"]
+                .into_iter()
+                .chain(args.iter().copied());
+            parse_args(args).map(|c| match c {
+                Command::RunSingleNode(cfg) => {
+                    crate::server::pod_gc_config(&cfg).terminated_pod_gc_threshold
+                }
+                other => panic!("expected RunSingleNode, got {other:?}"),
+            })
+        };
+        assert_eq!(threshold(&[]).unwrap(), 12_500, "upstream's default");
+        for (value, want) in [("100", 100), ("0", 0), ("-1", 0)] {
+            assert_eq!(
+                threshold(&["--terminated-pod-gc-threshold", value]).unwrap(),
+                want,
+                "{value}"
+            );
+        }
+        for bad in ["", "many", "1.5", "2147483648"] {
+            assert!(
+                threshold(&["--terminated-pod-gc-threshold", bad]).is_err(),
+                "{bad:?}"
             );
         }
     }

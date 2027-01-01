@@ -11,8 +11,9 @@ Tiers (by the spec-name tags; the source list is the checked-in `e2e.test --list
   default   untagged specs, [Serial] (non-disruptive) specs, default-on [FeatureGate:*] / [Beta]
             specs, plus the production-relevant [Feature:*] allowlist (FEATURE_ALLOW)
   slow      the [Slow] specs that otherwise pass the default filters
-  features  opt-in production [Feature:*] probe tier (FEATURE_PROBES: DRA, InPlacePodVerticalScaling,
-            LoadBalancer, VolumeAttributesClass, UserNamespacesSupport)
+  features  opt-in production [Feature:*] probe tier (FEATURE_PROBES: DRA, LoadBalancer, NodeLogQuery,
+            RuntimeClass handlers, pod GC, async preemption, ...). FEATURE_DEFERRED has the other Linux
+            features and what each of them lacks
   ipv6-egress  experimental Internet connectivity on hosts with a public IPv6 route
   dualstack Linux IPv6DualStack specs on isolated IPv4-primary dual-stack nodes
   zones     the default/slow specs that say more on a larger cluster (six nodes, two in each of three
@@ -74,7 +75,42 @@ FEATURE_PROBES = frozenset({
     "PerformanceDNS",
     "NodeLogQuery",
     "VolumeSourceXFS",
+    "Example",
+    "HostAccess",
+    "RuntimeHandler",
+    "ComprehensiveNamespaceDraining",
+    "SchedulerAsyncPreemption",
+    "KubeletInUserNamespace",
+    "PodGarbageCollector",
+    "ExperimentalResourceUsageTracking",
 })
+# Probes that count objects of the whole cluster, so each gets a shard (a cluster) of its own. The pod GC spec
+# passes only if exactly 100 terminated pods are left and all of them are its own.
+ALONE_FEATURES = frozenset({"PodGarbageCollector"})
+# Linux [Feature:*] specs in no tier, and why: what has to exist before one can move to FEATURE_PROBES.
+FEATURE_DEFERRED = {
+    "RegularResourceUsageTracking":
+        "asserts CPU and RSS limits meant for a kubelet and a runtime alone; RustKube's `kubelet` system container is "
+        "the cgroup of the whole server process (API server, store, controllers, scheduler), so a result says nothing "
+        "about the kubelet. ExperimentalResourceUsageTracking runs the same 100 pods per node without limits",
+    "KubeletCredentialProviders":
+        "needs the kubelet exec credential provider plugins (--image-credential-provider-config), which RustKube does "
+        "not implement, and a credential for upstream's private registry, which neither venue has",
+    "StorageVersionAPI":
+        "needs internal.apiserver.k8s.io/v1alpha1 and its garbage collector: alpha and off by default upstream; "
+        "RustKube has the types but serves no such API and runs no such controller",
+    "CBOR":
+        "the client sends its APIService as application/cbor, which kube-apiserver answers with 415 unless the alpha "
+        "CBORServingAndStorage gate is on; RustKube decodes no CBOR request bodies",
+    "KubeDNSAutoscaler":
+        "needs the cluster-proportional-autoscaler add-on and its ConfigMap in kube-system; neither venue installs it, "
+        "so both sides would skip",
+    "StorageProvider":
+        "every case is for a cloud provider, so under --provider=skeleton or local it provisions nothing and passes",
+    "Flexvolumes":
+        "RustKube rejects attachable FlexVolume drivers: no controller attach/detach calls and no kubelet "
+        "waitforattach/mountdevice; the spec also skips without a kube-controller-manager pod",
+}
 ALWAYS_EXCLUDE_TAGS = frozenset({"Conformance", "Disruptive", "Flaky", "Alpha"})
 TIERS = ("default", "slow", "features", "dualstack", "ipv6-egress", "zones", "disruptive", "iscsi", "all")
 # upstream framework.ProvidersWithSSH: --provider=local is one of them
@@ -228,6 +264,11 @@ def shard(names, n):
     return [sorted(s) for s in out if s]
 
 
+def runs_alone(name):
+    """True for a spec that must not share its cluster with other specs."""
+    return any(f"Feature:{f}" in tags(name) for f in ALONE_FEATURES)
+
+
 def build_plan(names, tier, shards, limit=0, only=""):
     if tier not in TIERS:
         raise ValueError(f"tier must be one of {TIERS}")
@@ -240,7 +281,7 @@ def build_plan(names, tier, shards, limit=0, only=""):
     picked = thin(sorted(x for x in names if in_tier(x, tier) and rx_only.search(x)), limit)
     if only and not picked:
         raise ValueError(f"no {tier} spec matches --only {only!r}")
-    parts = shard(picked, shards)
+    parts = shard([x for x in picked if not runs_alone(x)], shards) + [[x] for x in picked if runs_alone(x)]
     plan = {"schema_version": 1, "tier": tier, "limit": limit, "only": only, "source_spec_count": len(names),
             "selected": len(picked), "shards": []}
     for i, p in enumerate(parts):

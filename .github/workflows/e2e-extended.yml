@@ -22,7 +22,7 @@ on:
         type: string
         default: ""
       tier:
-        description: "default (~1,040 specs), slow (~510 [Slow] specs), features (~185 probe specs), dualstack (23 network specs), ipv6-egress (public IPv6 required), zones (~290 specs on six nodes in three zones), disruptive (~80 specs that stop kubelets), iscsi (~65 specs on one node made on the runner itself) or all"
+        description: "default (~1,040 specs), slow (~510 [Slow] specs), features (~150 probe specs), dualstack (23 network specs), ipv6-egress (public IPv6 required), zones (~290 specs on six nodes in three zones), disruptive (~80 specs that stop kubelets), iscsi (~65 specs on one node made on the runner itself) or all"
         type: choice
         options: [default, slow, features, dualstack, ipv6-egress, zones, disruptive, iscsi, all]
         default: default
@@ -226,6 +226,7 @@ jobs:
       RK_2N_E2E_SSH: ${{ contains(fromJSON('["disruptive","features"]'), needs.resolve.outputs.tier) && '1' || '' }}  # the specs stop kubelets or read node journals over SSH
       RK_2N_NODE_LOG_QUERY: ${{ needs.resolve.outputs.tier == 'features' && '1' || '' }}  # off by default, as upstream
       RK_2N_RUNTIME_CONFIG: ${{ needs.resolve.outputs.tier == 'features' && 'resource.k8s.io/v1beta2=true' || '' }}  # off by default, as upstream
+      RK_2N_POD_GC_THRESHOLD: ${{ needs.resolve.outputs.tier == 'features' && '100' || '' }}  # what the PodGarbageCollector spec expects
       RK_2N_LB_MODE: ${{ needs.resolve.outputs.tier == 'features' && 'l2' || '' }}
       RK_2N_LB_POOL: ${{ needs.resolve.outputs.tier == 'features' && '10.77.0.240-10.77.0.250' || '' }}
     steps:

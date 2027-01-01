@@ -353,6 +353,15 @@ class Rendering(unittest.TestCase):
         known = source_flags(REPO / "crates/rustkube-server-single/src/cli.rs")
         self.assertEqual(set(flags_of(argv)) - known, set())
 
+    def test_terminated_pod_gc_threshold_is_opt_in(self):
+        flag = "--terminated-pod-gc-threshold"
+        self.assertNotIn(flag, t.server_argv(self.p))
+        self.p.terminated_pod_gc_threshold = 100
+        argv = t.server_argv(self.p)
+        self.assertEqual(argv[argv.index(flag) + 1], "100")
+        self.assertNotIn(flag, t.agent_argv(self.p))
+        self.assertIn(flag, source_flags(REPO / "crates/rustkube-server-single/src/cli.rs"))
+
     def test_server_argv_values(self):
         argv = t.server_argv(self.p)
         kv = dict(zip(argv[2:], argv[3:]))
