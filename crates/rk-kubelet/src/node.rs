@@ -524,6 +524,7 @@ fn node_info(cfg: &KubeletConfig) -> v1::NodeSystemInfo {
         kubelet_version: i.kubelet_version.clone(),
         operating_system: cfg.effective_node_os().to_owned(),
         architecture: i.architecture.clone(),
+        running_in_user_namespace: i.running_in_user_namespace,
         ..v1::NodeSystemInfo::default()
     }
 }

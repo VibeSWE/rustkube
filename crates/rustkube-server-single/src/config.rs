@@ -689,6 +689,9 @@ pub struct ServerConfig {
     /// Storage TTL for Kubernetes Events (`--event-ttl`, upstream
     /// `kube-apiserver` default `1h`; `0` disables expiry).
     pub event_ttl: Duration,
+    /// Terminated pods kept before the pod garbage collector deletes the
+    /// oldest (`--terminated-pod-gc-threshold`; `0` keeps all of them).
+    pub terminated_pod_gc_threshold: usize,
     /// Serve `resource.k8s.io/v1beta2` next to `v1`
     /// (`--runtime-config resource.k8s.io/v1beta2=true`; default off, as
     /// upstream leaves every beta group-version off).
@@ -1214,6 +1217,8 @@ impl ServerConfig {
             memory_profile: MemoryProfile::Default,
             history: crate::history::HistoryBudget::default(),
             event_ttl: DEFAULT_EVENT_TTL,
+            terminated_pod_gc_threshold:
+                rk_controller_manager::podgc::DEFAULT_TERMINATED_POD_GC_THRESHOLD,
             resource_v1beta2: false,
             enable_aggregation: true,
             aggregation_resolver: None,

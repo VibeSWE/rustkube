@@ -192,6 +192,70 @@ pub fn detect_os_image_portable() -> String {
     }
 }
 
+/// Inode of the initial user namespace (Linux `PROC_USER_INIT_INO`).
+#[cfg(any(target_os = "linux", test))]
+const INIT_USER_NS_INO: u64 = 0xEFFF_FFFD;
+
+/// Whether a `/proc/<pid>/uid_map` is not the identity map of the initial
+/// user namespace. A missing or unreadable line counts as the initial one.
+#[cfg(any(target_os = "linux", test))]
+fn uid_map_in_user_namespace(uid_map: &str) -> bool {
+    let mut fields = uid_map
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::parse::<i64>);
+    match (fields.next(), fields.next(), fields.next()) {
+        (Some(Ok(inside)), Some(Ok(outside)), Some(Ok(count))) => {
+            (inside, outside, count) != (0, 0, 4_294_967_295)
+        }
+        _ => false,
+    }
+}
+
+/// `moby/sys/userns.RunningInUserNS`, which the upstream kubelet reports: the
+/// inode of `/proc/self/ns/user` decides. `uid_map` is the fallback for
+/// kernels without that file and for OpenVZ, which renumbers namespaces.
+#[cfg(any(target_os = "linux", test))]
+fn in_user_namespace(
+    ns_inode: Result<u64, std::io::ErrorKind>,
+    openvz: bool,
+    uid_map: impl FnOnce() -> String,
+) -> bool {
+    match ns_inode {
+        Ok(INIT_USER_NS_INO) => false,
+        Ok(_) if !openvz => true,
+        Ok(_) | Err(std::io::ErrorKind::NotFound) => uid_map_in_user_namespace(&uid_map()),
+        Err(_) => false,
+    }
+}
+
+/// `status.nodeInfo.runningInUserNamespace` of this process (upstream
+/// `KubeletInUserNamespace`, on by default since v1.37). `None`, so absent
+/// from the Node, on every other OS, as upstream.
+#[must_use]
+pub fn running_in_user_namespace() -> Option<bool> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        let inode = std::fs::metadata("/proc/self/ns/user")
+            .map(|m| m.ino())
+            .map_err(|e| e.kind());
+        // A container has `/proc/vz` but not `/proc/bc`; an OpenVZ host has both.
+        let openvz = std::fs::metadata("/proc/vz").is_ok()
+            && std::fs::metadata("/proc/bc")
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+        Some(in_user_namespace(inode, openvz, || {
+            std::fs::read_to_string("/proc/self/uid_map").unwrap_or_default()
+        }))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Detects host CPU and memory capacity for `Node.status.capacity`.
 ///
 /// - On Linux: detects logical CPUs and `/proc/meminfo` `MemTotal`.
@@ -237,6 +301,42 @@ mod tests {
         assert_eq!(clamp_host_memory_bytes(0), MIN_MEMORY_BYTES);
         assert_eq!(clamp_host_memory_bytes(16 << 30), 16 << 30);
         assert_eq!(clamp_host_memory_bytes(u64::MAX), MAX_MEMORY_BYTES);
+    }
+
+    #[test]
+    fn user_namespace_follows_the_inode_then_the_uid_map() {
+        use std::io::ErrorKind::{NotFound, PermissionDenied};
+        const INIT_MAP: &str = "         0          0 4294967295\n";
+        const ROOTLESS: &str =
+            "         0       1000          1\n         1     100000      65536\n";
+        for (inode, openvz, map, want) in [
+            (Ok(INIT_USER_NS_INO), false, ROOTLESS, false),
+            (Ok(4_026_532_900), false, INIT_MAP, true),
+            // OpenVZ renumbers namespaces: only the map tells.
+            (Ok(4_026_532_900), true, INIT_MAP, false),
+            (Ok(4_026_532_900), true, ROOTLESS, true),
+            // No namespace file (old kernel): the map again.
+            (Err(NotFound), false, INIT_MAP, false),
+            (Err(NotFound), false, ROOTLESS, true),
+            (Err(NotFound), false, "", false),
+            (Err(NotFound), false, "not a map", false),
+            // Any other error never claims a user namespace.
+            (Err(PermissionDenied), false, ROOTLESS, false),
+        ] {
+            let got = in_user_namespace(inode, openvz, || map.to_owned());
+            assert_eq!(got, want, "{inode:?} openvz={openvz} {map:?}");
+        }
+    }
+
+    /// The check upstream's e2e spec makes from outside the kubelet.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn user_namespace_matches_this_process() {
+        let link = std::fs::read_link("/proc/self/ns/user").expect("user namespace link");
+        assert_eq!(
+            running_in_user_namespace(),
+            Some(link.to_str() != Some("user:[4026531837]"))
+        );
     }
 
     #[test]

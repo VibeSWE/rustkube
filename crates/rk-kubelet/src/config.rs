@@ -130,6 +130,8 @@ pub struct NodeInfoSpec {
     pub kubelet_version: String,
     /// `amd64` / `arm64`.
     pub architecture: String,
+    /// Whether the kubelet runs in a user namespace (Linux only).
+    pub running_in_user_namespace: Option<bool>,
 }
 
 /// Explicit serving identity. The agent uses its normal CSR flow when absent.
@@ -310,6 +312,7 @@ impl KubeletConfig {
                 kubelet_version: default_kubelet_version(),
                 container_runtime_version: "rustkube-rt://0.0.1".to_owned(),
                 architecture: host_arch().to_owned(),
+                running_in_user_namespace: crate::host_probe::running_in_user_namespace(),
                 ..NodeInfoSpec::default()
             },
             kubelet_port: defaults::KUBELET_PORT,

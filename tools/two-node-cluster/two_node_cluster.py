@@ -297,6 +297,8 @@ class Plan:
     lb_pool: str | None = None
     # Opt-in API versions of node A's server (`--runtime-config`), default none.
     runtime_config: str | None = None
+    # Node A's server `--terminated-pod-gc-threshold`, default RustKube's own (upstream's 12500).
+    terminated_pod_gc_threshold: int | None = None
     image: str = DEFAULT_IMAGE
     e2e_test: str | None = None
     resolv_conf: str | None = None
@@ -827,6 +829,8 @@ def server_argv(p: Plan) -> list[str]:
         argv.append("--enable-system-log-query")
     if p.runtime_config:
         argv += ["--runtime-config", p.runtime_config]
+    if p.terminated_pod_gc_threshold is not None:
+        argv += ["--terminated-pod-gc-threshold", str(p.terminated_pod_gc_threshold)]
     if p.lb_mode:
         argv += ["--lb-mode", p.lb_mode]
         if p.lb_pool:
@@ -2826,6 +2830,12 @@ def build_parser() -> argparse.ArgumentParser:
             help="pass --runtime-config to node A's server (e.g. resource.k8s.io/v1beta2=true)",
         )
         sp.add_argument(
+            "--terminated-pod-gc-threshold",
+            type=int,
+            default=None,
+            help="pass --terminated-pod-gc-threshold to node A's server (the upstream PodGarbageCollector spec needs 100)",
+        )
+        sp.add_argument(
             "--kubelet-service",
             action="store_true",
             help=f"workers: name the agent unit {KUBELET_ALIAS} too, restart it when killed, serve /healthz on {KUBELET_HEALTHZ_PORT}",
@@ -2915,6 +2925,7 @@ def plan_from_args(a: argparse.Namespace) -> Plan:
         lb_mode=getattr(a, "lb_mode", None),
         lb_pool=getattr(a, "lb_pool", None),
         runtime_config=getattr(a, "runtime_config", None),
+        terminated_pod_gc_threshold=getattr(a, "terminated_pod_gc_threshold", None),
         image=a.image,
         e2e_test=a.e2e_test,
         resolv_conf=a.resolv_conf,

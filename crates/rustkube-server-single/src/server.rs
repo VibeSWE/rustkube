@@ -5154,6 +5154,7 @@ where
         // while `registry` (and therefore Namespace deletion) keeps them.
         gc_ignored_resources: rk_controller_manager::default_ignored_resources(),
         node_lifecycle: node_lifecycle_config(config),
+        pod_gc: pod_gc_config(config),
         hpa_metrics,
         sa_token_issuer,
         service_lb: crate::lb::controller_config(config)?,
@@ -5191,6 +5192,14 @@ static CONTROLLER_STARTER: std::sync::OnceLock<ControllerStarter> = std::sync::O
 /// multicall binary when built without `embedded-controllers`).
 pub fn register_controller_starter(starter: ControllerStarter) {
     CONTROLLER_STARTER.get_or_init(|| starter);
+}
+
+/// Pod GC tuning: upstream defaults but for `--terminated-pod-gc-threshold`.
+pub(crate) fn pod_gc_config(config: &ServerConfig) -> rk_controller_manager::PodGcConfig {
+    rk_controller_manager::PodGcConfig {
+        terminated_pod_gc_threshold: config.terminated_pod_gc_threshold,
+        ..rk_controller_manager::PodGcConfig::default()
+    }
 }
 
 /// NodeLifecycle tuning: upstream v1.37 defaults, except that
