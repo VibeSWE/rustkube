@@ -286,8 +286,10 @@ const ENDPOINTS_RETRY_MAX: Duration = Duration::from_secs(2);
 ///
 /// # Errors
 /// Fails closed with [`crate::ErrorKind::Config`] on any encryption drift (KMS
-/// dropped, different key / provider, or KMS added to a plaintext cluster), or
-/// [`crate::ErrorKind::Cancelled`] when `shutdown` fires first.
+/// dropped, different key / provider, or KMS added to a plaintext cluster),
+/// [`crate::ErrorKind::Cancelled`] when `shutdown` fires first, or
+/// [`crate::ErrorKind::Storage`] when the replica stopped after a fatal error
+/// (its store would answer "retry" forever).
 pub(crate) async fn admit_encryption_marker(
     store: &ServerStore,
     ha_store: &HaRaftStore,
@@ -301,6 +303,11 @@ pub(crate) async fn admit_encryption_marker(
             return Err(err_cancelled(
                 "startup cancelled while verifying the cluster Secrets encryption marker",
             ));
+        }
+        if let Some(why) = ha_store.poison_reason() {
+            return Err(err_storage(format!(
+                "the Raft replica stopped during startup: {why}"
+            )));
         }
         let is_leader = ha_store.leader_hint() == ha_store.id();
         // Every store call inside the attempt (each Secret audit page included)

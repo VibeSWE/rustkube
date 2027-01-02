@@ -5,6 +5,7 @@ use std::io::{self, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::cli::{Command, USAGE, parse_args};
 use crate::diagnose::{self, Context, HostFacts, OutputOptions};
@@ -13,6 +14,7 @@ use crate::managed_rt::{CpuController, ManagedRuntime, READY_TIMEOUT};
 use crate::store_repair::{StoreDeleteKeyConfig, delete_key};
 use crate::{ControlPlaneServer, ErrorCode, ErrorKind, ServerConfig, ServerError};
 use rk_informer::ShutdownController;
+use rk_raft_store::ha::HaRaftStore;
 
 fn write_stdout(msg: &str) {
     let mut out = io::stdout().lock();
@@ -326,7 +328,7 @@ note: for a node on this host run `sudo rustkube server`; `--no-agent` picks con
 ";
 
 /// Runs `server --single-node` until SIGINT/SIGTERM (or a managed-runtime
-/// failure) and returns the process exit code.
+/// or Raft replica failure) and returns the process exit code.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions) -> ExitCode {
     // A standalone node can spend longer than the first trim interval in
@@ -525,7 +527,12 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
     // on a Tokio worker cannot collect this thread's mimalloc heap.
     #[cfg(feature = "mimalloc")]
     crate::heap_trim::trim_heap();
-    let cause = wait_for_stop(&mut run_sig, node_shutdown.clone().filter(|_| managed)).await;
+    let cause = wait_for_stop(
+        &mut run_sig,
+        node_shutdown.clone().filter(|_| managed),
+        handle.ha_store().map(Arc::as_ref),
+    )
+    .await;
     if cause == StopCause::Signal {
         signal_task.abort();
     }
@@ -549,6 +556,14 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
         .as_ref()
         .is_some_and(rk_kubelet::node_shutdown::NodeShutdownHandle::started);
     let exit = runtime_exit(stop_on_exit || node_down, failed);
+    // A host going down keeps this process until systemd stops it (below).
+    if cause == StopCause::ReplicaStopped && !node_down {
+        force_exit_after(if exit == RuntimeExit::Stop {
+            STOP_LIMIT_WITH_PODS
+        } else {
+            STOP_LIMIT
+        });
+    }
     #[cfg(unix)]
     let teardown = managed_rt.is_some() && exit == RuntimeExit::Stop && !stop_on_exit;
     #[cfg(not(unix))]
@@ -577,6 +592,9 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
         ok = false;
     } else if failed {
         write_stderr("rustkube-server-single stopped after a managed runtime failure\n");
+        ok = false;
+    } else if cause == StopCause::ReplicaStopped {
+        write_stderr("rustkube-server-single stopped after a Raft replica failure\n");
         ok = false;
     }
     // Once the host announced its shutdown, stay up (stopped) until systemd
@@ -639,23 +657,86 @@ enum StopCause {
     Signal,
     /// The host's shutdown drained every pod (managed runtime only).
     NodeShutdown,
+    /// The Raft replica hit a fatal error (e.g. a WAL write on a full disk).
+    /// It never resumes in this process: only a restart brings it back.
+    ReplicaStopped,
 }
 
-/// Waits for a stop signal or, when `node_shutdown` is given, a drained
-/// node shutdown.
+/// Waits for a stop signal, a drained node shutdown (when `node_shutdown` is
+/// given) or a fatal error of the Raft replica `ha`. A signal wins a tie.
 async fn wait_for_stop(
     run_sig: &mut rk_informer::ShutdownSignal,
     node_shutdown: Option<rk_kubelet::node_shutdown::NodeShutdownHandle>,
+    ha: Option<&HaRaftStore>,
 ) -> StopCause {
-    let Some(mut ns) = node_shutdown else {
-        run_sig.cancelled().await;
-        return StopCause::Signal;
+    let drained = async {
+        match node_shutdown {
+            Some(mut ns) => ns.drained().await,
+            None => core::future::pending().await,
+        }
+    };
+    let replica = async {
+        match ha {
+            Some(store) => replica_stopped(store).await,
+            None => core::future::pending().await,
+        }
     };
     tokio::select! {
+        biased;
         () = run_sig.cancelled() => StopCause::Signal,
-        () = ns.drained() => StopCause::NodeShutdown,
+        () = drained => StopCause::NodeShutdown,
+        () = replica => StopCause::ReplicaStopped,
     }
 }
+
+/// How often a serving process checks that its Raft replica still runs.
+const REPLICA_CHECK: Duration = Duration::from_secs(1);
+
+/// Resolves once `store`'s replica stopped after a fatal error, and says so
+/// on stderr; an orderly [`HaRaftStore::shutdown`] never resolves it.
+async fn replica_stopped(store: &HaRaftStore) {
+    let why = loop {
+        if let Some(why) = store.poison_reason() {
+            break why;
+        }
+        tokio::time::sleep(REPLICA_CHECK).await;
+    };
+    write_stderr(&format!(
+        "error: the Raft replica stopped ({why}); exiting so the service manager restarts this process\n"
+    ));
+}
+
+/// Longest orderly stop after a replica failure.
+const STOP_LIMIT: Duration = Duration::from_secs(30);
+/// [`STOP_LIMIT`] when the stop also tears pods down: the `TimeoutStopSec`
+/// the installed unit gives a `systemctl stop`.
+const STOP_LIMIT_WITH_PODS: Duration = Duration::from_secs(150);
+
+/// Ends the process with a failure after `limit` unless it exited before.
+/// systemd times a stop only when it asked for it, so a process that stops by
+/// itself and hangs (a task waiting on the dead replica, a stuck blocking
+/// thread) would never be restarted. A plain thread, so a stuck Tokio runtime
+/// cannot hold it back.
+fn force_exit_after(limit: Duration) {
+    let spawned = std::thread::Builder::new()
+        .name("rk-force-exit".to_owned())
+        .stack_size(FORCE_EXIT_STACK_SIZE)
+        .spawn(move || {
+            std::thread::sleep(limit);
+            write_stderr(&format!(
+                "error: the stop did not finish within {} s; exiting now\n",
+                limit.as_secs_f32()
+            ));
+            #[allow(clippy::exit)] // The orderly path is stuck; nothing is left to unwind.
+            std::process::exit(1);
+        });
+    if let Err(e) = spawned {
+        write_stderr(&format!("warning: this stop has no time limit: {e}\n"));
+    }
+}
+
+/// Stack of the [`force_exit_after`] thread, which only formats one line.
+const FORCE_EXIT_STACK_SIZE: usize = 256 * 1024;
 
 /// One stdout line per graceful-node-shutdown phase.
 fn node_shutdown_line(p: &rk_kubelet::node_shutdown::NodeShutdownPhase) -> Option<String> {
@@ -692,7 +773,8 @@ fn log_node_shutdown(
 }
 
 /// `server --ha-voter`: serve one durable `rk-raft-store-ha` voter until
-/// `SIGTERM` / `SIGINT`, then stop the client API and the replica cleanly.
+/// `SIGTERM` / `SIGINT`, then stop the client API and the replica cleanly. A
+/// replica that stops after a fatal error ends the process with a failure.
 async fn run_ha_voter(cfg: Box<crate::HaVoterConfig>) -> ExitCode {
     #[cfg(unix)]
     let sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
@@ -712,10 +794,22 @@ async fn run_ha_voter(cfg: Box<crate::HaVoterConfig>) -> ExitCode {
         voter.cluster_id(),
     ));
     #[cfg(unix)]
-    wait_for_signal(sigterm).await;
+    let signal = wait_for_signal(sigterm);
     #[cfg(not(unix))]
-    wait_for_signal().await;
+    let signal = wait_for_signal();
+    let failed = tokio::select! {
+        biased;
+        () = signal => false,
+        () = replica_stopped(voter.store()) => true,
+    };
+    if failed {
+        force_exit_after(STOP_LIMIT);
+    }
     voter.shutdown().await;
+    if failed {
+        write_stderr("rustkube-server-single ha-voter stopped after a Raft replica failure\n");
+        return ExitCode::FAILURE;
+    }
     write_stdout("rustkube-server-single ha-voter stopped\n");
     ExitCode::SUCCESS
 }
@@ -1090,7 +1184,6 @@ mod tests {
     #[tokio::test]
     async fn f179_cancel_after_the_drained_stop_ends_the_wait() {
         use rk_kubelet::node_shutdown::{ChannelShutdownSource, InhibitLock};
-        use std::time::Duration;
         let (source, tx) = ChannelShutdownSource::pair();
         let (mut manager_source, host) = crate::host_shutdown::tee(Box::new(source));
         manager_source
@@ -1125,6 +1218,30 @@ mod tests {
             wait_after_node_shutdown(&mut run_sig, Some(host)).await,
             AfterNodeShutdown::Signal
         );
+    }
+
+    /// [`force_exit_after`] ends a process whose main thread is stuck. It runs
+    /// in a second copy of this test binary, which it kills.
+    #[test]
+    fn a_stuck_stop_is_ended_with_a_failure() {
+        const CHILD: &str = "RK_TEST_STUCK_STOP";
+        if std::env::var_os(CHILD).is_some() {
+            force_exit_after(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_secs(20));
+            return; // exit 0: the limit never fired
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "entry::tests::a_stuck_stop_is_ended_with_a_failure",
+            ])
+            .arg("--nocapture")
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(err.contains("the stop did not finish"), "{err}");
     }
 
     /// Item 1: only `--stop-runtime-on-exit` or a dead runtime stops the
