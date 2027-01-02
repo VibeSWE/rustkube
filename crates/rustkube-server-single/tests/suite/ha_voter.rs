@@ -444,14 +444,14 @@ pub(super) fn fail_writes(child: &Child) {
     prlimit(Some(Pid::from_child(child)), Resource::Fsize, none).unwrap();
 }
 
-/// Collects `child`'s piped stderr until it exits.
+/// Copies `child`'s piped stderr to `log` until it exits: [`fail_writes`] would
+/// stop the child from writing that file itself.
 #[cfg(target_os = "linux")]
-pub(super) fn collect_stderr(child: &mut Child) -> thread::JoinHandle<String> {
+pub(super) fn copy_stderr(child: &mut Child, log: &Path) -> thread::JoinHandle<()> {
     let mut err = child.stderr.take().unwrap();
+    let mut log = std::fs::File::create(log).unwrap();
     thread::spawn(move || {
-        let mut out = Vec::new();
-        err.read_to_end(&mut out).unwrap();
-        String::from_utf8_lossy(&out).into_owned()
+        std::io::copy(&mut err, &mut log).unwrap();
     })
 }
 
@@ -852,7 +852,7 @@ fn failed_wal_write_ends_the_voter_and_a_restart_rejoins() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        logs.insert(id, collect_stderr(&mut child));
+        logs.insert(id, copy_stderr(&mut child, &log_path(&c.root, id)));
         c.voters.get_mut(&id).unwrap().child = Some(child);
     }
     let leader = c.wait_leader(&IDS, Duration::from_secs(20));
@@ -860,15 +860,14 @@ fn failed_wal_write_ends_the_voter_and_a_restart_rejoins() {
 
     let mut child = c.voters.get_mut(&leader).unwrap().child.take().unwrap();
     fail_writes(&child);
-    let unacked = c.put(leader, "lost/w", "v");
-    assert!(
-        !matches!(unacked, Some((200, _))),
-        "a leader that cannot write its WAL acknowledged: {unacked:?}"
-    );
+    // The two followers alone are a quorum, so the leader may still acknowledge
+    // this write. An acknowledged write must survive; any other is undecided.
+    let last = c.put(leader, "last/w", "v");
     let status = wait_exit(&mut child, Duration::from_secs(15));
     drop(child.kill());
     drop(child.wait());
-    let log = logs.remove(&leader).unwrap().join().unwrap();
+    logs.remove(&leader).unwrap().join().unwrap();
+    let log = std::fs::read_to_string(log_path(&c.root, leader)).unwrap();
     assert_eq!(
         status.and_then(|s| s.code()),
         Some(1),
@@ -882,4 +881,8 @@ fn failed_wal_write_ends_the_voter_and_a_restart_rejoins() {
     c.spawn(leader);
     c.wait_leader(&IDS, Duration::from_secs(20));
     c.wait_converged(&IDS, "full", &acked);
+    if matches!(last, Some((200, _))) {
+        let kept = BTreeMap::from([("last/w".to_owned(), "v".to_owned())]);
+        c.wait_converged(&IDS, "last", &kept);
+    }
 }

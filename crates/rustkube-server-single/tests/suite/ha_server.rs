@@ -2424,8 +2424,9 @@ async fn ha_slow_sidecar_fsync_never_stalls_raft_or_answers_503() {
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ha_server_exits_on_a_failed_wal_write_and_recovers_on_restart() {
-    use crate::ha_voter::{collect_stderr, fail_writes, wait_exit, with_failable_writes};
+    use crate::ha_voter::{copy_stderr, fail_writes, wait_exit, with_failable_writes};
     let mut cluster = HaCluster::prepare(|_root, key| vec!["--kms-key-file".into(), key.into()]);
+    let root = cluster.root.path().to_path_buf();
     let mut logs = BTreeMap::new();
     for id in [1u64, 2, 3] {
         let mut child = with_failable_writes(&cluster.voter_command(id, &cluster.kms_args))
@@ -2433,7 +2434,10 @@ async fn ha_server_exits_on_a_failed_wal_write_and_recovers_on_restart() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        logs.insert(id, collect_stderr(&mut child));
+        logs.insert(
+            id,
+            copy_stderr(&mut child, &root.join(format!("fail-writes-{id}.err"))),
+        );
         cluster.procs.insert(id, child);
     }
     let (kc, leader) = ready_cluster(&cluster).await;
@@ -2446,7 +2450,9 @@ async fn ha_server_exits_on_a_failed_wal_write_and_recovers_on_restart() {
         let status = wait_exit(&mut child, Duration::from_secs(20));
         drop(child.kill());
         drop(child.wait());
-        (status, logs.remove(&victim).unwrap().join().unwrap())
+        logs.remove(&victim).unwrap().join().unwrap();
+        let log = root.join(format!("fail-writes-{victim}.err"));
+        (status, std::fs::read_to_string(log).unwrap())
     })
     .await
     .unwrap();
