@@ -263,11 +263,16 @@ impl Cluster {
     }
 
     fn spawn(&mut self, id: u64) {
+        let log = std::fs::File::create(self.root.join(format!("node-{id}.log"))).unwrap();
+        let child = self.command(id).stderr(log).spawn().unwrap();
+        self.voters.get_mut(&id).unwrap().child = Some(child);
+    }
+
+    fn command(&self, id: u64) -> Command {
         let spec = self.initial_cluster(id);
         let v = &self.voters[&id];
-        let log = std::fs::File::create(self.root.join(format!("node-{id}.log"))).unwrap();
-        let child = Command::new(BIN)
-            .args(["server", "--ha-voter", "--node-id", &id.to_string()])
+        let mut cmd = Command::new(BIN);
+        cmd.args(["server", "--ha-voter", "--node-id", &id.to_string()])
             .args(["--initial-cluster", &spec])
             .args(["--raft-bind-addr", &v.raft.to_string()])
             .args(["--client-bind-addr", &v.client.to_string()])
@@ -278,11 +283,8 @@ impl Cluster {
             .args(["--cluster-id", "ha-voter-suite", "--wal-fdatasync"])
             .args(["--wal-segment-mib", "4", "--wal-slots", "8"])
             .args(["--raft-tick-ms", "50", "--write-timeout-ms", "2000"])
-            .stdout(Stdio::null())
-            .stderr(log)
-            .spawn()
-            .unwrap();
-        self.voters.get_mut(&id).unwrap().child = Some(child);
+            .stdout(Stdio::null());
+        cmd
     }
 
     fn sigkill(&mut self, id: u64) {
@@ -416,6 +418,54 @@ fn wait_healthy(c: &Cluster, id: u64) {
         "voter {id} never became healthy; see {}",
         log_path(&c.root, id).display()
     );
+}
+
+/// `cmd` with `SIGXFSZ` ignored (an ignored signal survives `exec`), so that
+/// [`fail_writes`] makes its file writes fail instead of killing it.
+#[cfg(target_os = "linux")]
+pub(super) fn with_failable_writes(cmd: &Command) -> Command {
+    let mut sh = Command::new("bash");
+    sh.args(["-c", r#"trap '' XFSZ; exec "$@""#, "bash"])
+        .arg(cmd.get_program())
+        .args(cmd.get_args());
+    sh
+}
+
+/// Makes every later file write of `child` ([`with_failable_writes`]) fail in
+/// the kernel, as on a full disk (`EFBIG` instead of `ENOSPC`). Pipes and
+/// sockets keep working.
+#[cfg(target_os = "linux")]
+pub(super) fn fail_writes(child: &Child) {
+    use rustix::process::{Pid, Resource, Rlimit, prlimit};
+    let none = Rlimit {
+        current: Some(0),
+        maximum: Some(0),
+    };
+    prlimit(Some(Pid::from_child(child)), Resource::Fsize, none).unwrap();
+}
+
+/// Collects `child`'s piped stderr until it exits.
+#[cfg(target_os = "linux")]
+pub(super) fn collect_stderr(child: &mut Child) -> thread::JoinHandle<String> {
+    let mut err = child.stderr.take().unwrap();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        err.read_to_end(&mut out).unwrap();
+        String::from_utf8_lossy(&out).into_owned()
+    })
+}
+
+/// Waits up to `limit` for `child` to exit by itself.
+#[cfg(target_os = "linux")]
+pub(super) fn wait_exit(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let deadline = Instant::now() + limit;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return Some(status);
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    None
 }
 
 fn log_path(root: &Path, id: u64) -> PathBuf {
@@ -780,4 +830,56 @@ fn ha_isolated_minority_leader_never_acks_and_heals_without_stale_writes() {
         }
     }
     assert_eq!(leader_now, new_leader);
+}
+
+/// A leader whose WAL write fails cannot resume in the same process, so it must
+/// exit with a failure (and be restarted) instead of staying up without serving.
+/// The other voters take over, and the restarted voter rejoins with every
+/// acknowledged write.
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_wal_write_ends_the_voter_and_a_restart_rejoins() {
+    let mut c = Cluster::new(false);
+    let mut acked = BTreeMap::new();
+    c.wait_leader(&IDS, Duration::from_secs(20));
+    for id in IDS {
+        c.sigkill(id);
+    }
+    let mut logs = BTreeMap::new();
+    for id in IDS {
+        let mut child = with_failable_writes(&c.command(id))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        logs.insert(id, collect_stderr(&mut child));
+        c.voters.get_mut(&id).unwrap().child = Some(child);
+    }
+    let leader = c.wait_leader(&IDS, Duration::from_secs(20));
+    write_acked(&c, leader, "full", 0..20, &mut acked);
+
+    let mut child = c.voters.get_mut(&leader).unwrap().child.take().unwrap();
+    fail_writes(&child);
+    let unacked = c.put(leader, "lost/w", "v");
+    assert!(
+        !matches!(unacked, Some((200, _))),
+        "a leader that cannot write its WAL acknowledged: {unacked:?}"
+    );
+    let status = wait_exit(&mut child, Duration::from_secs(15));
+    drop(child.kill());
+    drop(child.wait());
+    let log = logs.remove(&leader).unwrap().join().unwrap();
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(1),
+        "the stopped voter must exit with a failure: {status:?}\n{log}"
+    );
+    assert!(log.contains("event=replica_stopped"), "{log}");
+
+    let rest: Vec<u64> = IDS.into_iter().filter(|id| *id != leader).collect();
+    let next = c.wait_leader(&rest, Duration::from_secs(20));
+    write_acked(&c, next, "full", 20..40, &mut acked);
+    c.spawn(leader);
+    c.wait_leader(&IDS, Duration::from_secs(20));
+    c.wait_converged(&IDS, "full", &acked);
 }

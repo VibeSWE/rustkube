@@ -2417,6 +2417,133 @@ async fn ha_slow_sidecar_fsync_never_stalls_raft_or_answers_503() {
     assert!(n >= 2, "only {n} write+read rounds ran");
 }
 
+/// A control-plane server whose Raft WAL write fails (a full disk) stays dead
+/// until its process restarts, so it must exit with a failure instead of
+/// answering `/readyz` 503 forever. The other two voters keep serving, and the
+/// restarted server becomes ready again.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_server_exits_on_a_failed_wal_write_and_recovers_on_restart() {
+    use crate::ha_voter::{collect_stderr, fail_writes, wait_exit, with_failable_writes};
+    let mut cluster = HaCluster::prepare(|_root, key| vec!["--kms-key-file".into(), key.into()]);
+    let mut logs = BTreeMap::new();
+    for id in [1u64, 2, 3] {
+        let mut child = with_failable_writes(&cluster.voter_command(id, &cluster.kms_args))
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        logs.insert(id, collect_stderr(&mut child));
+        cluster.procs.insert(id, child);
+    }
+    let (kc, leader) = ready_cluster(&cluster).await;
+    let victim = [1u64, 2, 3].into_iter().find(|id| *id != leader).unwrap();
+
+    // The servers' own Lease renewals write continuously, so no request is needed.
+    let mut child = cluster.procs.remove(&victim).unwrap();
+    fail_writes(&child);
+    let (status, log) = tokio::task::spawn_blocking(move || {
+        let status = wait_exit(&mut child, Duration::from_secs(20));
+        drop(child.kill());
+        drop(child.wait());
+        (status, logs.remove(&victim).unwrap().join().unwrap())
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        status.and_then(|s| s.code()),
+        Some(1),
+        "server {victim} must exit with a failure: {status:?}\n{log}"
+    );
+    assert!(log.contains("event=replica_stopped"), "{log}");
+    assert!(!log.contains("the stop did not finish"), "{log}");
+
+    let creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let body = serde_json::to_vec(&json!({
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": { "name": "one-voter-down", "namespace": "default" }
+    }))
+    .unwrap();
+    let path = "/api/v1/namespaces/default/configmaps";
+    let (code, _, resp) = https_call(
+        cluster.api_addrs[&leader],
+        "POST",
+        path,
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        Some(&body),
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 201, "two voters keep serving writes: {resp}");
+
+    let child = cluster.spawn_voter(victim);
+    cluster.procs.insert(victim, child);
+    Box::pin(wait_ha_ready(&cluster, &kc, |_| async {})).await;
+    let (code, _, resp) = https_call(
+        cluster.api_addrs[&victim],
+        "GET",
+        &format!("{path}/one-voter-down"),
+        &kc.ca_cert_pem,
+        creds,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(code, 200, "the restarted server caught up: {resp}");
+}
+
+/// The same while the server still starts: it waits for a quorum before it
+/// serves, and must not wait forever on a replica that stopped meanwhile.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_server_start_fails_on_a_failed_wal_write() {
+    use crate::ha_voter::{fail_writes, wait_exit, with_failable_writes};
+    use std::io::{BufRead as _, Read as _};
+    let mut cluster = HaCluster::prepare(|_root, key| vec!["--kms-key-file".into(), key.into()]);
+    let mut child = with_failable_writes(&cluster.voter_command(1, &cluster.kms_args))
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // A lone voter campaigns (its store is open) but cannot get past startup.
+    let mut err = std::io::BufReader::new(child.stderr.take().unwrap());
+    let mut log = String::new();
+    while !log.contains("event=pre_vote_started") {
+        assert_ne!(err.read_line(&mut log).unwrap(), 0, "exited early: {log}");
+    }
+    let rest = std::thread::spawn(move || {
+        let mut rest = Vec::new();
+        err.read_to_end(&mut rest).unwrap();
+        String::from_utf8_lossy(&rest).into_owned()
+    });
+    fail_writes(&child);
+    for id in [2u64, 3] {
+        let voter = cluster.spawn_voter(id);
+        cluster.procs.insert(id, voter);
+    }
+    let (status, rest) = tokio::task::spawn_blocking(move || {
+        let status = wait_exit(&mut child, Duration::from_secs(20));
+        drop(child.kill());
+        drop(child.wait());
+        (status, rest.join().unwrap())
+    })
+    .await
+    .unwrap();
+    log.push_str(&rest);
+    assert!(
+        status.is_some_and(|s| s.code().is_some_and(|c| c != 0)),
+        "the start must fail: {status:?}\n{log}"
+    );
+    assert!(
+        log.contains("the Raft replica stopped during startup"),
+        "{log}"
+    );
+}
+
 /// Policy 21 (real binary): `--raft-election-ticks` at or below the 2-tick
 /// heartbeat, above 600, or non-numeric fails `server --ha-cluster` and
 /// `server --ha-voter` before anything starts.
